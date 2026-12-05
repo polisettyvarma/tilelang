@@ -91,6 +91,8 @@ class BaseKernelAdapter(ABC):
                 device = torch.device("npu")
             elif torch.cuda.is_available():
                 device = torch.device("cuda")
+            elif hasattr(torch, "xpu") and torch.xpu.is_available():
+                device = torch.device("xpu")
             else:
                 return lambda: 0
 
@@ -116,6 +118,9 @@ class BaseKernelAdapter(ABC):
             except Exception:
                 # Fallback to Python API if internal handles are unavailable
                 return lambda: int(torch.cuda.current_stream(device).cuda_stream)
+        elif device.type == "xpu":
+            # The raw handle is the address of torch's current sycl::queue.
+            return lambda: int(torch.xpu.current_stream(device).sycl_queue)
         # CPU or device unavailable: no stream semantics
         return lambda: 0
 
@@ -125,7 +130,7 @@ class BaseKernelAdapter(ABC):
 
         Similar to the stream functor, we capture a callable that, when called,
         fetches the current device according to PyTorch, independently of the
-        compilation target. If neither NPU nor CUDA is available, returns
+        compilation target. If no NPU, CUDA or XPU device is available, returns
         ``torch.device('cpu')``.
         """
         if hasattr(torch, "npu") and torch.npu.is_available():
@@ -137,6 +142,8 @@ class BaseKernelAdapter(ABC):
                 return lambda: torch.device("cuda", current_device())
             except Exception:
                 return lambda: torch.device("cuda", torch.cuda.current_device())
+        elif hasattr(torch, "xpu") and torch.xpu.is_available():
+            return lambda: torch.device("xpu", torch.xpu.current_device())
         # CPU fallback
         return lambda: torch.device("cpu")
 

@@ -1,0 +1,346 @@
+// Common device definitions for TileLang's Intel XPU (SYCL) backend.
+//
+// Kernels are compiled device-only to SPIR-V (icpx -fsycl -fsycl-device-only),
+// so nothing here may depend on the SYCL device libraries (libsycl-cmath,
+// fallback bfloat16, ...): those are only linked by the full SYCL offload
+// flow. Math goes through SPIR-V built-ins (sycl::exp, ...) and bfloat16
+// conversions through the SPV_INTEL_bfloat16_conversion instructions.
+#pragma once
+
+#include <sycl/sycl.hpp>
+
+#include <cstdint>
+#include <type_traits>
+
+#define TL_DEVICE __attribute__((always_inline)) inline
+#define TL_DEVICE_NOINLINE __attribute__((noinline))
+
+// One SYCL free-function kernel with an nd_range<3> launch and a fixed
+// sub-group size. CUDA-style x/y/z map to SYCL dimensions 2/1/0.
+#define TL_XPU_KERNEL(SG_SIZE)                                                 \
+  extern "C" SYCL_EXT_ONEAPI_FUNCTION_PROPERTY(                                \
+      (sycl::ext::oneapi::experimental::nd_range_kernel<3>))                   \
+      SYCL_EXT_ONEAPI_FUNCTION_PROPERTY(                                       \
+          (sycl::ext::oneapi::experimental::sub_group_size<SG_SIZE>))
+
+#define TILELANG_PRAGMA_UNROLL _Pragma("unroll")
+
+// Sub-group size the kernels are compiled with; must match TL_XPU_KERNEL.
+#ifndef TL_XPU_SUB_GROUP_SIZE
+#define TL_XPU_SUB_GROUP_SIZE 16
+#endif
+
+typedef unsigned char uchar;
+typedef unsigned short ushort;
+typedef unsigned int uint;
+
+typedef _Float16 half_t;
+
+extern SYCL_EXTERNAL uint16_t __spirv_ConvertFToBF16INTEL(float) noexcept;
+extern SYCL_EXTERNAL float __spirv_ConvertBF16ToFINTEL(uint16_t) noexcept;
+
+// bfloat16 with conversions through float.
+struct bfloat16_t {
+  uint16_t bits;
+
+  bfloat16_t() = default;
+  TL_DEVICE bfloat16_t(float v) : bits(__spirv_ConvertFToBF16INTEL(v)) {}
+  TL_DEVICE bfloat16_t(double v) : bfloat16_t(static_cast<float>(v)) {}
+  TL_DEVICE bfloat16_t(half_t v) : bfloat16_t(static_cast<float>(v)) {}
+  TL_DEVICE bfloat16_t(int v) : bfloat16_t(static_cast<float>(v)) {}
+  TL_DEVICE bfloat16_t(unsigned v) : bfloat16_t(static_cast<float>(v)) {}
+  TL_DEVICE bfloat16_t(int64_t v) : bfloat16_t(static_cast<float>(v)) {}
+  TL_DEVICE bfloat16_t(uint64_t v) : bfloat16_t(static_cast<float>(v)) {}
+
+  TL_DEVICE operator float() const { return __spirv_ConvertBF16ToFINTEL(bits); }
+
+  static TL_DEVICE bfloat16_t from_bits(uint16_t b) {
+    bfloat16_t r;
+    r.bits = b;
+    return r;
+  }
+
+#define TL_BF16_COMPOUND(OP)                                                   \
+  template <typename T> TL_DEVICE bfloat16_t &operator OP## = (T rhs) {        \
+    *this = bfloat16_t(float(*this) OP float(rhs));                            \
+    return *this;                                                              \
+  }
+  TL_BF16_COMPOUND(+)
+  TL_BF16_COMPOUND(-)
+  TL_BF16_COMPOUND(*)
+  TL_BF16_COMPOUND(/)
+#undef TL_BF16_COMPOUND
+};
+
+#define TL_BF16_BINARY(OP)                                                     \
+  TL_DEVICE bfloat16_t operator OP(bfloat16_t a, bfloat16_t b) {               \
+    return bfloat16_t(float(a) OP float(b));                                   \
+  }
+TL_BF16_BINARY(+)
+TL_BF16_BINARY(-)
+TL_BF16_BINARY(*)
+TL_BF16_BINARY(/)
+#undef TL_BF16_BINARY
+TL_DEVICE bfloat16_t operator-(bfloat16_t a) {
+  return bfloat16_t::from_bits(a.bits ^ 0x8000u);
+}
+
+// Vector types. Native element types use clang ext_vector_type, which
+// supports element-wise arithmetic, v[i] access and __builtin_convertvector.
+#define TL_DEFINE_VECTOR(ELEM, NAME)                                           \
+  typedef ELEM NAME##2 __attribute__((ext_vector_type(2)));                    \
+  typedef ELEM NAME##3 __attribute__((ext_vector_type(3)));                    \
+  typedef ELEM NAME##4 __attribute__((ext_vector_type(4)));                    \
+  typedef ELEM NAME##8 __attribute__((ext_vector_type(8)));                    \
+  typedef ELEM NAME##16 __attribute__((ext_vector_type(16)));
+
+TL_DEFINE_VECTOR(float, float)
+TL_DEFINE_VECTOR(double, double)
+TL_DEFINE_VECTOR(_Float16, half)
+TL_DEFINE_VECTOR(signed char, char)
+TL_DEFINE_VECTOR(unsigned char, uchar)
+TL_DEFINE_VECTOR(short, short)
+TL_DEFINE_VECTOR(unsigned short, ushort)
+TL_DEFINE_VECTOR(int, int)
+TL_DEFINE_VECTOR(unsigned int, uint)
+TL_DEFINE_VECTOR(int64_t, long)
+TL_DEFINE_VECTOR(uint64_t, ulong)
+#undef TL_DEFINE_VECTOR
+
+// bfloat16 vectors are plain aggregates; arithmetic goes through float.
+template <int N> struct alignas(N * 2 >= 16 ? 16 : N * 2) bfloat16_vec {
+  bfloat16_t data[N];
+  TL_DEVICE bfloat16_t &operator[](int i) { return data[i]; }
+  TL_DEVICE const bfloat16_t &operator[](int i) const { return data[i]; }
+};
+
+#define TL_BF16_VEC_BINARY(OP)                                                 \
+  template <int N>                                                             \
+  TL_DEVICE bfloat16_vec<N> operator OP(const bfloat16_vec<N> &a,              \
+                                        const bfloat16_vec<N> &b) {            \
+    bfloat16_vec<N> r;                                                         \
+    _Pragma("unroll") for (int i = 0; i < N; ++i) r.data[i] =                  \
+        a.data[i] OP b.data[i];                                                \
+    return r;                                                                  \
+  }
+TL_BF16_VEC_BINARY(+)
+TL_BF16_VEC_BINARY(-)
+TL_BF16_VEC_BINARY(*)
+TL_BF16_VEC_BINARY(/)
+#undef TL_BF16_VEC_BINARY
+
+typedef bfloat16_vec<2> bfloat16x2;
+typedef bfloat16_vec<3> bfloat16x3;
+typedef bfloat16_vec<4> bfloat16x4;
+typedef bfloat16_vec<8> bfloat16x8;
+typedef bfloat16_vec<16> bfloat16x16;
+
+namespace tl {
+
+// One 16-byte unit of shared local memory. The template id gives each
+// allocation a distinct group_local_memory_for_overwrite instantiation, and so
+// its own __sycl_allocateLocalMemory call.
+template <int ID> struct alignas(16) slm_word {
+  unsigned char bytes[16];
+};
+
+TL_DEVICE sycl::nd_item<3> item() {
+  return sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+}
+
+// Linear thread index within the work-group (CUDA's threadIdx in x-major
+// order).
+TL_DEVICE int thread_linear_id() {
+  return static_cast<int>(item().get_local_linear_id());
+}
+
+// ---------------------------------------------------------------------------
+// Math. Scalars only; vector calls are emitted lane by lane.
+// ---------------------------------------------------------------------------
+
+template <typename T> struct math_compute_type {
+  using type = T;
+};
+template <> struct math_compute_type<half_t> {
+  using type = float;
+};
+template <> struct math_compute_type<bfloat16_t> {
+  using type = float;
+};
+
+#define TL_UNARY_MATH(NAME, IMPL)                                              \
+  template <typename T> TL_DEVICE T NAME(T x) {                                \
+    using C = typename math_compute_type<T>::type;                             \
+    return static_cast<T>(IMPL(static_cast<C>(x)));                            \
+  }
+#define TL_BINARY_MATH(NAME, IMPL)                                             \
+  template <typename T> TL_DEVICE T NAME(T x, T y) {                           \
+    using C = typename math_compute_type<T>::type;                             \
+    return static_cast<T>(IMPL(static_cast<C>(x), static_cast<C>(y)));         \
+  }
+
+TL_UNARY_MATH(exp, sycl::exp)
+TL_UNARY_MATH(exp2, sycl::exp2)
+TL_UNARY_MATH(exp10, sycl::exp10)
+TL_UNARY_MATH(erf, sycl::erf)
+TL_UNARY_MATH(log, sycl::log)
+TL_UNARY_MATH(log2, sycl::log2)
+TL_UNARY_MATH(log10, sycl::log10)
+TL_UNARY_MATH(log1p, sycl::log1p)
+TL_UNARY_MATH(tanh, sycl::tanh)
+TL_UNARY_MATH(tan, sycl::tan)
+TL_UNARY_MATH(trunc, sycl::trunc)
+TL_UNARY_MATH(atan, sycl::atan)
+TL_UNARY_MATH(atanh, sycl::atanh)
+TL_UNARY_MATH(cos, sycl::cos)
+TL_UNARY_MATH(acos, sycl::acos)
+TL_UNARY_MATH(cosh, sycl::cosh)
+TL_UNARY_MATH(acosh, sycl::acosh)
+TL_UNARY_MATH(sin, sycl::sin)
+TL_UNARY_MATH(asin, sycl::asin)
+TL_UNARY_MATH(sinh, sycl::sinh)
+TL_UNARY_MATH(asinh, sycl::asinh)
+TL_UNARY_MATH(sqrt, sycl::sqrt)
+TL_UNARY_MATH(rsqrt, sycl::rsqrt)
+TL_UNARY_MATH(floor, sycl::floor)
+TL_UNARY_MATH(ceil, sycl::ceil)
+// TIR rounds ties to even.
+TL_UNARY_MATH(round, sycl::rint)
+TL_UNARY_MATH(nearbyint, sycl::rint)
+TL_UNARY_MATH(fabs, sycl::fabs)
+TL_BINARY_MATH(atan2, sycl::atan2)
+TL_BINARY_MATH(hypot, sycl::hypot)
+TL_BINARY_MATH(nextafter, sycl::nextafter)
+TL_BINARY_MATH(copysign, sycl::copysign)
+TL_BINARY_MATH(pow, sycl::pow)
+TL_BINARY_MATH(fmod, sycl::fmod)
+
+TL_UNARY_MATH(fast_exp, sycl::native::exp)
+TL_UNARY_MATH(fast_exp10, sycl::native::exp10)
+TL_UNARY_MATH(fast_log, sycl::native::log)
+TL_UNARY_MATH(fast_log2, sycl::native::log2)
+TL_UNARY_MATH(fast_log10, sycl::native::log10)
+TL_UNARY_MATH(fast_tan, sycl::native::tan)
+TL_UNARY_MATH(fast_cos, sycl::native::cos)
+TL_UNARY_MATH(fast_sin, sycl::native::sin)
+#undef TL_UNARY_MATH
+#undef TL_BINARY_MATH
+
+template <typename T> TL_DEVICE T ldexp(T x, int e) {
+  using C = typename math_compute_type<T>::type;
+  return static_cast<T>(sycl::ldexp(static_cast<C>(x), e));
+}
+
+template <typename T> TL_DEVICE bool isnan(T x) {
+  using C = typename math_compute_type<T>::type;
+  return sycl::isnan(static_cast<C>(x));
+}
+template <typename T> TL_DEVICE bool isinf(T x) {
+  using C = typename math_compute_type<T>::type;
+  return sycl::isinf(static_cast<C>(x));
+}
+template <typename T> TL_DEVICE bool isfinite(T x) {
+  using C = typename math_compute_type<T>::type;
+  return sycl::isfinite(static_cast<C>(x));
+}
+
+template <typename T> TL_DEVICE T clz(T x) { return sycl::clz(x); }
+template <typename T> TL_DEVICE T popcount(T x) { return sycl::popcount(x); }
+
+template <typename T> TL_DEVICE T max(T a, T b) { return a > b ? a : b; }
+template <typename T> TL_DEVICE T min(T a, T b) { return a < b ? a : b; }
+
+// Packed x2 helpers used by vectorized reductions.
+template <typename V> TL_DEVICE V add2(V a, V b) { return a + b; }
+template <typename V> TL_DEVICE V sub2(V a, V b) { return a - b; }
+template <typename V> TL_DEVICE V mul2(V a, V b) { return a * b; }
+template <typename V> TL_DEVICE V fma2(V a, V b, V c) { return a * b + c; }
+template <typename V> TL_DEVICE V max2(V a, V b) {
+  V r;
+  r[0] = a[0] > b[0] ? a[0] : b[0];
+  r[1] = a[1] > b[1] ? a[1] : b[1];
+  return r;
+}
+template <typename V> TL_DEVICE V min2(V a, V b) {
+  V r;
+  r[0] = a[0] < b[0] ? a[0] : b[0];
+  r[1] = a[1] < b[1] ? a[1] : b[1];
+  return r;
+}
+template <typename V> TL_DEVICE V abs2(V a) {
+  V r;
+  r[0] = a[0] < 0 ? -a[0] : a[0];
+  r[1] = a[1] < 0 ? -a[1] : a[1];
+  return r;
+}
+
+// ---------------------------------------------------------------------------
+// Sub-group (warp) primitives. `width` partitions the sub-group into
+// segments, as in CUDA's __shfl_*_sync.
+// ---------------------------------------------------------------------------
+
+TL_DEVICE sycl::sub_group sub_group() { return item().get_sub_group(); }
+
+template <typename T> TL_DEVICE T shfl_xor(T value, int lane_mask, int width) {
+  auto sg = sub_group();
+  int lane = static_cast<int>(sg.get_local_linear_id());
+  int src = lane ^ lane_mask;
+  if ((src & ~(width - 1)) != (lane & ~(width - 1))) {
+    src = lane;
+  }
+  return sycl::select_from_group(sg, value, src);
+}
+
+template <typename T> TL_DEVICE T shfl_xor(T value, int lane_mask) {
+  return sycl::permute_group_by_xor(sub_group(), value, lane_mask);
+}
+
+template <typename T> TL_DEVICE T shfl_down(T value, int delta, int width) {
+  auto sg = sub_group();
+  int lane = static_cast<int>(sg.get_local_linear_id());
+  int src = ((lane % width) + delta < width) ? lane + delta : lane;
+  return sycl::select_from_group(sg, value, src);
+}
+
+template <typename T> TL_DEVICE T shfl_up(T value, int delta, int width) {
+  auto sg = sub_group();
+  int lane = static_cast<int>(sg.get_local_linear_id());
+  int src = ((lane % width) >= delta) ? lane - delta : lane;
+  return sycl::select_from_group(sg, value, src);
+}
+
+template <typename T> TL_DEVICE T shfl(T value, int src_lane, int width) {
+  auto sg = sub_group();
+  int lane = static_cast<int>(sg.get_local_linear_id());
+  int src = (lane & ~(width - 1)) + (src_lane & (width - 1));
+  return sycl::select_from_group(sg, value, src);
+}
+
+TL_DEVICE bool any_sync(bool pred) {
+  return sycl::any_of_group(sub_group(), pred);
+}
+TL_DEVICE bool all_sync(bool pred) {
+  return sycl::all_of_group(sub_group(), pred);
+}
+TL_DEVICE unsigned long long ballot(bool pred) {
+  auto mask = sycl::ext::oneapi::group_ballot(sub_group(), pred);
+  unsigned long long bits = 0;
+  mask.extract_bits(bits);
+  return bits;
+}
+TL_DEVICE unsigned long long activemask() { return ballot(true); }
+
+TL_DEVICE int syncthreads_count(int pred) {
+  return sycl::reduce_over_group(item().get_group(), pred ? 1 : 0,
+                                 sycl::plus<int>());
+}
+TL_DEVICE int syncthreads_and(int pred) {
+  return sycl::all_of_group(item().get_group(), pred != 0) ? 1 : 0;
+}
+TL_DEVICE int syncthreads_or(int pred) {
+  return sycl::any_of_group(item().get_group(), pred != 0) ? 1 : 0;
+}
+
+TL_DEVICE void syncthreads() { sycl::group_barrier(item().get_group()); }
+
+} // namespace tl

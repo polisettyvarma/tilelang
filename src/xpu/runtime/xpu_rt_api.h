@@ -1,0 +1,70 @@
+/*!
+ * \file tl/xpu/runtime/xpu_rt_api.h
+ * \brief C ABI between libtilelang and libtilelang_xpu_rt.
+ *
+ * libtilelang owns the XPU runtime module (serialization, argument packing and
+ * launch configuration) but must not link libsycl: a wheel has to import on
+ * hosts without oneAPI, and a second libsycl copy next to PyTorch's would break
+ * queue interop. The SYCL / Level Zero work therefore lives in
+ * libtilelang_xpu_rt, built with icpx and loaded lazily with dlopen on first
+ * launch. It resolves libsycl.so from the process, which is PyTorch's copy.
+ *
+ * Every entry point returns 0 on success. On failure the message is available
+ * from tl_xpu_rt_last_error() on the calling thread.
+ */
+#ifndef TVM_TL_XPU_RUNTIME_XPU_RT_API_H_
+#define TVM_TL_XPU_RUNTIME_XPU_RT_API_H_
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*! \brief Bumped whenever a signature below changes. */
+#define TL_XPU_RT_ABI_VERSION 1
+
+/*! \brief Device binary formats accepted by tl_xpu_rt_program_create. */
+enum TLXPUBinaryFormat {
+  kTLXPUBinarySPIRV = 0,
+  kTLXPUBinaryNative = 1,
+};
+
+typedef int (*tl_xpu_rt_abi_version_t)(void);
+typedef const char *(*tl_xpu_rt_last_error_t)(void);
+
+/*! \brief Wrap a device binary; it is copied, and built lazily per device. */
+typedef int (*tl_xpu_rt_program_create_t)(const void *binary, size_t size,
+                                          int format, const char *build_options,
+                                          void **out_program);
+typedef void (*tl_xpu_rt_program_destroy_t)(void *program);
+
+/*!
+ * \brief Look up a kernel of \p program for the context/device of \p queue.
+ * \param queue A `sycl::queue*`, e.g. from TVMFFIEnvGetStream(kDLOneAPI, id).
+ * The returned handle is owned by the program and cached per device.
+ */
+typedef int (*tl_xpu_rt_get_kernel_t)(void *program, void *queue,
+                                      const char *kernel_name,
+                                      void **out_kernel);
+
+/*!
+ * \brief Enqueue \p kernel on \p queue with an nd_range<3>.
+ * \param global SYCL global range in SYCL dimension order (dim 2 fastest).
+ * \param local SYCL work-group range in the same order.
+ * \param arg_values Address of each argument value.
+ * \param arg_sizes Size in bytes of each argument value.
+ * \param arg_is_pointer Nonzero when the argument is a USM pointer.
+ */
+typedef int (*tl_xpu_rt_launch_t)(void *queue, void *kernel,
+                                  const size_t global[3], const size_t local[3],
+                                  int num_args, void *const *arg_values,
+                                  const size_t *arg_sizes,
+                                  const int *arg_is_pointer);
+
+#ifdef __cplusplus
+} // extern "C"
+#endif
+
+#endif // TVM_TL_XPU_RUNTIME_XPU_RT_API_H_

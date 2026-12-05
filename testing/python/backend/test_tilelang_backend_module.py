@@ -18,6 +18,7 @@ def test_builtin_backend_modules_are_explicit():
         "webgpu": (("webgpu",), ["tvm_ffi"]),
         "ascend": (("ascend",), ["tvm_ffi", "cython"]),
         "pto": (("ascend",), ["tvm_ffi", "pto"]),
+        "xpu": (("xpu",), ["tvm_ffi"]),
     }
 
     assert {

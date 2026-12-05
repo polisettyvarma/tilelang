@@ -338,6 +338,7 @@ and the selected execution backend decides whether and when it is invoked.
 | `tilelang/cpu` | `c`, `llvm` | CPU pipeline, codegen, and scalar CPU tile-op implementations. |
 | `tilelang/metal` | `metal` | Metal pipeline, codegen, host hook, and Metal language extensions. |
 | `tilelang/webgpu/backend.py` | `webgpu` | WebGPU compiler component registration. |
+| `tilelang/xpu` | `xpu` | Intel GPU: SYCL free-function codegen to SPIR-V (icpx), TileLang-owned runtime module launched on the PyTorch XPU queue through `tvm_ffi`. |
 
 ## Common Backend Infrastructure
 

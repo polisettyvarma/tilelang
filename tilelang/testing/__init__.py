@@ -27,6 +27,7 @@ __all__ = [
     "main",
     "ascend_backend_compiled",
     "requires_ascend",
+    "requires_xpu",
     "requires_cutedsl",
     "requires_cuda_compute_version",
     "without_kernel_cache",
@@ -138,6 +139,30 @@ requires_ascend = Feature(
     "Ascend",
     compile_time_check=ascend_backend_compiled,
     run_time_check=_ascend_device_available,
+)
+
+
+def _xpu_runtime_available() -> bool | str:
+    """Whether XPU kernels can be compiled (icpx) and launched (runtime + device)."""
+    try:
+        from tilelang.contrib import icpx
+        from tilelang.xpu.target import check_xpu_availability
+
+        icpx.find_icpx()
+    except Exception as err:
+        return str(err)
+    if not check_xpu_availability():
+        return "No Intel XPU device is visible to torch.xpu"
+    return True
+
+
+# Like requires_ascend: `xpu` is a TileLang target kind without a TVM runtime,
+# so target_kind_enabled/target_kind_hardware stay unset and availability is
+# checked through icpx and torch.xpu instead.
+requires_xpu = Feature(
+    "xpu",
+    "Intel XPU",
+    run_time_check=_xpu_runtime_available,
 )
 
 

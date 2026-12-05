@@ -1,0 +1,1298 @@
+# Intel XPU Backend: Feasibility Study and Design
+
+**Status:** proposal / design only. No implementation exists yet.
+**Target hardware used for the study:** 8× Intel Arc Pro B60 (Battlemage, Xe2,
+PCI id `e211`), Level Zero driver 1.15.39122, OpenCL NEO 26.27, oneAPI DPC++
+2026.1.
+**Scope:** how an Intel GPU ("XPU") backend fits TileLang's architecture, which
+code-generation route to take, what must change, and a phased plan.
+
+> Diagrams use Mermaid (rendered by GitHub / VS Code). In Sphinx they appear as
+> code blocks; ASCII versions are given for the most important ones.
+
+---
+
+## 0. TL;DR
+
+| Question | Answer |
+| --- | --- |
+| Is XPU support feasible? | **Yes.** Hardware, driver and toolchain expose everything TileLang needs (SLM, barriers, sub-groups, DPAS matrix engine, 2D block I/O, fp16/bf16, float atomics). All critical paths were probed on the B60 (Section 5). |
+| Recommended route | **New SYCL C++ device codegen** (`CodeGenTileLangXPU`) + **TileLang-owned SYCL runtime module**, executed through the existing **`tvm_ffi`** execution backend. |
+| Does TVM already support Intel GPUs? | Only indirectly. TVM's `opencl` codegen emits basic OpenCL C (no DPAS, no bf16, `cl_mem` runtime, not interoperable with PyTorch XPU memory); `vulkan` emits GLCompute SPIR-V (unusable by Level Zero/OpenCL, NV-only coop-matrix). No oneAPI/SYCL/Level-Zero support exists. |
+| Where does the code live? | **Entirely in this repo.** Following the Ascend precedent, TileLang registers its own TVM target kind, runtime module and DeviceAPI from `src/xpu/` — no TVM fork changes required. |
+| External dependencies | oneAPI DPC++ (icpx, ocloc, Level Zero) and PyTorch XPU wheels (install-time deps, not code changes). tvm-ffi already supports XPU devices and `sycl::queue*` streams (apache/tvm-ffi#888, v0.1.16); **No pin change is required**: the versions TileLang already allows (0.1.11/0.1.12) work for XPU (P10). |
+| Kernel load path | SYCL C++ → SPIR-V (`icpx -fsycl-device-only`) → optional native zebin (`ocloc`) → Level Zero `zeModuleCreate` → `sycl::kernel` via interop → launched on PyTorch's queue. Verified end to end on the B60 (P6/P7); this is the same load path Intel's Triton backend uses in production. |
+| Production reference | [intel/intel-xpu-backend-for-triton](https://github.com/intel/intel-xpu-backend-for-triton) (MIT). Its launcher, arch detection, DPAS layout, 2D block I/O and prefetch pipelining are the main design references (Section 12). [sgl-project/sgl-kernel-xpu](https://github.com/sgl-project/sgl-kernel-xpu) (MIT) supplies production SYCL idioms, build flags and BMG tile shapes (Section 13). |
+| Biggest risks | DPAS layout/emitter work to reach competitive GEMM performance. PyTorch interop (stream capture, single shared `libsycl`) was **verified in Phase 0** (Section 5.1). |
+
+---
+
+## 1. Repository Architecture
+
+### 1.1 Layers
+
+```mermaid
+flowchart TB
+    subgraph User["User code"]
+        K["@tilelang.jit kernel<br/>T.Kernel / T.copy / T.gemm / T.Pipelined"]
+    end
+
+    subgraph Front["Frontend (backend-neutral)"]
+        L["tilelang/language<br/>(common DSL + per-backend dialects)"]
+        P["Parser → TIR PrimFunc with tile ops<br/>(tl.copy, tl.gemm, tl.reduce …)"]
+    end
+
+    subgraph Ctx["Backend resolution (once per compile)"]
+        BC["create_backend_context()<br/>tilelang/backend/module.py"]
+        REG["Backend registry<br/>cuda · cutedsl · rocm · metal · cpu · webgpu · ascend · pto<br/>(+ xpu)"]
+    end
+
+    subgraph Comp["Compiler (backend-owned)"]
+        PP["PassPipeline<br/>tilelang/&lt;backend&gt;/pipeline.py"]
+        OPS["Tile-op impls<br/>C++: src/&lt;backend&gt;/op/*.cc<br/>Py: tilelang/&lt;backend&gt;/op/gemm/*"]
+        SPLIT["SplitHostDevice"]
+        HCG["Host codegen (C / LLVM)<br/>shared"]
+        DCG["Device codegen<br/>src/&lt;backend&gt;/codegen"]
+    end
+
+    subgraph Exec["Execution backends (shared)"]
+        TVMFFI["tvm_ffi"]
+        CY["cython"]
+        NV["nvrtc"]
+        TO["torch"]
+    end
+
+    subgraph RT["Runtime"]
+        RM["Runtime module<br/>(CUDA / ROCm / Metal / Ascend / XPU)"]
+        DEV["Device + framework stream<br/>(PyTorch tensors via DLPack)"]
+    end
+
+    K --> L --> P --> BC
+    REG -. selects .-> BC
+    BC --> PP
+    OPS -. invoked by LowerTileOp / LayoutInference .-> PP
+    PP --> SPLIT
+    SPLIT --> HCG
+    SPLIT --> DCG
+    HCG --> TVMFFI
+    DCG --> TVMFFI
+    DCG --> CY
+    DCG --> NV
+    DCG --> TO
+    TVMFFI --> RM --> DEV
+```
+
+ASCII view of the same ownership split (from `tilelang/backend/README.md`):
+
+```text
+target-backend language dialect          tilelang/<backend>/language
+        │
+        ▼
+    frontend IR (TIR + tile ops)
+        │
+        ▼
+shared BackendContext resolution         tilelang/backend/module.py
+  - selects target backend (BackendModule)
+  - selects compatible ExecutionBackend
+        │
+        ▼
+target-backend PassPipeline              tilelang/<backend>/pipeline.py
+        │
+        ▼
+host/device split
+        ├──────────► HostCodegen ─────┐   (shared c/llvm)
+        └──────────► DeviceCodegen ───┤   src/<backend>/codegen
+                                      ▼
+                       shared ExecutionBackend
+                           Build → Load → Launch   tilelang/jit/adapter/*
+```
+
+### 1.2 What a target backend owns
+
+| Area | Files (pattern) | XPU equivalent |
+| --- | --- | --- |
+| Language dialect | `tilelang/<b>/language/` | `tilelang/xpu/language/` (common + DPAS / sub-group helpers) |
+| Target + context contribution | `tilelang/<b>/target.py`, `backend.py`, `execution_backend.py`; native `src/<b>/target_utils.*` | `tilelang/xpu/target.py`, `src/xpu/target.cc` (registers the kind) |
+| Pass pipeline | `tilelang/<b>/pipeline.py` | `tilelang/xpu/pipeline.py` (start from ROCm's) |
+| Host/device codegen | `tilelang/<b>/codegen.py`, `src/<b>/codegen/`, `src/tl_templates/<b>/` | `CodeGenTileLangXPU` (SYCL C++), `src/tl_templates/xpu/*.h` |
+| Tile-op impls | `src/<b>/op/*.cc` (copy/fill/reduce/…), `tilelang/<b>/op/gemm/` | same under `xpu` |
+| Execution compatibility | `ExecutionBackendSpec` list | `tvm_ffi` only (decision: no `cython`, `nvrtc` or `torch` for XPU) |
+| Runtime (only when TVM lacks one) | Ascend: `src/ascend/runtime/` | `src/xpu/runtime/` (SYCL module + DeviceAPI) |
+
+### 1.3 Existing backends and how they map to TVM
+
+| Backend | TVM kind | Device code | Compiled by | Runtime module | Default execution |
+| --- | --- | --- | --- | --- | --- |
+| CUDA | `cuda` | CUDA C++ | nvcc / NVRTC | TVM CUDA module | `tvm_ffi` |
+| ROCm | `hip` | HIP C++ | hipcc (Python callback) | TVM ROCm module | `tvm_ffi` |
+| Metal | `metal` | MSL | runtime (MPS) | TVM Metal / torch.mps | `torch` |
+| WebGPU | `webgpu` | WGSL (TVM codegen) | — | TVM | `tvm_ffi` |
+| Ascend | `ascend` (**registered by TileLang**) | Ascend C | bisheng (Python callback) | **TileLang-owned** `AscendModuleNode` | `tvm_ffi` |
+| **XPU (proposed)** | `xpu` (**registered by TileLang**, `kDLOneAPI`) | **SYCL C++** | icpx → SPIR-V (+ ocloc → zebin) | **TileLang-owned** `XPUModuleNode` (TVM has none) | `tvm_ffi` |
+
+XPU is structurally "**ROCm's compiler slice + Ascend's runtime slice**".
+
+**Why not a "TVM XPU module" like "TVM CUDA module"?** TVM has no SYCL,
+oneAPI or Level Zero runtime: there is no `src/runtime/sycl`, and `kDLOneAPI`
+is only a device-name mapping. Its OpenCL runtime uses `cl_mem` buffers, which
+are not PyTorch's USM pointers, and its Vulkan runtime runs a different kernel
+model. The SYCL runtime module must therefore be written either way. v1 keeps
+it in TileLang (`src/xpu/runtime/`, the Ascend precedent), which:
+
+* keeps it to one repo with no submodule bumps;
+* keeps `libsycl` out of the TVM build, isolated in a lazily loaded library
+  linked to PyTorch's `libsycl` (validated in P9).
+
+It registers under the same keys a TVM runtime would use
+(`ffi.Module.create.xpu`, `ffi.Module.load_from_bytes.xpu`). Moving it into
+the TileLang TVM fork later is therefore a file move, invisible to codegen,
+`tvm_ffi`, the cache and export (open question 5).
+
+---
+
+## 2. Compile Flow Walkthrough (code-level)
+
+### 2.1 Call sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as User
+    participant J as tilelang.jit / JITKernel<br/>(jit/__init__.py, jit/kernel.py)
+    participant C as create_backend_context<br/>(backend/module.py:342)
+    participant E as engine/lower.py
+    participant PP as BackendModule.lower → PassPipeline
+    participant DC as DeviceCodegen (target.build.tilelang_*)
+    participant HC as HostCodegen (c/llvm)
+    participant A as Execution adapter (tvm_ffi.py)
+    participant R as Runtime module
+
+    U->>J: matmul.compile(M=…,N=…,K=…)
+    J->>C: target="auto", execution_backend="auto"
+    C->>C: determine_target → detectors (cuda, hip, metal, ascend, +xpu)
+    C->>C: pick BackendModule by target.kind (+ supports_target)
+    C->>C: pick ExecutionBackendSpec (first available in manifest order)
+    C-->>J: BackendContext (immutable)
+    J->>E: lower_with_context(mod, context)
+    E->>E: PreLowerSemanticCheck
+    E->>PP: context.lower(mod)
+    PP-->>E: lowered IRModule (host + device PrimFuncs)
+    E->>E: Filter host / device funcs
+    E->>DC: context.codegen_device(device_mod, compile_device)
+    DC-->>E: runtime module (binary or source)
+    E->>HC: context.codegen_host(host_mod)
+    HC-->>E: host module, then host.import_module(device)
+    E-->>J: CompiledArtifact
+    J->>A: _create_adapter_from_artifact (dispatch by execution name)
+    U->>A: kernel(a, b)
+    A->>R: host func → device func(args, grid, block, stream)
+```
+
+Key functions, in order:
+
+| Step | Function | Location |
+| --- | --- | --- |
+| 1 | `JITImpl.compile` / `tilelang.compile` → `cached(...)` | `tilelang/jit/__init__.py:664,117`, `tilelang/cache/` |
+| 2 | `JITKernel.__init__` → `create_backend_context` | `tilelang/jit/kernel.py:66,114`, `tilelang/backend/module.py:342` |
+| 3 | `determine_target` / `auto_detect_target` | `tilelang/backend/target.py:155,99` |
+| 4 | `_compile_artifact` → `lower_with_context` | `tilelang/jit/kernel.py:299`, `tilelang/engine/lower.py:150` |
+| 5 | `lower_to_host_device_ir` → `context.lower` | `tilelang/engine/lower.py:109` |
+| 6 | `device_codegen[_without_compile]` | `tilelang/engine/lower.py:99,104` |
+| 7 | `host_codegen` (LowerTVMBuiltin, hooks, c/llvm) | `tilelang/engine/lower.py:65` |
+| 8 | `_create_adapter_from_artifact` | `tilelang/jit/kernel.py:335` |
+
+### 2.2 Pass pipeline (ROCm/WebGPU-style SIMT pipeline — the XPU starting point)
+
+```mermaid
+flowchart LR
+    subgraph A["1 · Bind & launch"]
+        a1[BindTarget] --> a2[MaterializeKernelLaunch]
+    end
+    subgraph B["2 · Normalize & verify"]
+        b1[LegalizeNegativeIndex] --> b2[InjectAssumes] --> b3[Simplify] --> b4[VerifyReducer* / VerifyBufferInit]
+    end
+    subgraph C["3 · Pipelining"]
+        c1[PipelinePlanning] --> c2[InjectSoftwarePipeline]
+    end
+    subgraph D["4 · Tile ops"]
+        d1[LayoutInference] --> d2[LowerTileOp]
+    end
+    subgraph E["5 · Memory & vectors"]
+        e1[LegalizeVectorizedLoop] --> e2[LegalizeSafeMemoryAccess] --> e3[LowerOpaqueBlock] --> e4[FlattenBuffer] --> e5[VectorizeLoop] --> e6[StorageRewrite / UnrollLoop]
+    end
+    subgraph F["6 · Device split"]
+        f1[LowerThreadAllreduce] --> f2[SplitHostDevice] --> f3[MergeSharedMemoryAllocations] --> f4["ThreadSync(shared)"] --> f5[MakePackedAPI] --> f6[LowerDeviceKernelLaunch]
+    end
+    A --> B --> C --> D --> E --> F
+```
+
+ROCm's pipeline has **no ROCm-only passes**. Target behaviour enters through
+(a) target attributes read by shared passes (`thread_warp_size`,
+`max_num_threads`), (b) target predicates in a few shared passes, and (c) the
+per-backend tile-op implementations invoked by `LayoutInference`/`LowerTileOp`.
+The XPU pipeline can start as a copy of ROCm's.
+
+### 2.3 Tile-op dispatch (how `T.gemm` becomes Intel instructions)
+
+```mermaid
+flowchart TB
+    G["T.gemm(A_shared, B_shared, C_local)"] --> N["GemmNode (src/op/gemm.cc)"]
+    N --> R1{"ResolveGemmImpl<br/>registry: match_target(target)"}
+    R1 -->|TargetIsCuda| CU["cuda.Gemm → 'cuda.mma' / 'cuda.wgmma' / 'cuda.fma'"]
+    R1 -->|TargetIsRocm| RO["rocm.Gemm → 'rocm.mfma' / 'rocm.wmma'"]
+    R1 -->|TargetIsXPU| XP["xpu.Gemm (src/xpu/op/gemm.cc)<br/>SelectInst → 'xpu.dpas' | 'xpu.fma'"]
+    XP --> PY{"Python registry<br/>tilelang/tileop/gemm/registry.py"}
+    PY --> DP["GemmDPAS (tilelang/xpu/op/gemm/gemm_dpas.py)<br/>uses DPASIntrinEmitter"]
+    PY --> FM["GemmFMA (SIMT fallback)"]
+    DP --> TIR["TIR: tl.xpu_dpas(...), tl.xpu_block_load(...)"]
+    TIR --> CG["CodeGenTileLangXPU →<br/>__spirv_SubgroupMatrixMultiplyAccumulateINTEL / joint_matrix"]
+```
+
+All other tile ops (`copy`, `fill`, `reduce`, `atomic_add`, `atomic_reduce`,
+`transpose`, `cumsum`, `finalize_reducer`) use C++ registries in `src/op/*.cc`
+keyed by `match_target`. **There is no fallback** — an unregistered target
+fails with "requires a target-specific implementation". Reusable SIMT
+building blocks already exist in `src/backend/common/op/*.h`, which ROCm,
+Metal and WebGPU wrap.
+
+---
+
+## 3. Kernel Walkthrough: `examples/gemm/example_gemm.py` on XPU
+
+```python
+@tilelang.jit
+def matmul(A, B, block_M, block_N, block_K, dtype=T.float16, accum_dtype=T.float32):
+    ...
+    with T.Kernel(T.ceildiv(N, block_N), T.ceildiv(M, block_M), threads=128) as (bx, by):
+        A_shared = T.alloc_shared((block_M, block_K), dtype)
+        B_shared = T.alloc_shared((block_K, block_N), dtype)
+        C_local  = T.alloc_fragment((block_M, block_N), accum_dtype)
+        T.clear(C_local)
+        for k in T.Pipelined(T.ceildiv(K, block_K), num_stages=3):
+            T.copy(A[by * block_M, k * block_K], A_shared)
+            T.copy(B[k * block_K, bx * block_N], B_shared)
+            T.gemm(A_shared, B_shared, C_local)
+        T.copy(C_local, C[by * block_M, bx * block_N])
+```
+
+### 3.1 Stage by stage, compared with CUDA and HIP
+
+The example is an fp16 GEMM, block tile 128×128×32, `threads=128`,
+`T.Pipelined(num_stages=3)`. The comparison targets are **CUDA sm80
+(Ampere)**, **HIP gfx942 (CDNA3 / MI300)** and **XPU BMG (Xe2)**. CUDA and HIP
+describe what the code in this repo does today; XPU is the proposed design.
+
+```mermaid
+flowchart TB
+    S0["<b>1 · DSL</b><br/>T.Kernel grid=(N/128, M/128), threads=128<br/>T.copy / T.gemm on tiles"]
+    S1["<b>2 · TIR + tile ops</b><br/>blockIdx bound, tl.copy / tl.gemm / tl.fill<br/>scopes: global / shared / local.fragment"]
+    S2["<b>3 · Gemm instruction + warp partition</b><br/>backend SelectInst + ComputeWarpPartition"]
+    S3["<b>4 · LayoutInference</b><br/>fragment layout of C_local, shared layouts of A/B"]
+    S4["<b>5 · Pipelining</b><br/>PipelinePlanning + InjectSoftwarePipeline"]
+    S5["<b>6 · LowerTileOp</b><br/>copy → per-thread loads/stores, gemm → MMA loop"]
+    S6["<b>7 · Generic lowering</b><br/>flatten, vectorize, storage rewrite, unroll"]
+    S7["<b>8 · SplitHostDevice + ThreadSync</b><br/>barriers, MakePackedAPI"]
+    S8H["<b>9a · Host codegen</b> (shared C/LLVM)"]
+    S8D["<b>9b · Device codegen</b><br/>CUDA C++ / HIP C++ / SYCL C++"]
+    S9["<b>10 · Build + launch</b><br/>runtime module on the framework stream"]
+    S0 --> S1 --> S2 --> S3 --> S4 --> S5 --> S6 --> S7
+    S7 --> S8H --> S9
+    S7 --> S8D --> S9
+```
+
+Stages 1, 2 and 7 are **shared and identical** on all three. Stages 3–6, 9b and
+10 are where backends differ.
+
+| # | Stage | CUDA sm80 | HIP gfx942 (CDNA3) | XPU BMG (proposed) |
+| --- | --- | --- | --- | --- |
+| 1–2 | DSL → TIR with tile ops | shared | shared | shared |
+| 3 | **Instruction choice** (`SelectInst`) | `cuda.mma` (`src/cuda/op/gemm.cc:34`); `mma.sync.m16n8k16` | `rocm.mfma` (`src/rocm/op/gemm.cc`); `v_mfma_f32_16x16x16f16` | `xpu.dpas`; DPAS 8×16×16 (`repeatCount=8`, `executionSize=16`) |
+| 3 | **Warp unit / count** for 128 threads | warp = 32 → **4 warps** | wavefront = 64 → **2 wavefronts** (block must be ≥ 64 threads, `src/rocm/op/gemm.cc:154`) | sub-group = 16 → **8 sub-groups** |
+| 3 | **Warp partition** (default `Square` policy over 128×128) | 2×2 → each warp **64×64** (`src/cuda/op/gemm.cc:225`, per-warp tile 16×8) | 2×1 → each wave **64×128** (per-wave tile 16×16) | 4×2 → each sub-group **32×64** (XPU's own partition with an 8×16 unit) |
+| 3 | MMA calls per warp per K=16 step | 4×8 = 32 `mma.sync` | 4×8 = 32 MFMA | 4×4 = 16 DPAS |
+| 4 | **C_local fragment layout** | mma accumulator layout (each lane holds 2×2 of each 16×8 tile) | MFMA accumulator layout (each lane holds 4 rows of one column per 16×16 tile) | DPAS layout: lane *l* holds column *l*, element *i* = row *i* (`float8` per 8×16 tile) |
+| 4 | **A/B shared layout** | **swizzled** (`make_swizzled_layout`) so `ldmatrix` is bank-conflict-free | MFMA-friendly layout with swizzle/padding | MVP: plain row-major; B may be stored **VNNI-interleaved** (pairs along K), so each lane's `int8` B operand is one SLM read. Later: no SLM for A/B at all (2D block loads straight into registers, 7.4) |
+| 5 | **Pipelining** (`num_stages=3`) | **async**: `TargetCudaHasAsyncCopy` → `cp.async` + commit/wait groups; 3 SLM buffers; loads for k+2 in flight during gemm of k | **stripped**: on every ROCm target except gfx950, `PipelinePlanning` removes `num_stages` and the loop runs **sequentially** (`src/transform/pipeline_planning.cc:1150`) | **synchronous multi-buffering**: `TargetHasAsyncCopy=false`, so stages and buffers are kept but copies are ordinary loads/stores (as on Metal/WebGPU). Phase 3: 2D block **prefetch** k+2 ahead, the Triton/sycl-tla replacement for `cp.async` |
+| 6 | **copy global → shared** | 16 B `cp.async` per thread (8 halves); A tile 4096 halves → 4 issues/thread | 16 B vectorized global load → `ds_write` (LDS) | 16 B vectorized load (`sycl::vec<half,8>`) → SLM store; later `__spirv_Subgroup2DBlockLoadINTEL` |
+| 6 | **shared → registers** | `ldmatrix.x4` | `ds_read` (`ds_read_b64_tr_b16` on gfx950) | sub-group SLM reads into `short8` (A) / `int8` (B, VNNI) |
+| 6 | **gemm inner op** | `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32` | `__builtin_amdgcn_mfma_f32_16x16x16f16` | `__spirv_SubgroupMatrixMultiplyAccumulateINTEL(16, a, b, c, flags)` |
+| 6 | **epilogue C_local → global** (fp32 → fp16) | per-lane scattered 2-element stores | per-lane stores along the MFMA output layout | lane *l* writes column *l* of each row, so 16 lanes write 16 consecutive halves per row (naturally coalesced); later a 2D block store |
+| 7 | flatten / vectorize / unroll | shared | shared | shared (`thread_warp_size=16` must be set; several passes default to 32 or 1) |
+| 8 | **Barriers** (`ThreadSync("shared")`) | `__syncthreads()` | `__syncthreads()` (HIP) | `sycl::group_barrier(grp)` or `item.barrier(local_space)` |
+| 8 | Host/device split, packed API | shared; device check `kDLCUDA` | shared; `kDLROCM` | shared; `kDLOneAPI` |
+| 9a | Host codegen | shared C/LLVM | shared C/LLVM | shared C/LLVM |
+| 9b | **Device codegen** | `CodeGenTileLangCUDA` → CUDA C++ + `tl_templates/cuda` (CuTe) | `CodeGenTileLangHIP` → HIP C++ + `tl_templates/hip` | `CodeGenTileLangXPU` → SYCL C++ free-function kernel + `tl_templates/xpu` |
+| 10 | **Compile** | nvcc or NVRTC → cubin | hipcc → hsaco (`tilelang_callback_hip_compile`) | icpx → SPIR-V (+ ocloc → zebin) (`tilelang_callback_xpu_compile`) |
+| 10 | **Runtime module** | TVM `CUDAModuleNode` (`3rdparty/tvm/src/runtime/cuda`) | TVM `ROCMModuleNode` (`3rdparty/tvm/src/runtime/rocm`) | TileLang `XPUModuleNode` (`src/xpu/runtime`); TVM has none |
+| 10 | **Launch** | `cuLaunchKernel(grid, block, smem, stream)` | `hipModuleLaunchKernel(…)` | `queue.submit` → `set_arg` + `parallel_for(nd_range)` with SYCL's reversed dims |
+| 10 | **Stream** | torch CUDA stream via tvm-ffi | torch (HIP masquerading as CUDA) stream via tvm-ffi | torch XPU `sycl::queue*` via tvm-ffi (verified, P8/P10) |
+
+#### Resource budget for this kernel
+
+| Resource | CUDA sm80 | HIP gfx942 | XPU BMG |
+| --- | --- | --- | --- |
+| Accumulator per lane | 64×64 / 32 = **128 fp32** | 64×128 / 64 = **128 fp32** | 32×64 / 16 = **128 fp32** |
+| Register file per lane | 255 32-bit regs | 512 VGPR+AGPR | **128 GRF** (default) or **256** (large-GRF mode). One SIMD16 fp32 value fills one 64-byte GRF |
+| Fits? | yes | yes | **Not in 128-GRF mode.** The accumulators alone use all 128 GRFs, so this tile needs **256-GRF mode** (spill-driven retry, 7.6) or 256 threads (16 sub-groups, 32×32 each). sgl-kernel-xpu's 128×128×32 BMG GEMM uses this same 8-sub-group layout with 256 GRF |
+| Shared memory per stage | A 8 KiB + B 8 KiB = 16 KiB | 16 KiB | 16 KiB |
+| Shared memory total | 3 stages = 48 KiB (of 164 KiB) | 16 KiB (pipelining stripped) | 3 stages = 48 KiB (of 128 KiB SLM) |
+| Latency hiding | `cp.async` overlaps the next tiles' loads with MMA | none in this loop (sequential) | MVP: hardware threads per XVE plus multi-buffering; Phase 3: 2D block prefetch |
+
+#### Takeaways
+
+1. **Same TileLang program, three instruction sets.** Only stages 3–6, 9b
+   and 10 are backend code, which is the same split that lets ROCm reuse
+   everything else.
+2. **XPU's unit is half of CUDA's warp.** With 16 lanes and an 8×16 DPAS
+   tile, the same 128 threads become 8 sub-groups, so XPU needs its own warp
+   partition and its own fragment layouts (`dpas_layout.py`). The CUDA ones
+   (`gemm_layouts.cc`, which asserts multiples of 32) are not reused.
+3. **Registers are the tight resource on XPU, not shared memory.** Autotuner
+   defaults and the GRF policy must account for it (13.4).
+4. **XPU pipelining is better than ROCm's today and worse than CUDA's until
+   Phase 3.** XPU keeps multi-buffering where ROCm strips it, but without an
+   async copy the real overlap only comes with prefetch.
+
+### 3.2 Concept mapping: what XPU must match vs. what is CUDA-only
+
+XPU does **not** need every CUDA feature. It must implement TileLang's
+**language semantics**: everything a portable kernel written with the common
+`tilelang.language` can express. CUDA-specific hardware features are reached
+through the CUDA dialect (`tilelang.cuda.language`) or through CUDA-only
+lowerings, and portable kernels do not depend on them. Each row is classified:
+
+* **Required:** part of the common language; XPU must support it for portable
+  kernels to run.
+* **Equivalent:** a CUDA performance mechanism with an Intel counterpart. Use
+  it for speed; correctness does not depend on it.
+* **CUDA-only:** no Intel equivalent. Reject with a clear message if a
+  CUDA-dialect kernel uses it on XPU.
+
+| TileLang / CUDA concept | Required for XPU? | Intel Xe2 hardware | SYCL emission |
+| --- | --- | --- | --- |
+| block (`blockIdx`) | **Required** | work-group on an Xe-core | `get_group_id(d)`. SYCL dims are reversed (last dim is fastest): map `x→2`, `y→1`, `z→0` |
+| thread (`threadIdx`) | **Required** | work-item (SIMD lane of a hardware thread) | `get_local_id(d)` |
+| warp (32) | **Required** (as a concept: warp-level ops, `T.get_warp_idx`, warp partition) | **sub-group (16 or 32)**; DPAS needs **SIMD16** | `sub_group_size<16>` kernel property; `thread_warp_size=16` target attr |
+| `__shared__` / `shared.dyn` | **Required** (`T.alloc_shared`) | SLM, 128 KiB per Xe-core (B60) | `group_local_memory_for_overwrite<T[N]>` (static) / work-group scratch memory (dynamic) |
+| `__syncthreads()` | **Required** (inserted by `ThreadSync`) | work-group barrier | `sycl::group_barrier(grp)` / `item.barrier(local_space)` |
+| `__shfl_*_sync` | **Required** (reductions, `T.reduce_*`, allreduce) | sub-group shuffle | `select_from_group`, `permute_group_by_xor`, `shift_group_left`, `reduce_over_group` |
+| `atomicAdd` / `atomicMax` … | **Required** (`T.atomic_add` etc.) | native int and float atomics (`cl_ext_float_atomics`) | `sycl::atomic_ref<…>` |
+| `T.gemm` | **Required**, via FMA (MVP) or DPAS | — | `xpu.fma` / `xpu.dpas` |
+| fp16 / bf16 / fp32 / int8 types | **Required** | native | `sycl::half`, `sycl::ext::oneapi::bfloat16` |
+| fp8 types | Required later (common dtype) | conversions on CRI, emulated on BMG | deferred |
+| stream / device pointer | **Required** | in-order SYCL queue; USM pointers | `sycl::queue*` from tvm-ffi; raw `T*` |
+| `mma.sync` / `wgmma` / `tcgen05` | **Equivalent** (instruction behind `T.gemm`) | **DPAS** (XMX) 8×16×16 fp16/bf16 → fp32, 8×16×32 int8 | `__spirv_SubgroupMatrixMultiplyAccumulateINTEL` |
+| `ldmatrix` / `stmatrix` | **Equivalent** | sub-group block reads / 2D block I/O | `__spirv_Subgroup2DBlockLoadINTEL` / `…StoreINTEL` |
+| `cp.async` + software pipeline | **Equivalent** (`T.Pipelined` must still run, possibly without overlap) | no async copy; 2D block **prefetch** | `TargetHasAsyncCopy=false`; `__spirv_Subgroup2DBlockPrefetchINTEL` |
+| TMA (bulk tensor copy) | **Equivalent** (as a copy mechanism) | 2D block load with hardware bounds and zero fill | same intrinsics |
+| shared-memory swizzle | **Equivalent** (layout choice) | SLM bank behaviour differs; often unnecessary with 2D block I/O | layout inference choice |
+| named barriers / `bar.sync id` | **Equivalent** | split barriers, named sub-group barriers | `intel_manageable_barrier_*`, `cl_khr_subgroup_named_barrier` |
+| thread-block clusters, distributed shared memory | **CUDA-only** | none | reject in `MaterializeKernelLaunch` |
+| `mbarrier`, warp specialization with TMA producers | **CUDA-only** (as CUDA constructs) | none directly | reject; split barriers may give an XPU-specific design later |
+| tensor memory (`tcgen05` TMEM), WGMMA async groups | **CUDA-only** | none | reject in `xpu.Gemm::SelectInst` |
+| PTX inline asm, `T.ptx_*` intrinsics, CUDA graphs, CUPTI | **CUDA-only** | — | reject; profiler uses `torch.xpu.Event` |
+
+**Rule of thumb:** if a kernel uses only the common `tilelang.language`, it
+must compile and run on XPU (MVP). If it imports `tilelang.cuda.language` and
+uses CUDA-only constructs, XPU fails at lowering with a message naming the
+construct, as ROCm and Metal do today. It never fails later in the driver or
+compiler.
+
+### 3.3 What the generated device code would look like (illustrative)
+
+```cpp
+// generated by CodeGenTileLangXPU (sketch)
+#include <sycl/sycl.hpp>
+#include <tl_templates/xpu/common.h>   // types, bf16, vector helpers
+#include <tl_templates/xpu/gemm.h>     // DPAS wrappers / fragment helpers
+#include <tl_templates/xpu/reduce.h>   // sub-group AllReduce
+namespace syclex = sycl::ext::oneapi::experimental;
+
+extern "C" SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclex::nd_range_kernel<3>))
+SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclex::sub_group_size<16>))
+void main_kernel(const sycl::half* __restrict__ A,
+                 const sycl::half* __restrict__ B,
+                 sycl::half* __restrict__ C) {
+  auto it  = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+  auto grp = it.get_group();
+  const int bx = grp.get_group_id(2), by = grp.get_group_id(1);
+  const int tx = it.get_local_id(2);
+  auto& A_shared = *sycl::ext::oneapi::group_local_memory_for_overwrite<sycl::half[128 * 32]>(grp);
+  auto& B_shared = *sycl::ext::oneapi::group_local_memory_for_overwrite<sycl::half[32 * 128]>(grp);
+  float C_local[...];                       // DPAS accumulator fragments (float8 per micro-tile)
+  ...
+  for (int k = 0; k < K / 32; ++k) {
+    /* vectorized global→SLM copies */
+    sycl::group_barrier(grp);
+    /* tl::xpu::dpas_8x16x16(acc, a_frag, b_frag) */
+    sycl::group_barrier(grp);
+  }
+  /* fragment → global store */
+}
+```
+
+---
+
+## 4. Hardware & Toolchain Capability (measured on this machine)
+
+| Capability | B60 / driver | Needed for |
+| --- | --- | --- |
+| Max work-group size | 1024 | `max_num_threads` |
+| Sub-group sizes | 16, 32 | `thread_warp_size` |
+| Local memory (SLM) | 128 KiB | `max_shared_memory_per_block` |
+| Compute units (XVEs) | 160 | carver / autotuning heuristics |
+| Global memory | 22.7 GiB | — |
+| `cl_intel_subgroup_matrix_multiply_accumulate` (+ `_tf32`) | yes | DPAS GEMM |
+| `cl_intel_subgroup_2d_block_io`, `_buffer_prefetch` | yes | tile loads, pipelining |
+| `cl_khr_fp16`, `cl_intel_bfloat16_conversions`, `cl_khr_fp64` | yes | dtypes |
+| `cl_ext_float_atomics`, int64 atomics | yes | `atomic_add`, reducers |
+| `cl_khr_subgroup_*` (shuffle, ballot, clustered reduce, non-uniform arithmetic) | yes | allreduce, warp ops |
+| `cl_intel_split_work_group_barrier`, `cl_khr_subgroup_named_barrier` | yes | future warp-specialization analogues |
+| SPIR-V IL | 1.0 – 1.5 | loading offline-built kernels |
+| SYCL backends | Level Zero (GPU ×8), OpenCL | runtime |
+| Compilers | icpx 2026.1 (`-fsycl`, `spir64_gen`), ocloc, sycl-jit (runtime compile) | build modes |
+
+---
+
+## 5. Feasibility Evidence (probes run on the B60)
+
+| # | Probe | Result |
+| --- | --- | --- |
+| P1 | SYCL `joint_matrix` fp16 8×16×16 MMA, AOT-compiled (`-fsycl-targets=spir64_gen -Xs "-device bmg"`), Level Zero | **Pass** — max error 0 vs. CPU reference |
+| P2 | OpenCL C using `intel_sub_group_f16_f16_matrix_mad_k16` + `intel_sub_group_block_read*`, compiled offline with `ocloc -device bmg` | **Pass** — produced native `.bin` and `.spv` |
+| P3 | SYCL **free-function kernel** source compiled **at runtime** (`create_kernel_bundle_from_source(…, source_language::sycl)`), launched with `handler::set_args` + `parallel_for(nd_range, kernel)` | **Pass** — correct result, ~1.4 s cold compile |
+| P4 | OpenCL C source compiled at runtime via the same API | **Pass** — ~0.16 s |
+| P5 | Loading the ocloc-built SPIR-V DPAS kernel into SYCL (`source_language::spirv`) | **Pass** — kernel found in bundle |
+| P6 | SYCL free-function kernel (`nd_range_kernel<3>`, `sub_group_size<16>`, `reduce_over_group`) → `icpx -fsycl -fsycl-device-only -fno-sycl-use-bitcode` → **SPIR-V** → `zeModuleCreate(IL_SPIRV)` → `make_kernel_bundle`/`make_kernel` (Level Zero interop) → `set_arg` + `parallel_for` | **Pass** — correct result; SPIR-V 1.1 KB, ~1.5 s compile (mostly `sycl.hpp` parsing); kernel symbol is `__sycl_kernel_<name>` |
+| P7 | Same SPIR-V → `ocloc compile -spirv_input -device bmg` → **native zebin** → `zeModuleCreate(NATIVE)` → launch | **Pass** — correct result; ocloc ~0.1 s |
+
+Conclusions:
+
+* **Default load path (P6/P7):** TileLang compiles SYCL C++ to SPIR-V at Build
+  time, optionally to a native zebin, and the runtime module loads it with
+  Level Zero and wraps it as a `sycl::kernel`. This is exactly Intel Triton's
+  production path (`third_party/intel/backend/driver.c:610-830`), so it carries
+  the least runtime risk. It also does not need the SYCL runtime compiler
+  (`sycl-jit`) on user machines.
+* **Runtime compile (P3)** is an NVRTC analogue. It is kept as an optional
+  developer mode, not the default.
+* The matrix engine is reachable both from SYCL (`joint_matrix`, SPIR-V
+  intrinsics) and OpenCL C, so the DPAS emitter can target the lowest-level,
+  most controllable form.
+
+### 5.1 Phase 0 spike results (PyTorch interop)
+
+Environment: conda env `upstream_b60_py312_env`, which has `torch 2.14.0+xpu`,
+`intel-sycl-rt 2026.1.0` (the same release as the local icpx 2026.1) and
+8 visible B60s. `apache-tvm-ffi 0.1.16` was installed into a scratch
+directory via `PYTHONPATH`, so the env itself was not modified.
+
+| # | Probe | Result |
+| --- | --- | --- |
+| P8 | DLPack and stream exchange: `torch.Tensor` natively has `__dlpack_c_exchange_api__`; an XPU tensor reports `(kDLOneAPI, 3)`. A tvm-ffi function called with an `xpu:3` tensor reads `TVMFFIEnvGetStream` and compares it with `torch._C._xpu_getCurrentRawStream(3)` | **Pass**: equal on the default stream, on a side stream (`torch.xpu.stream(s)`) and under `use_torch_stream()`. **Implicit capture works; no `wrap_callable` is needed.** |
+| P9 | Runtime-module stand-in (`libxpu_rt.so`: a tvm-ffi C++ module built with `icpx -fsycl -shared`, rpath to the env's `lib/`). It loads P6's SPIR-V through Level Zero, takes the queue from `TVMFFIEnvGetStream`, and launches between torch ops with no syncs (`a*3` → kernel → `+1`) | **Pass**: max error 0 on the default and a side stream; ordering is correct. Only **one** `libsycl` is mapped in the process (the env's `libsycl.so.9`, shared with torch). |
+| P10 | tvm-ffi version check: P8 and P9 rerun with pip `apache-tvm-ffi` **0.1.11 and 0.1.12** (TileLang's allowed range), with the runtime stand-in rebuilt against the **0.1.11 headers** (the TVM fork's nested pin `3c35034`) | **Pass**: implicit capture matches torch's queue (default and side stream); kernels correct, max error 0; one `libsycl`, one `libtvm_ffi`. Only `use_torch_stream()` fails below 0.1.16 (it calls `torch.cuda`). **No pin change needed.** |
+
+Phase 0 is therefore done, with no dependency changes required (P10). The
+runtime design in 7.6 is validated end to end in a real PyTorch process.
+
+Still open: 64-bit indexing and >4 GB buffers, multi-device context
+behaviour (torch uses the platform default context), the `grf_size`
+property on free-function kernels, and behaviour on LTS drivers.
+
+---
+
+## 6. Options Evaluated
+
+| Criterion | A. TVM `opencl` codegen | B. TVM `vulkan` (SPIR-V) | **C. New SYCL codegen** |
+| --- | --- | --- | --- |
+| Existing code | OpenCL C codegen always built (`3rdparty/tvm/src/target/opencl`) | GLCompute SPIR-V (`src/target/vulkan`) | none — new `CodeGenTileLangXPU` |
+| DPAS / matrix | none; would add Intel builtins | `SPV_NV_cooperative_matrix` only | `joint_matrix` / SPIR-V intrinsics |
+| bf16 / fp8 | not supported (PrintType throws) | partial | full C++ types (`sycl::ext::oneapi::bfloat16`) |
+| Sub-group ops | only `intel_sub_group_shuffle` | barriers only | full SYCL group algorithms |
+| Templates (`tl_templates`) | no (OpenCL C) | no | **yes (C++17)** |
+| Memory model / PyTorch interop | `cl_mem` buffers — **not** USM, not zero-copy with torch XPU | Vulkan buffers — not interoperable | **USM pointers — zero-copy with torch** |
+| Stream ordering with torch | separate OpenCL queue | separate Vulkan queue | **same SYCL queue** |
+| Loadable by Level Zero / OpenCL | yes (runtime compile) | **no** (Shader capability, not Kernel) | yes |
+| Closest TileLang analogue | WebGPU | — | ROCm (HIP C++) |
+| Effort | low to start, high to make competitive | high, wrong runtime | medium-high, clean path to performance |
+
+**Decision: Option C.** A is attractive only for a quick demo; every
+performance and interop feature would have to be bolted onto TVM's OpenCL
+codegen *and* its runtime, and its `cl_mem` model fights PyTorch. B targets the
+wrong execution model. C matches how CUDA/HIP work in TileLang today and is the
+same runtime as PyTorch XPU, oneDNN and Intel's SYCL CUTLASS port.
+
+OpenCL C stays a useful *secondary* tool: the ocloc path (P2) is handy for
+micro-benchmarking DPAS/2D-block instruction sequences during emitter work.
+
+---
+
+## 7. Proposed Design
+
+### 7.1 Component diagram
+
+```mermaid
+flowchart TB
+    subgraph PY["tilelang/xpu/ (Python)"]
+        INIT["__init__.py<br/>import order: target → transform → language → intrinsics → op → backend"]
+        TGT["target.py<br/>detector (torch.xpu / sycl-ls), normalizer<br/>'xpu' | 'xpu -arch=bmg' | dict | Target"]
+        LANG["language/<br/>common + dpas / sub-group / block_io helpers"]
+        INTR["intrinsics/<br/>DPASIntrinEmitter, dpas_layout.py"]
+        OPG["op/gemm/<br/>GemmDPAS ('xpu.dpas'), GemmFMA ('xpu.fma')"]
+        PIPE["pipeline.py<br/>XPUPassPipelineBody"]
+        CGEN["codegen.py<br/>target.build.tilelang_xpu[_without_compile]"]
+        EXB["execution_backend.py<br/>[tvm_ffi]"]
+        BK["backend.py<br/>BackendModule('xpu') + compile callback (icpx)"]
+        CONTRIB["contrib/icpx.py<br/>toolchain finder + AOT compile"]
+    end
+
+    subgraph NATIVE["src/xpu/ (C++)"]
+        KIND["target.cc<br/>TVM_REGISTER_TARGET_KIND('xpu', kDLOneAPI)"]
+        TU["target_utils.{h,cc}<br/>TargetIsXPU, TargetXPUGetSubgroupSize, arch preds"]
+        OPS["op/*.cc<br/>gemm (SelectInst), copy, fill, reduce, atomic_add,<br/>atomic_reduce, transpose, scan, finalize_reducer, builtin"]
+        CG["codegen/codegen_xpu.{h,cc}<br/>CodeGenTileLangXPU : CodeGenTileLangCBase<br/>intrin_rule_xpu.cc"]
+        RMOD["codegen/rt_mod_xpu.cc<br/>BuildTileLangXPU"]
+        RUN["runtime/xpu_module.cc<br/>XPUModuleNode : ffi::ModuleObj"]
+        DAPI["runtime/xpu_device_api.cc<br/>device_api.oneapi"]
+        CMK["CMakeLists.txt (USE_XPU)"]
+    end
+
+    subgraph TPL["src/tl_templates/xpu/"]
+        H["common.h · copy.h · gemm.h · reduce.h · atomic.h · scan.h · debug.h"]
+    end
+
+    BK --> PIPE & CGEN & EXB
+    CGEN --> RMOD --> CG --> H
+    RMOD --> RUN
+    OPG --> INTR
+    OPS -. registers .-> KIND
+    RUN --> DAPI
+```
+
+### 7.2 Target & context
+
+* **Kind:** `xpu`, device type `kDLOneAPI` (14 — the DLPack type PyTorch uses
+  for XPU tensors). Registered in `src/xpu/target.cc` exactly like
+  `src/ascend/target.cc:36`.
+* **Attributes:** `arch` (`bmg`, `lnl`, `pvc`, `acm-g10`, …),
+  `thread_warp_size` (default **16**; `32` allowed for SIMT-only kernels),
+  `max_num_threads` (1024), `max_shared_memory_per_block` (from device),
+  `supports_dpas`, `supports_2d_block_io`, `supports_kernel_status_return=false`,
+  keys `{"xpu","gpu"}`.
+  Several shared passes read `thread_warp_size` with a default of 32
+  (thread sync, layout cost model) or **1** (allreduce), so setting it
+  explicitly is mandatory.
+* **Detector** (`tilelang/xpu/target.py`): lazy `torch.xpu.is_available()`
+  → `torch.xpu.get_device_capability()` (`architecture` enum, `has_*` flags,
+  `driver_version`) → canonical `Target`. Map the
+  `sycl::ext::oneapi::experimental::architecture` value to an ocloc device
+  name (`bmg`, `pvc`, `lnl`, `dg2`, `mtl`, `arl_h`, `ptl_h`, …) as Triton's
+  `backend/arch_parser.c` does. Confirm features with
+  `device.ext_oneapi_supports_cl_extension` (`cl_intel_subgroup_matrix_multiply_accumulate`,
+  `cl_intel_subgroup_2d_block_io`, `cl_intel_bfloat16_conversions`), with an
+  environment override for testing. Apply driver gates: SPIR-V 2D block I/O
+  builtins need compute-runtime build ≥ 39122 (IGC 2.38; Triton
+  `driver.py:437-451`). This machine is exactly at that build.
+  The detector returns `None` when torch or the device is absent so other
+  detectors keep working. Normalizer accepts `"xpu"`, `"xpu -arch=bmg"`, dicts,
+  `Target` objects; rejects unknown arches with an actionable message.
+* **Manifest** (`tilelang/xpu/backend.py`):
+
+```python
+BACKEND = register_backend(
+    BackendModule(
+        name="xpu",
+        target_kinds=("xpu",),
+        pipelines={"xpu": PassPipeline("xpu", XPUPassPipelineBody)},
+        device_codegens={"xpu": DeviceCodegen("xpu",
+                                              build=build_xpu,
+                                              build_without_compile=build_xpu_without_compile)},
+        host_codegens=STANDARD_HOST_CODEGENS,
+        execution_backends=(
+            ExecutionBackendSpec("tvm_ffi",
+                                 enable_host_codegen=True,
+                                 enable_device_compile=True,
+                                 ),  # implicit stream capture verified (P8); wrap_callable only for torch < 2.14
+        ),
+        callbacks={"tilelang_callback_xpu_compile": tilelang_callback_xpu_compile},
+    )
+)
+```
+
+### 7.3 Language dialect
+
+`tilelang/xpu/language/__init__.py` starts as **common-only** (all portable
+kernels work unchanged). Later extensions, all emitting TIR builtins lowered by
+the XPU pipeline:
+
+* `T.dpas(...)`, `T.dpas_store(...)` — explicit matrix-engine access (like ROCm `T.mfma`);
+* `T.block_load_2d / block_store_2d / block_prefetch_2d`;
+* `T.subgroup_size()`, `T.subgroup_shuffle*`, `T.subgroup_reduce`.
+
+### 7.4 Pass pipeline
+
+Start from `tilelang/rocm/pipeline.py` verbatim, then:
+
+| Change | Reason |
+| --- | --- |
+| `MaterializeKernelLaunch(default_threads=128)`, reject clusters | no thread-block clusters |
+| `TargetHasAsyncCopy(xpu) = false` initially | no `cp.async`; `T.Pipelined` keeps multi-buffered SLM stages with synchronous copies (as on Metal/WebGPU, and unlike ROCm, where `PipelinePlanning` strips the pipeline on every target except gfx950) |
+| `LowerThreadAllreduce` allow-list | add `"xpu"` to `IsWarpReduction` (`src/transform/lower_thread_allreduce.cc:856`) and lower `tvm_warp_shuffle*` via `intrin_rule_xpu.cc` |
+| `ThreadSync("shared")`, `("shared.dyn")` | unchanged; barrier emitted as `group_barrier` |
+| Later: `XPUInjectBlockPrefetch` | Xe2 analogue of async copy for `T.Pipelined` (see below) |
+
+**Pipelining without `cp.async` — what Triton does.** Intel Triton does not
+stage GEMM operands through SLM at all. Its pipeliner
+(`lib/TritonIntelGPUTransforms/Pipeliner/MatmulLoopPipeline.cpp`) issues 2D
+block **prefetches** into L1/L3 `num_stages` iterations ahead, and the real
+loads go straight from global memory into registers in DPAS layout. It can
+optionally use split barriers (`intel_manageable_barrier_*`) around the loop.
+For TileLang this suggests two stages:
+
+1. MVP: keep TileLang's normal `global → shared → fragment` model with a
+   synchronous multi-buffered software pipeline (correct, simple).
+2. Performance: an XPU pass that recognises `T.copy(global → shared)` whose
+   only consumer is `T.gemm`, and lowers it to 2D block loads straight into
+   DPAS fragments plus prefetches for `T.Pipelined` stages, skipping SLM. This
+   is a layout-inference-level change and needs design review with TileLang
+   maintainers, because it changes what `alloc_shared` means on XPU.
+
+Keep the full ordered list visible in `tilelang/xpu/pipeline.py`; no engine
+branches.
+
+### 7.5 Device codegen (`CodeGenTileLangXPU`)
+
+* Inherits `CodeGenTileLangCBase` (`src/backend/common/codegen/codegen_c_base.h`)
+  like HIP; overrides `EmitPreamble_` (`<sycl/sycl.hpp>`, `tl_templates/xpu/*`).
+* Each device `PrimFunc` → `extern "C"` **SYCL free-function kernel** with
+  `nd_range_kernel<3>` and `sub_group_size<N>` properties (verified in P3).
+* Thread tags: `blockIdx.{x,y,z}` → `get_group_id(2,1,0)`, `threadIdx.*` →
+  `get_local_id(2,1,0)` — the reversal is centralised in one helper.
+* Memory scopes: `shared`/`shared.dyn` → SLM (static via
+  `group_local_memory_for_overwrite`, dynamic via work-group scratch
+  memory property), `local` → registers, `global` → USM pointer params.
+* Barriers / fences: `tvm_storage_sync("shared")` → `group_barrier`;
+  `"warp"` → `sub_group` barrier.
+* Builtins: `tl.xpu_dpas` → `__spirv_SubgroupMatrixMultiplyAccumulateINTEL`
+  (or `joint_matrix` in a first cut); block I/O builtins → SPIR-V 2D block
+  intrinsics; math via `intrin_rule_xpu.cc` (`sycl::` / `sycl::native::`).
+* Types: `half`, `bfloat16` (`sycl::ext::oneapi::bfloat16`), vectors via
+  `sycl::vec` or plain arrays; fp8 deferred.
+* Reductions and shuffles: emit `sycl::reduce_over_group` /
+  `select_from_group` / `permute_group_by_xor`. They compile to SPIR-V
+  `GroupNonUniform*` ops, which Triton also emits directly
+  (`lib/TritonIntelGPUToLLVM/TargetInfo.cpp:277-340`), with shuffle trees only
+  for non-contiguous lane masks.
+* **Sub-group size per kernel:** Triton picks 16 when the module's dots can
+  use DPAS and 32 otherwise (`lib/TritonAnnotateModule/TritonAnnotateModule.cpp:137-170`).
+  TileLang starts with a static target default of 16, which DPAS requires, and
+  can later allow a per-kernel override through an annotation that sets the
+  `sub_group_size<N>` property.
+* **GRF mode:** start at 128 registers per hardware thread. Rebuild with 256
+  only if the kernel spills (see 7.6). 256 GRF halves occupancy, so keep it
+  opt-in or spill-driven, and expose a pass config
+  (`tl.xpu.grf_mode = 128 | 256 | auto`). An explicit mode can be emitted
+  per kernel as a property (`sycl::ext::intel::experimental::grf_size<256>`,
+  as sgl-kernel-xpu does), so it travels with the SPIR-V instead of being a
+  global ocloc flag. Phase 0 should confirm the property is honoured on
+  free-function kernels.
+* Barriers: sgl-kernel-xpu notes that `item.barrier(local_space)` is still
+  cheaper than `sycl::group_barrier` (`cmake/BuildFlags.cmake:143-147`).
+  Benchmark both on BMG before fixing the codegen choice.
+* Globals (`src/xpu/codegen/rt_mod_xpu.cc`):
+  `target.build.tilelang_xpu` (compiled) and
+  `target.build.tilelang_xpu_without_compile` (source only, for inspection,
+  `get_kernel_source()`, and codegen tests that run without hardware).
+
+### 7.6 Runtime & execution
+
+```mermaid
+sequenceDiagram
+    participant T as torch (xpu tensors)
+    participant F as tvm_ffi adapter
+    participant H as host PrimFunc (LLVM/C)
+    participant M as XPUModuleNode
+    participant Q as sycl::queue (torch current stream)
+    participant D as B60 (Level Zero)
+
+    T->>F: kernel(a, b) — DLPack, device_type=kDLOneAPI
+    F->>H: packed call (zero-copy USM pointers)
+    H->>H: check shapes/strides/device_type
+    H->>M: call "main_kernel"(ptrs..., grid, block, dyn_smem)
+    M->>M: TVMFFIEnvGetStream(kDLOneAPI, dev) → sycl::queue*
+    M->>M: lazy, once per (device, context): zeModuleCreate(SPIR-V | zebin)<br/>→ make_kernel_bundle / make_kernel (Level Zero interop) → sycl::kernel
+    M->>Q: submit: set_arg(i, …) + local_accessor for dyn SLM + parallel_for(3D nd_range = grid·block / block, kernel)
+    Q->>D: enqueue (in-order with torch ops)
+```
+
+* **Build (eager, at compile time)** — `tilelang_callback_xpu_compile`
+  (Python, mirrors `tilelang_callback_hip_compile`):
+  1. `icpx -fsycl -fsycl-device-only -fno-sycl-use-bitcode` → **SPIR-V**
+     (verified, P6). Compile time is dominated by `sycl.hpp`; keep the
+     generated preamble minimal (only the headers actually used) and consider
+     a precompiled header. Flags borrowed from sgl-kernel-xpu
+     (`cmake/BuildFlags.cmake:131-250`):
+     * `-Xspirv-translator -spirv-ext=+SPV_INTEL_split_barrier,+SPV_INTEL_2d_block_io,+SPV_INTEL_subgroup_matrix_multiply_accumulate`
+       (required once DPAS or 2D block builtins are emitted);
+     * `-sycl-std=2020 -std=c++20 -fno-sycl-instrument-device-code`;
+     * IEEE-safe math by default (`-fhonor-nans -fhonor-infinities -no-ftz`),
+       with TileLang's existing fast-math pass config switching them off;
+     * ocloc `-options`: `-cl-intel-enable-auto-large-GRF-mode` or an explicit
+       GRF mode, and `-cl-intel-greater-than-4GB-buffer-required` for large
+       tensors.
+  2. Optional `ocloc compile -spirv_input -device <arch> -options <flags>` →
+     **native zebin** (verified, P7). Default for kernels that will be cached or
+     exported; read `spill_size` from the zebin and **rebuild with
+     `-cl-intel-256-GRF-per-thread` if it spills** (Triton's heuristic,
+     `compiler.py:885-914`).
+  3. Kernel symbol in the module is `__sycl_kernel_<func_name>`; record it in
+     the function map.
+* **`XPUModuleNode : ffi::ModuleObj`** (`src/xpu/runtime/xpu_module.cc`),
+  modelled on `src/ascend/runtime/ascend_module.cc` and Triton's
+  `driver.c:load_binary`:
+  * holds `fmt` (`"spv"` or `"zebin"`; `"sycl"` source only in the optional
+    runtime-compile developer mode), the function map (symbol, arg types,
+    launch-param tags, dyn-SLM size) and the binary;
+  * loads with `zeModuleCreate` (+ build flags such as GRF mode for SPIR-V),
+    checks `zeKernelGetProperties().spillMemSize` and retries with large GRF
+    on spill, wraps with `make_kernel_bundle<ext_oneapi_level_zero>` /
+    `make_kernel`, caches the `sycl::kernel` per (device, context);
+  * `GetFunction(name)` returns a wrapped function that resolves the queue,
+    binds args with `set_arg` (dynamic SLM as a trailing
+    `sycl::local_accessor<int8_t>`) and launches `nd_range<3>`; Triton also uses
+    event-less `syclex::nd_launch` where the Level Zero v2 adapter allows it;
+  * `SaveToBytes` / `LoadFromBytes` so the kernel cache and export work.
+  * **Registration mirrors CUDA/HIP.** For CUDA and HIP the runtime module is
+    TVM's: TileLang's codegen calls `CUDAModuleCreateWithFallback` /
+    `ROCmModuleCreateWithFallback` (`src/cuda/codegen/rt_mod_cuda.cc:138`,
+    `src/rocm/codegen/rt_mod_hip.cc:98`), which look up
+    `"ffi.Module.create.cuda"` / `"ffi.Module.create.rocm"` registered by
+    `3rdparty/tvm/src/runtime/{cuda,rocm}`. On a miss they return a source-only
+    fallback module. TVM has no SYCL runtime, so `src/xpu/runtime/` registers
+    `"ffi.Module.create.xpu"` and `"ffi.Module.load_from_bytes.xpu"` itself,
+    and the codegen calls an `XPUModuleCreateWithFallback` that copies the
+    same pattern. The source-only fallback keeps hardware-free codegen tests
+    and `get_kernel_source()` working when `libtilelang_xpu_rt.so` / oneAPI is
+    absent.
+* **SYCL ABI isolation (top risk, Triton's mitigation):** keep `libtilelang`
+  free of any `libsycl` dependency. Put `XPUModuleNode`/`XPUDeviceAPI` in a
+  small `libtilelang_xpu_rt.so` that is loaded lazily on first XPU use and is
+  built against the **same libsycl PyTorch loads**. Locate SYCL like Triton's
+  `find_sycl` (`driver.py:146`): `icpx` on PATH → `ONEAPI_ROOT` → the
+  `intel-sycl-rt` wheel (≥ 2025.0) via `importlib.metadata`; link with an rpath
+  to that directory. Either build it at install time or, like Triton, build it
+  on first use and cache it under a hash that includes the libsycl directory
+  and version.
+* **`XPUDeviceAPI`** (`device_api.oneapi`): minimal like
+  `src/ascend/runtime/ascend_device_api.cc` — `SetDevice`, `GetAttr` (exist,
+  max threads, SLM size, sub-group size), stream sync, workspace alloc via
+  `sycl::malloc_device` on the **queue's context**. PyTorch and Triton both use
+  the platform default context (`ext_oneapi_get_default_context`).
+* **Stream:** tvm-ffi has first-class XPU support since
+  [apache/tvm-ffi#888](https://github.com/apache/tvm-ffi/pull/888) (merged
+  2026-11-04, first released in **v0.1.16**):
+  * `"xpu"` / `"oneapi"` map to `kDLOneAPI` (`include/tvm/ffi/device.h:50`);
+  * the env-stream contract is defined for XPU: for `kDLOneAPI` the stream is a
+    **non-owning `sycl::queue*`** (`include/tvm/ffi/extra/c_env_api.h:44`). So
+    `XPUModuleNode` simply calls `TVMFFIEnvGetStream(kDLOneAPI, dev)` and
+    casts, exactly like Ascend;
+  * `tvm_ffi.use_torch_stream()` captures `torch.xpu.current_stream().sycl_queue`
+    and maps the torch index to the global SYCL device id
+    (`python/tvm_ffi/stream.py:73-110`).
+
+  Remaining gaps:
+  * TileLang pins `apache-tvm-ffi>=0.1.11,<0.1.13` (`pyproject.toml:30`), and
+    the TVM fork's nested `3rdparty/tvm-ffi` is at `3c35034` (≈ v0.1.11),
+    both before #888. **P10 shows this is fine:** implicit capture and a
+    runtime module built against the 0.1.11 headers work under 0.1.11 and
+    0.1.12. `TVMFFIEnvGetStream` is device-agnostic, and torch's exchange
+    API supplies the XPU queue. The one #888 feature missing below 0.1.16 is
+    XPU in `tvm_ffi.use_torch_stream()`, which calls `torch.cuda` there, so
+    TileLang XPU code must **not** call `use_torch_stream()` until the pin
+    reaches ≥ 0.1.16 (use `use_raw_stream` with
+    `torch._C._xpu_getCurrentRawStream` if an explicit stream is needed).
+    Raising both pins is an optional cleanup PR, not a prerequisite.
+  * **Implicit** per-call stream capture (the zero-copy path the `tvm_ffi`
+    adapter uses) asks the tensor producer's DLPack exchange API for
+    `current_work_stream` (`python/tvm_ffi/cython/function.pxi:183-230`). The
+    fallback provider shipped with tvm-ffi only answers for CUDA/ROCm and
+    returns `NULL` for XPU (`python/tvm_ffi/utils/_build_optional_torch_c_dlpack.py`,
+    `CurrentWorkStream`). **Verified in P8:** PyTorch 2.14's built-in exchange
+    API does answer for XPU, so implicit capture works and no `wrap_callable`
+    is needed with `torch>=2.14`. For older torch builds without the native
+    exchange API:
+    * the in-repo fallback is the XPU spec's `wrap_callable`, which wraps calls
+      in `tvm_ffi.use_torch_stream()` or sets the stream from
+      `torch._C._xpu_getCurrentRawStream(idx)` (Triton's method,
+      `driver.py:883-891`);
+    * the upstream fix would be a few lines adding an XPU case to
+      `CurrentWorkStream` in tvm-ffi (`c10::xpu::getCurrentXPUStream(id).queue()`).
+  * `XPUModuleNode` must raise a clear error if it receives a `NULL` queue,
+    never fall back to a private queue, because that would silently break
+    ordering with torch.
+* **Execution backend: `tvm_ffi` only (decision).** XPU will not support
+  `cython`, `nvrtc` or `torch`. Consequences:
+  * `ExecutionBackendSpec("tvm_ffi", …)` is the sole entry, so
+    `execution_backend="auto"` resolves to it, and requesting any other
+    backend for an XPU target fails during `BackendContext` resolution with
+    the standard "not compatible" error;
+  * no XPU changes to `jit/adapter/cython/*`, `cython_wrapper.pyx`,
+    `jit/adapter/wrapper.py` or `libgen.py` (Section 8 lists none);
+  * kernel artefacts are always `XPUModuleNode` bytes (SPIR-V/zebin), never
+    per-kernel host `.so` files, which keeps a single `libsycl` dependency
+    (P9).
+
+### 7.7 Tile operations
+
+| Op | XPU implementation | Notes |
+| --- | --- | --- |
+| `copy` | `src/xpu/op/copy.cc` — SIMT vectorized (reuse `InferSIMTLayout` / `LowerNormalCopy`, as WebGPU/Metal do); later 2D block I/O | priority 100 |
+| `fill`, `transpose` | wrap `src/backend/common/op/{fill,transpose}.h` | trivial |
+| `reduce`, `finalize_reducer` | `src/backend/common/op/reduce.h` + `tl_templates/xpu/reduce.h` (`tl::AllReduce` over sub-group shuffles) | sub-group 16/32 |
+| `atomic_add`, `atomic_reduce` | `atomic_simt.h` + `sycl::atomic_ref` | float atomics native |
+| `cumsum`, `cummax` | `scan.h` + `tl_templates/xpu/scan.h` | `inclusive_scan_over_group` |
+| `gemm` | `src/xpu/op/gemm.cc` `SelectInst`: `xpu.dpas` when dtypes/shapes fit DPAS (fp16/bf16/int8/tf32, M%8, N%16, K%16/32), else `xpu.fma` | |
+| `gemm` body | Python: `GemmDPAS` + `DPASIntrinEmitter` (`tilelang/xpu/intrinsics/`) mirroring `MatrixCoreIntrinEmitter` | fragment layouts in `dpas_layout.py` |
+| `gemm` fallback | `GemmFMA` — `tilelang/cuda/op/gemm/gemm_fma.py` is target-neutral; promote it to `tilelang/tileop/gemm/` and register for `xpu` explicitly | correctness path for MVP |
+| `gemm_sp`, blockscaled, `im2col`, TMA/WGMMA/TCGEN05 | **explicitly unsupported** — fail in `SelectInst` with a clear message | |
+
+**DPAS fragment layout (Xe2, SIMD16, fp16/bf16, M=8 N=16 K=16)** — basis for
+`dpas_layout.py`:
+
+```text
+A (8×16, half):  lane l holds A[i][l]           for i = 0..7   → short8
+B (16×16, half): lane l holds B[2j..2j+1][l]    for j = 0..7   → int8 (VNNI pairs along K)
+C (8×16, f32):   lane l holds C[i][l]           for i = 0..7   → float8
+Per sub-group: one DPAS = 8×16×16 MACs; a 128-thread work-group = 8 sub-groups.
+```
+
+Triton parameterises the same instruction with `DpasEncodingAttr`
+(`include/Dialect/TritonIntelGPU/IR/TritonIntelGPUAttrDefs.td:26-322`). Use the
+same vocabulary in `dpas_layout.py` so per-arch tables can be cross-checked:
+
+| Parameter | Meaning | Xe2 (BMG/LNL), Xe-HPC (PVC) | Xe-HPG (ACM/DG2) |
+| --- | --- | --- | --- |
+| `repeatCount` | M rows per instruction | 1..8 (8 used) | 1..8 |
+| `systolicDepth` | systolic stages | 8 | 8 |
+| `executionSize` | N = lanes | **16** | **8** |
+| `opsPerChannel` | K packing: K = 8 × ops | 4 (int8/fp8), 2 (fp16/bf16), 1 (tf32) | same |
+| `repCluster` | DPAS tiles covered by one 2D load | bounded by 32 rows × 64 B | — |
+
+* Lower `tl.xpu_dpas` to `__spirv_SubgroupMatrixMultiplyAccumulateINTEL(K, a, b, c, flags)`,
+  passing A/B as packed `i16`/`i32` vectors and bf16 as `i16`. That is
+  Triton's lowering (`TritonGENToLLVMPass.cpp:781`), with GenISA intrinsics only
+  on old LTS drivers. Keep `joint_matrix` only as a first-cut fallback.
+* Like Triton, the first version enables DPAS **only for sub-group size 16**;
+  devices with a minimum sub-group size of 8 (ACM/DG2) use the FMA GEMM.
+
+**2D block I/O constraints** (Triton `lib/Dialect/TritonGEN/IR/TritonGENOps.cpp:33-170`).
+`src/xpu/op/copy.cc` must check these before choosing a 2D block copy, and
+fall back to SIMT copy otherwise:
+
+| Field | Constraint |
+| --- | --- |
+| base address | 64 B aligned. Triton compensates misalignment by adjusting width/x. |
+| width / height / pitch (bytes) | < 2^24; width ≥ 64 and a multiple of max(4, elem); pitch ≥ 64, a multiple of 16, ≥ width |
+| tile | power-of-two dims; height ≤ 32; elem_bits × tile_w × v_blocks ≤ 64 B per row; v_blocks ≤ 4 (≤ 2 for 32-bit, 1 for 64-bit) |
+| x offset | multiple of 4 (8-bit) / 2 (16-bit) elements |
+| out of bounds | zero-filled by hardware, which is useful for tail tiles |
+| intrinsics | `__spirv_Subgroup2DBlockLoad[Transform|Transpose]INTEL`, `…StoreINTEL`, `…PrefetchINTEL` |
+
+### 7.8 Multi-architecture: BMG (Xe2) and CRI (Xe3P)
+
+Both GPUs are in scope. The design is **arch-agnostic down to SPIR-V**. The
+dialect, pipeline, SIMT tile ops, SYCL codegen, `XPUModuleNode`, Level Zero
+loading and `tvm_ffi` execution are identical, and only arch-parameterised
+choices differ. Verified: ocloc 2026.1 already compiles P6's SPIR-V for
+`-device cri` (IP 35.11.0), so the same SPIR-V targets both arches and only
+the native zebin is per-arch.
+
+| Area | BMG (Xe2, "Xe20") | CRI (Xe3P, "Xe35") | Where it is handled |
+| --- | --- | --- | --- |
+| Target attr | `arch=bmg` | `arch=cri` | `tilelang/xpu/target.py`; ocloc `-device` name |
+| Detection | `architecture` enum `intel_gpu_bmg_g21/g31` | `intel_gpu_cri`; the C++ enum needs oneAPI **≥ 2026.2** (sgl-kernel-xpu `src/sycl/Device.cpp:28-34`) | Map the raw integer from `torch.xpu.get_device_capability()['architecture']` in Python, or the Level Zero `ipVersion` (20 vs 35), so TileLang does not depend on the enum at compile time |
+| Sub-group size and DPAS | 16; fp16/bf16/int8/tf32 DPAS | DPAS family as BMG; **plus scaled DPAS** for mx formats (`__spirv_SubgroupScaledMatrixMultiplyAccumulateINTEL`, incl. fp4) and fp8/fp4 conversions | `GemmDPAS` shared; CRI-only paths behind capability flags (Triton `has_subgroup_scaled_matrix_multiply_accumulate[_fp4]`, `has_f8/f4_conversions`) → natural home for TileLang's `gemm_blockscaled` |
+| GRF modes | 128, 256 | 128, 160, 192, 256, **512** (Triton `compiler.py:179`) | `tl.xpu.grf_mode` validated against the arch's mode list; spill-retry ceiling per arch |
+| 2D block I/O | 64 B base alignment; 64 B/row prefetch | relaxed base alignment; **256 B prefetch and load/store** | `block_io_base_alignment`, `has_256b_prefetch` capability attrs consumed by `src/xpu/op/copy.cc` and the prefetch pass |
+| L1 store policy | write-bypass; narrow 2D stores go through L1 (Triton `l1_store_write_bypass`) | default | codegen cache-control hint per arch |
+| Tile configs | Section 13.4 | separate tuned instances (sgl-kernel-xpu `*Xe35.cmake`) | carver/autotuner tables keyed on `arch` |
+| Build artefacts | zebin `-device bmg` | zebin `-device cri` | cache key includes `arch`; keep the portable SPIR-V next to the zebin and JIT it via `zeModuleCreate(IL_SPIRV)` on an arch with no matching zebin |
+
+Rules that keep this cheap:
+
+1. **Capability-driven, not name-driven.** Passes and op selectors test
+   attributes (`supports_scaled_dpas`, `max_grf_mode`, `has_256b_prefetch`,
+   `block_io_base_alignment`) that the detector fills from the device. Only
+   the target normalizer maps `arch` to defaults, as Triton's
+   `get_device_properties` does. Adding the next arch is then a table entry.
+2. **One backend, not two.** BMG and CRI share the `xpu` target kind and one
+   `BackendModule`. They are not variants needing separate manifests.
+3. **Mixed-arch hosts.** The runtime module caches kernels per
+   (device, context), so a process using a BMG and a CRI device loads the
+   matching zebin (or SPIR-V) on each.
+
+Validation: MVP correctness tests run on both arches (`@requires_xpu(arch=...)`);
+CRI-only features (scaled/mx DPAS, 512 GRF, 256 B block I/O) are performance
+work scheduled after BMG DPAS (Phase 3+). CRI hardware is not on this machine;
+a CRI host (and oneAPI ≥ 2026.2 for SYCL-side enum use) is needed for those tests.
+
+---
+
+## 8. Changes Outside `tilelang/xpu` and `src/xpu`
+
+| Area | File(s) | Change |
+| --- | --- | --- |
+| Registration | `tilelang/__init__.py:225-230` | `import tilelang.xpu` |
+| Dependency pin | `pyproject.toml:30`, `requirements-dev.txt:3` | **none required** (P10). Optional later: `apache-tvm-ffi>=0.1.16` plus a nested-submodule bump in the TVM fork for `use_torch_stream()` XPU support |
+| Build | `cmake/BackendOptions.cmake` (`TILELANG_BACKENDS`), top-level `CMakeLists.txt:409-414` | add `XPU`, `include(src/xpu/CMakeLists.txt)`; codegen always built, runtime gated on oneAPI (Metal pattern) |
+| Native shared | `src/backend/common/target_utils.{h,cc}` | include `xpu/target_utils.h`; `TargetHasAsyncCopy` returns false for XPU |
+| | `src/transform/lower_thread_allreduce.cc:856` | add `"xpu"` (and fix stale `"rocm"` vs `"hip"`) |
+| | `src/transform/make_packed_api.cc:453`, `tvm_ffi_binder.cc:994` | host-mapped buffers: leave unsupported for XPU (clear error) |
+| Device utils | `tilelang/utils/device.py` | `IS_XPU`, `Event`, `get_current_device`, `device_synchronize` |
+| JIT adapters | `tilelang/jit/adapter/base.py:24,80,123`, `tvm_ffi.py:94` | `torch.xpu` device/stream functors, device switching |
+| | `tilelang/jit/kernel.py:582` | `get_kernel_source` for xpu |
+| Profiler | `tilelang/profiler/__init__.py:29,310`, `bench.py:29,86` | accept `xpu`; `torch.xpu.Event` timing; no cupti/cudagraph |
+| Autotuner | `tilelang/autotuner/tuner.py:500-600,767` | `torch.xpu.set_device`, multi-device |
+| Carver | `tilelang/carver/arch/` | `XPU` arch class (sub-group size, SLM, XVE count, DPAS shapes) + `get_arch` |
+| Testing | `tilelang/testing/__init__.py` | `requires_xpu` Feature (torch-based check, like `requires_ascend`), `set_random_seed` |
+| Utils | `tilelang/utils/tensor.py` | tensor supply on xpu device |
+| Docs | `docs/get_started/targets.md`, `Installation.md` | XPU target + oneAPI prerequisites |
+
+All of these are small device-type additions. None of them adds a target-kind
+branch to the execution dispatch.
+
+---
+
+## 9. Phased Plan
+
+```mermaid
+gantt
+    dateFormat  X
+    axisFormat  %s
+    title Indicative effort (engineer-weeks)
+    section Phase 0 · Spike
+    torch-xpu env, stream exchange, SYCL ABI via intel-sycl-rt :p0, 0, 2
+    section Phase 1 · MVP (SIMT)
+    target kind, detector, manifest, dialect, pipeline       :p1a, 2, 2
+    CodeGenTileLangXPU + templates (common/reduce/atomic)    :p1b, 3, 3
+    XPUModuleNode (L0 load) + DeviceAPI + tvm_ffi wiring     :p1c, 3, 3
+    copy/fill/reduce/atomic/scan/FMA-gemm ops + tests        :p1d, 5, 3
+    section Phase 2 · DPAS
+    DPAS emitter, layouts, GemmDPAS, zebin + GRF retry       :p2, 8, 5
+    section Phase 3 · Performance
+    2D block IO, prefetch pipelining, swizzle, carver/autotune :p3, 13, 6
+```
+
+| Phase | Deliverable | Exit criteria |
+| --- | --- | --- |
+| **0. Spike** — **done** (Section 5.1) | ~~PyTorch XPU env~~, ~~DLPack device type and tvm-ffi stream exchange~~ (P8), ~~AOT free-function image loading~~ (P6/P7), ~~SYCL runtime ABI with torch's `intel-sycl-rt`~~ (P9). tvm-ffi versions: works with the current pins (P10), no bump needed. | go |
+| **1. MVP** — **done on BMG** (9.1) | `tilelang.xpu` package, `xpu` target, SIMT codegen, icpx → SPIR-V build callback, `XPUModuleNode` (Level Zero load, interop launch) in a lazily loaded `libtilelang_xpu_rt.so`, `tvm_ffi` execution; ops: copy, fill, transpose, reduce, atomic, cumsum, FMA GEMM | elementwise, reduction, softmax, FMA GEMM examples pass on B60; source-only codegen tests pass without hardware |
+| **2. DPAS** | `xpu.dpas` GEMM (fp16/bf16 → fp32, int8 → int32), native zebin via ocloc with spill-driven GRF retry, kernel cache/export | `examples/gemm` correct; GEMM ≥ ~50% of oneDNN on B60 |
+| **3. Perf & breadth** | 2D block loads/prefetch in pipelines, SLM swizzles, carver arch + autotuner, flash-attention example | flash-attention correct; GEMM within ~80–90% of oneDNN |
+
+### 9.1 Phase 1 status (BMG, 2026-12-04)
+
+Implemented in `tilelang/xpu/`, `src/xpu/`, `src/tl_templates/xpu/`, `tilelang/contrib/icpx.py`; tests in `testing/python/xpu/`.
+
+Differences from the plan above:
+
+- **Runtime split.** `XPUModuleNode` (serialization, `ffi.Module.load_from_bytes.xpu`, argument packing, `LaunchParamConfig`) and the `device_api.oneapi` stub live in libtilelang, which still does not link libsycl. Only the SYCL / Level Zero calls are in `libtilelang_xpu_rt.so`, behind a C ABI (`src/xpu/runtime/xpu_rt_api.h`). libtilelang `dlopen`s it on first launch. It is built with `icpx -static-intel` and its only oneAPI dependencies are `libsycl.so.9` (resolved to PyTorch's copy) and `libze_loader`. Cached kernels load without the runtime library; it is needed only to launch.
+- **Device id.** The host stub's `__tvm_set_device(14, id)` records the device in the DeviceAPI. The launch then uses `TVMFFIEnvGetStream(kDLOneAPI, id)`.
+- **Device-only SPIR-V has no SYCL device libraries.** C math (`expf`) and `float → sycl::ext::oneapi::bfloat16` leave unresolved `__devicelib_*` calls (shown by ocloc as "stack call"). Math intrinsics therefore lower to `tl::` wrappers over `sycl::` built-ins (`intrin_rule_xpu.cc`). bf16 is TileLang's own `bfloat16_t` using `__spirv_ConvertFToBF16INTEL` (`+SPV_INTEL_bfloat16_conversion`). Half is `_Float16`, and vectors use clang `ext_vector_type`.
+- **Shared memory** is `group_local_memory_for_overwrite<tl::slm_word<ID>[n]>`, using a distinct `ID` per allocation. `shared.dyn` must have a compile-time size, and the launch-time dynamic size is ignored.
+- **GEMM** goes through `xpu.fma` (native `GemmImpl` + Python `GemmXPUFMA`, which reuses the target-neutral `GemmFMA`).
+
+Measured on one B60: vector add 64M fp32 at 396 GB/s (torch: 398). Small-kernel launch takes 9.1 µs (torch: 7.9). The FMA GEMM runs 2048³ fp16 at 1.9 TFLOPS (torch XMX: 77.5), which is the gap Phase 2 has to close.
+
+Not done yet: XPU support in `tilelang.profiler` / `utils.device` / autotuner / carver, `T.use_swizzle`, the `LowerThreadAllreduce` warp-shuffle path (it falls back to shared memory), and the bf16 vector math fast path.
+
+---
+
+## 10. Risks & Open Questions
+
+| Risk | Impact | Mitigation |
+| --- | --- | --- |
+| **SYCL runtime ABI**: TileLang's runtime module links `libsycl`; PyTorch XPU wheels ship their own (`intel-sycl-rt`). Mismatched versions → two runtimes in-process or symbol clashes. | Medium (was High; P9 shows a single shared `libsycl.so.9` with torch 2.14 + oneAPI 2026.1) | Use Triton's approach (7.6): a separate, lazily loaded `libtilelang_xpu_rt.so` built against the libsycl PyTorch uses, found via `icpx` → `ONEAPI_ROOT` → the `intel-sycl-rt` wheel, linked with an rpath, and cached by libsycl dir and version. |
+| **Stream exchange**: implicit capture verified with torch 2.14 on tvm-ffi 0.1.11, 0.1.12 and 0.1.16 (P8, P10). | Low | No pin change needed. Avoid `use_torch_stream()` below 0.1.16. The `wrap_callable` fallback is only for torch builds without the native exchange API (7.6). |
+| **Device-link SPIR-V extensions**: DPAS, 2D block I/O and split barriers need `SPV_INTEL_*` extensions enabled in the SPIR-V translator, otherwise the builtins fail to compile or lower. | Medium | Pass `-Xspirv-translator -spirv-ext=+SPV_INTEL_split_barrier,+SPV_INTEL_2d_block_io,+SPV_INTEL_subgroup_matrix_multiply_accumulate` in the build callback (sgl-kernel-xpu `cmake/BuildFlags.cmake:244-250`). |
+| **CuTe/sycl-tla compile cost**: CuTe-heavy SYCL takes 30–90 s and several GiB of RAM per instance in sgl-kernel-xpu. | Medium | Do not build GEMM templates on sycl-tla by default; emit DPAS/2D-block intrinsics directly (Section 13.3). |
+| **Runtime compiler availability**: `sycl-jit` may be missing from deployed runtimes. | Low | No longer on the default path: Build produces SPIR-V/zebin and the runtime only needs Level Zero (P6/P7). |
+| **Compile latency** (~1.5 s per kernel, mostly `sycl.hpp` parsing) hurts autotuning. | Medium | Minimal preamble / precompiled header; disk cache; parallel compile in autotuner. Longer term, consider TIR → LLVM IR → SPIR-V in-process like Triton, which skips the C++ front end. |
+| **Driver variance** (LTS vs rolling drivers, IGC versions) changes which SPIR-V builtins work. | Medium | Driver-version gates and Triton-style **SPIR-V probes** (`backend/spirv_probes.py`): compile a tiny module in a subprocess to check that an extension is accepted. |
+| **DPAS emitter / layout work** is the bulk of performance engineering. | Medium | Mirror ROCm `MatrixCoreIntrinEmitter`; use Intel's SYCL CUTLASS port (sycl-tla) and oneDNN as reference for layouts/sequences; optional `3rdparty` dependency only if needed. |
+| **Sub-group size 16** vs shared code assuming 32 (`gemm_layouts.cc` asserts `warp_m % 32`; thread-sync / cost-model defaults). | Low–Med | XPU GEMM uses its own layouts; always set `thread_warp_size`; audit with tests. |
+| **Arch spread** (Xe-LPG/LNL, Xe-HPG/ACM, Xe-HPC/PVC, Xe2/BMG) differ in DPAS shapes & sub-group sizes. | Low (MVP is BMG) | `arch` attribute + predicates; gate DPAS shapes per arch. |
+| **CI hardware** | Low | Hardware-free codegen tests run everywhere; self-hosted B60 runner for execution tests. |
+
+Open questions for the team:
+
+1. Target name: `xpu` (matches PyTorch) vs `sycl` / `intel_gpu`. Recommendation: `xpu`.
+2. Supported arches for v1: **BMG (Xe2) and CRI (Xe3P)** (both available to the team; see 7.8). PVC/LNL later?
+3. GEMM instruction wrappers: own SPIR-V-builtin wrappers vs. sycl-tla's instruction-level atoms (the way CUDA uses CuTe atoms; measured +0.5 s per kernel, 13.3). Decide in Phase 2 by benchmark.
+4. Windows support (Arc on Windows) in scope?
+5. Should the target kind and runtime later move into the TileLang TVM fork
+   (https://github.com/TileLang/tvm) so XPU looks like CUDA/HIP there? v1
+   keeps them in this repo (Ascend precedent). apache/tvm is not a target for
+   these changes. tvm-ffi (https://github.com/apache/tvm-ffi) already
+   supports XPU (#888, v0.1.16); the only upstream follow-up may be XPU in its
+   fallback `CurrentWorkStream`.
+6. Optional cleanup: raise the `apache-tvm-ffi` pin (pip and the TVM fork's nested submodule) to ≥ 0.1.16 for `use_torch_stream()` XPU support. Not required (P10).
+
+---
+
+## 11. Test Strategy
+
+Hardware-free (runs in every CI job):
+
+1. fresh-process `import tilelang` with no oneAPI / torch-xpu;
+2. target normalization (`"xpu"`, dict, `Target`, invalid arch) and manifest registration (`testing/python/backend/test_tilelang_backend_module.py`);
+3. lowering through `XPUPassPipelineBody` and unsupported-op diagnostics;
+4. source-only codegen (`target.build.tilelang_xpu_without_compile`) with assertions on emitted SYCL (thread-index mapping, SLM, barriers, DPAS calls).
+
+Hardware (`@tilelang.testing.requires_xpu`, `testing/python/xpu/`):
+
+5. elementwise / copy / reduce / atomic / cumsum correctness;
+6. FMA and DPAS GEMM across dtypes and transposes;
+7. `tvm_ffi` smoke test incl. torch stream ordering, multi-device, cache reload;
+8. examples (`gemm`, `elementwise`, `flash_attention`) and profiler/autotuner.
+
+---
+
+## 12. Lessons from Intel's Triton Backend
+
+[intel/intel-xpu-backend-for-triton](https://github.com/intel/intel-xpu-backend-for-triton)
+is Intel's production Triton backend for the same GPUs. A local read-only
+clone is at `/data2/jvarma/upstream/intel-xpu-backend-for-triton`, studied at
+commit `68728b9`; all paths below are under `third_party/intel/`. It is
+**MIT-licensed**, so code may be borrowed if the copyright and permission
+notice are kept. A few files (e.g. `backend/arch_parser.c`) are Apache-2.0
+WITH LLVM-exception.
+
+### 12.1 Triton's pipeline vs. TileLang's
+
+```mermaid
+flowchart LR
+    subgraph TR["Intel Triton"]
+        t1[TTIR] --> t2["TTGIR<br/>AccelerateMatmul (DPAS)<br/>MaterializeBlockPointer<br/>Pipeline (prefetch)"] --> t3["LLVM IR<br/>2D block loads, SLM, TritonGEN→SPIR-V builtins"] --> t4["SPIR-V<br/>(in-process translator)"] --> t5["zebin (ocloc, optional)"] --> t6["L0 zeModuleCreate → sycl::kernel<br/>launch on torch queue"]
+    end
+    subgraph TL["TileLang XPU (proposed)"]
+        l1["TIR + tile ops"] --> l2["XPU PassPipeline<br/>LayoutInference / LowerTileOp (DPAS, block IO)"] --> l3["SYCL C++<br/>(CodeGenTileLangXPU)"] --> l4["SPIR-V<br/>(icpx -fsycl-device-only)"] --> l5["zebin (ocloc, optional)"] --> l6["L0 zeModuleCreate → sycl::kernel<br/>launch on torch queue"]
+    end
+```
+
+From SPIR-V onward the two flows are identical. TileLang differs only in how
+SPIR-V is produced: from SYCL C++ through icpx, rather than in-process from
+LLVM IR.
+
+### 12.2 What we adopt
+
+| Topic | Triton implementation | Adopted in this design |
+| --- | --- | --- |
+| Kernel load | `zeModuleCreate` (SPIR-V or native) → `make_kernel_bundle`/`make_kernel` (`backend/driver.c:610-830`) | 7.6 `XPUModuleNode` (verified P6/P7) |
+| Launch | `set_arg` per arg, dyn SLM as `local_accessor`, `nd_range` reversed dims, optional event-less `syclex::nd_launch` (`driver.c:1304-1407`) | 7.6 |
+| PyTorch queue | `torch._C._xpu_getCurrentRawStream` → `sycl::queue*` (`driver.py:883`) | 7.6 `wrap_callable` fallback |
+| SYCL ABI | launcher built against libsycl found via icpx / `ONEAPI_ROOT` / `intel-sycl-rt` wheel, rpath, hash-cached (`driver.py:146-220, 482-520`) | 7.6 `libtilelang_xpu_rt.so` |
+| Arch detection | `torch.xpu.get_device_capability()` + `architecture` enum → ocloc name (`arch_parser.c`), CL-extension checks (`extension_utils.py:78`) | 7.2 |
+| Driver gates and probes | `has_spirv_2d_block_io` (≥ build 39122), `spirv_probes.py` subprocess probes | 7.2, Section 10 |
+| GRF mode | default 128 regs; rebuild with 256 on spill ≥ 1 KiB per thread (`compiler.py:885-914`, `driver.c:669-800`) | 7.5, 7.6 |
+| Sub-group size | 16 if DPAS-able, else 32 (`TritonAnnotateModule.cpp:137`) | 7.5 |
+| DPAS | `DpasEncodingAttr`, `__spirv_SubgroupMatrixMultiplyAccumulateINTEL` | 7.7 |
+| 2D block I/O | `2Dblockload/store/prefetch` and their constraints | 7.7 |
+| Pipelining | prefetch-ahead plus direct-to-register loads, optional split barriers | 7.4 |
+| Reductions | SPIR-V `GroupNonUniform*`, shuffle-tree fallback | 7.5 |
+
+### 12.3 What we deliberately do differently
+
+* **Source language.** Triton generates LLVM IR and translates it to SPIR-V
+  in-process. TileLang's backends are all C-like source codegens built on
+  `CodeGenTileLangCBase`, so emitting SYCL C++ fits the repo and keeps
+  generated kernels readable (`kernel.get_kernel_source()`). The cost is about
+  1.5 s per compile in the icpx front end. A later optimisation could emit
+  LLVM IR from TIR through TVM's LLVM codegen and translate it to SPIR-V.
+* **SLM.** TileLang's programming model makes `T.alloc_shared` explicit, so
+  the MVP keeps SLM staging. Triton's register-direct loading is the Phase 3
+  optimisation in 7.4.
+* **Execution.** There is no new launcher or adapter. The shared `tvm_ffi`
+  execution backend drives `XPUModuleNode`, as the backend architecture
+  requires.
+
+## 13. Lessons from sgl-kernel-xpu
+
+[sgl-project/sgl-kernel-xpu](https://github.com/sgl-project/sgl-kernel-xpu)
+contains SGLang's hand-written SYCL kernels for Intel GPUs: GEMM, grouped
+GEMM, MoE, FMHA, MLA, norms, sampling. It ships as a PyTorch XPU extension. A
+local clone is at `/data2/jvarma/upstream/sgl-kernel-xpu`, studied at commit
+`e2efd03`. It is **MIT-licensed**; some files carry Intel BSD-3-Clause
+headers. Triton shows how a compiler drives these GPUs; this repo shows how
+production SYCL C++ for BMG is written and built, which is the source form
+TileLang will emit.
+
+### 13.1 Build and ABI
+
+* **AOT for one arch per build:** `-fsycl-targets=spir64_gen -Xs "-device bmg"`.
+  The arch comes from `DPCPP_SYCL_TARGET` or is auto-detected from Level Zero
+  `ipVersion` (`(ip >> 22) & 0x3FF`: 20 = Xe2/BMG, 35 = Xe3P/CRI;
+  `cmake/DeviceDetection.cmake:335-447`). TileLang's detector can use the same
+  probe when torch is absent.
+* **ABI:** each library links torch's own `libsycl` with an rpath and receives
+  the queue as `void*` (`python/sgl_kernel/jit/compiler.py:128-163`). That
+  matches the `libtilelang_xpu_rt.so` plan in 7.6. They pin
+  `torch==2.14.0` with oneAPI 2026.1.3 (`Dockerfile.xpu_kernel`), which is a
+  useful known-good pair for Phase 0.
+* **Two runtime JIT paths, both icpx → `.so` → `dlopen`:**
+  * C++: `src/jit/sycl_template_jit.cpp` keeps a hash cache in
+    `~/.cache/sgl_kernel/cxx_jit`, writes results with an atomic rename, and
+    retries on transient ocloc failures.
+  * Python: `python/sgl_kernel/jit/compiler.py` passes
+    `torch.xpu.current_stream().sycl_queue` through ctypes.
+  * Neither uses Level Zero module loading. That approach suits fixed kernels
+    with host-side launchers, but TileLang already has a host codegen, so
+    loading device-only SPIR-V/zebin through `XPUModuleNode` stays the
+    default. TileLang will not add an icpx → `.so` (cython-style) execution
+    path for XPU (decision: `tvm_ffi` only).
+
+### 13.2 Idioms to reuse in `src/tl_templates/xpu/`
+
+| Need | sgl-kernel-xpu idiom |
+| --- | --- |
+| sub-group size | mostly `[[sycl::reqd_sub_group_size(16)]]`; 32 for TopK/sampling-style kernels, which matches the default-16 plan |
+| reductions | `sycl::reduce_over_group`, butterflies with `permute_group_by_xor`, `select_from_group`, `group_broadcast`, group scans |
+| SLM | `sycl::local_accessor` plus `get_multi_ptr<decorated::no>()`, or `work_group_scratch_size` (dynamic) |
+| atomics | `sycl::atomic_ref<T, relaxed, device / work_group>` |
+| vector access | `sycl::vec<T, N>` or an `aligned_vector<T, N>` reinterpret (`include/sgl_kernel/jit_kernel/memory.hpp:33`) |
+| per-kernel tuning | `syclex::properties{sub_group_size<16>, intelex::grf_size<256>}` |
+| raw block I/O | `__builtin_IB_subgroup_block_read_flat_*`, `__spirv_SubgroupBlockReadINTEL` |
+
+### 13.3 GEMM: sycl-tla (CuTe) vs. emitted intrinsics
+
+sgl-kernel-xpu builds its GEMM and attention kernels on
+[intel/sycl-tla](https://github.com/intel/sycl-tla), Intel's CUTLASS/CuTe port,
+pinned at `7b56b93`:
+
+* MMA atoms: `MMA_Atom<XE_DPAS_TT<8, float, bf16 | half>>`;
+* copies: `make_block_2d_copy_A/B/C`, `make_block_2d_prefetch`, `XE_LOAD_2D`;
+* mainloop: prefetch 3 stages ahead, block copy, reorder into the MMA fragment,
+  `cute::gemm`, then split `barrier_arrive` / `barrier_wait`
+  (`src/sycl/kernels/moe/xe20/bf16/moe_mainloop.hpp:184-223`).
+
+This is what TileLang's CUDA backend does with CuTe in `src/tl_templates/cuda`,
+so building `tl_templates/xpu/gemm.h` on sycl-tla is the closest analogue.
+The cost is **30–90 s and several GiB of RAM per compiled instance**
+(`src/jit/sycl_template_jit.cpp:344`), which is unacceptable for TileLang's
+JIT and autotuning loop. Recommendation:
+
+* **Default:** a Python DPAS emitter producing `tl.xpu_dpas` / block-I/O
+  builtins, lowered straight to `__spirv_*INTEL` calls (Triton's approach,
+  Section 12). This compiles in seconds.
+* **Reference:** use sycl-tla's atoms and the mainloop above as the
+  correctness and performance oracle for layouts, VNNI transforms and prefetch
+  distances. Optionally add an opt-in `xpu.sycl_tla` GEMM implementation later,
+  which answers open question 3.
+
+**How CUDA uses CUTLASS, and the measured XPU equivalent.** TileLang's CUDA
+backend uses CUTLASS only at the **instruction level**: single-instruction
+MMA wrappers such as `cute::SM80_16x8x16_F32F16F16F32_TN` from
+`cute/arch/mma_sm80.hpp` (`src/tl_templates/cuda/instruction/mma.h`), plus
+numeric types (`cutlass/bfloat16.h`, `float8.h`). Tiling, layouts, pipelining
+and the mainloop are TileLang's own. The XPU analogue is sycl-tla's
+instruction-level headers: `cute/arch/mma_xe.hpp` (`XE_DPAS_TT`, scaled
+`XE_BDPAS_TT`) and `cute/arch/copy_xe_2d.hpp` (`XE_LOAD_2D` and friends).
+They are written as **inline vISA assembly**, not SPIR-V builtins, and are
+not self-contained (they need `cute/int_tuple.hpp`). Measured device-only
+compile of one small kernel on this machine (sycl-tla `8da17e5`, local clone
+`/data2/jvarma/upstream/sycl-tla`):
+
+| Variant | icpx → SPIR-V | Peak RAM |
+| --- | --- | --- |
+| plain SYCL kernel | 1.4 s | 245 MB |
+| + `XE_DPAS_TT` atom (minimal deps) | 1.9 s | 320 MB |
+| + full `cute/tensor.hpp` | 2.65 s | 400 MB |
+
+Using the atoms the way CUDA uses CuTe atoms is therefore affordable
+(+0.5 s per kernel). Phase 2 should benchmark both and decide (open
+question 3), behind one `tl::xpu::dpas` / `tl::xpu::block_load_2d`
+template API so the codegen does not change:
+
+* **(a) own wrappers** over `__spirv_*INTEL` builtins, as in Triton: no
+  dependency and the fastest compile;
+* **(b) sycl-tla atoms:** parity with how CUDA uses CUTLASS, Intel-maintained
+  coverage of dtypes and CRI variants, at the cost of vISA asm, a submodule
+  and the extra compile time.
+
+### 13.4 Starting tile configurations for BMG (Xe2)
+
+These come from sgl-kernel-xpu's tuned instances (`src/GroupGemmXe20.cmake:28-45`,
+`src/sycl/kernels/flash_attention_v2/xe20/fmha_tile_dispatch.h`) and should seed
+the carver/autotuner defaults:
+
+| Kernel | Work-group tile (M×N×K) | Sub-group layout | Threads |
+| --- | --- | --- | --- |
+| GEMM, large | 256×256×32 | 8×4 | 512 (32 SG × 16) |
+| GEMM, medium | 128×128×32 / 256×64×32 | 4×2 / 8×2 | 128 / 256 |
+| GEMM, skinny M | 8–32×64×32 | 1×4 | 64 |
+| FMHA prefill hd128 | Q 256 × KV 32 | 16 SGs | 256 |
+| FMHA prefill hd64 | Q 128 × KV 64 | 8 SGs | 128 |
+
+They size grids at **512 threads per Xe-core** (grid = cores × 512 / WG size).
+
+### 13.5 Testing pattern
+
+* pytest with `@pytest.mark.arch("xe20", "xe35")` skips, an autouse
+  `torch.xpu.synchronize()`, and comparisons against torch on CPU copies.
+  This maps directly onto a `requires_xpu` / per-arch decorator in
+  `tilelang.testing`.
+* Benchmarks use `triton.testing.do_bench` against a stored baseline JSON
+  checked in CI. TileLang's profiler can provide the same
+  `torch.xpu.Event`-based timing.
+
+## Appendix A. Probe sources (abridged)
+
+**P3 — runtime compile of a SYCL free-function kernel and launch on a queue**
+
+```cpp
+namespace syclex = sycl::ext::oneapi::experimental;
+std::string src = R"(
+  #include <sycl/sycl.hpp>
+  namespace syclex = sycl::ext::oneapi::experimental;
+  extern "C" SYCL_EXT_ONEAPI_FUNCTION_PROPERTY((syclex::nd_range_kernel<1>))
+  void vadd(float* a, float* b, float* c){
+    auto it = sycl::ext::oneapi::this_work_item::get_nd_item<1>();
+    size_t i = it.get_global_id(0); c[i] = a[i] + b[i];
+  })";
+auto src_kb = syclex::create_kernel_bundle_from_source(ctx, syclex::source_language::sycl, src);
+auto exe_kb = syclex::build(src_kb);
+sycl::kernel k = exe_kb.ext_oneapi_get_kernel("vadd");
+q.submit([&](sycl::handler& h){ h.set_args(a, b, c); h.parallel_for(sycl::nd_range<1>{n, 128}, k); });
+```
+
+**P2 — OpenCL C DPAS compiled offline for BMG**
+
+```c
+__attribute__((intel_reqd_sub_group_size(16)))
+__kernel void k(__global const short* A, __global const int* B, __global float* C){
+  short8 a = as_short8(intel_sub_group_block_read_us8((__global const ushort*)A));
+  int8   b = as_int8(intel_sub_group_block_read8((__global const uint*)B));
+  float8 c = intel_sub_group_f16_f16_matrix_mad_k16(a, b, (float8)(0));
+  intel_sub_group_block_write8((__global uint*)C, as_uint8(c));
+}
+// ocloc compile -file dpas.cl -device bmg -options "-cl-std=CL3.0"
+```
+
+## Appendix B. Reference files
+
+| Purpose | File |
+| --- | --- |
+| Backend architecture | `tilelang/backend/README.md` |
+| Manifest / context | `tilelang/backend/module.py` |
+| Closest compiler slice | `tilelang/rocm/{backend,target,pipeline,codegen}.py`, `src/rocm/` |
+| Closest runtime slice | `src/ascend/target.cc`, `src/ascend/runtime/ascend_module.cc`, `ascend_device_api.cc` |
+| Wrapping a codegen with simple SIMT ops | `tilelang/webgpu/`, `src/webgpu/op/` |
+| GEMM registry | `src/op/gemm.{h,cc}`, `tilelang/tileop/gemm/registry.py` |
+| MFMA emitter (model for DPAS) | `tilelang/rocm/intrinsics/mfma_macro_generator.py` |
+| Shared SIMT op helpers | `src/backend/common/op/*.h` |
+| Intel production reference (launcher, DPAS, 2D block I/O) | `/data2/jvarma/upstream/intel-xpu-backend-for-triton/third_party/intel/` ([GitHub](https://github.com/intel/intel-xpu-backend-for-triton)) |
+| Production SYCL kernels and build flags for BMG | `/data2/jvarma/upstream/sgl-kernel-xpu` ([GitHub](https://github.com/sgl-project/sgl-kernel-xpu)) |
+| tvm-ffi XPU support (device names, `sycl::queue*` stream contract) | `/data2/jvarma/upstream/tvm-ffi` ([GitHub](https://github.com/apache/tvm-ffi), #888, v0.1.16) |
+| CuTe/CUTLASS for Intel (GEMM reference) | [intel/sycl-tla](https://github.com/intel/sycl-tla) |
+| Codegen base | `src/backend/common/codegen/codegen_c_base.h` |
