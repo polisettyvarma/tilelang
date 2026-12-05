@@ -141,6 +141,7 @@ void CodeGenTileLangXPU::EmitPreamble_(std::ostream &os) const {
   os << "#include <tl_templates/xpu/reduce.h>\n";
   os << "#include <tl_templates/xpu/atomic.h>\n";
   os << "#include <tl_templates/xpu/scan.h>\n";
+  os << "#include <tl_templates/xpu/dpas.h>\n";
   os << "\n";
 }
 

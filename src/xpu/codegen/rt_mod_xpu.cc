@@ -5,8 +5,11 @@
 #include <tvm/ffi/function.h>
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/ir/transform.h>
+#include <tvm/tirx/stmt_functor.h>
 
+#include <algorithm>
 #include <string>
+#include <unordered_set>
 
 #include "codegen_xpu.h"
 #include "config.h"
@@ -70,6 +73,47 @@ std::string GenerateSYCLSource(const IRModule &mod, const Target &target) {
   return code;
 }
 
+/*!
+ * \brief Largest work-group size over the kernels of `mod`, or -1 if any
+ * kernel's thread extent is not a constant.
+ */
+int64_t MaxThreadsPerBlock(const IRModule &mod) {
+  int64_t max_threads = 0;
+  for (const auto &kv : mod->functions) {
+    const auto *f = kv.second.as<PrimFuncNode>();
+    if (f == nullptr) {
+      continue;
+    }
+    int64_t threads = 1;
+    std::unordered_set<std::string> seen;
+    tirx::PostOrderVisit(f->body, [&](const ObjectRef &node) {
+      const auto *attr = node.as<AttrStmtNode>();
+      if (attr == nullptr || attr->attr_key != tirx::attr::thread_extent) {
+        return;
+      }
+      const auto *iv = attr->node.as<IterVarNode>();
+      std::string tag = iv ? std::string(iv->thread_tag) : "";
+      if (tag.rfind("threadIdx.", 0) != 0 || !seen.insert(tag).second) {
+        return;
+      }
+      const auto *extent = attr->value.as<IntImmNode>();
+      threads =
+          (extent != nullptr && threads >= 0) ? threads * extent->value : -1;
+    });
+    if (threads < 0) {
+      return -1;
+    }
+    max_threads = std::max(max_threads, threads);
+  }
+  return max_threads;
+}
+
+bool IsELF(const std::string &binary) {
+  return binary.size() >= 4 && binary.compare(0, 4,
+                                              "\x7f"
+                                              "ELF") == 0;
+}
+
 ffi::Module BuildTileLangXPU(IRModule mod, Target target) {
   std::string code = GenerateSYCLSource(mod, target);
   auto compile = Function::GetGlobal("tilelang_callback_xpu_compile");
@@ -77,13 +121,18 @@ ffi::Module BuildTileLangXPU(IRModule mod, Target target) {
       << "tilelang_callback_xpu_compile is not registered; import "
          "tilelang.xpu";
   tvm::transform::PassContext pass_ctx = tvm::transform::PassContext::Current();
+  // The callback returns SPIR-V, or a native zebin (an ELF image) when it
+  // knows the target architecture.
   std::string binary =
-      (*compile)(code, target, pass_ctx->config).cast<std::string>();
+      (*compile)(code, target, pass_ctx->config, MaxThreadsPerBlock(mod))
+          .cast<std::string>();
+  const char *fmt =
+      IsELF(binary) ? tl::xpu::kXPUFormatNative : tl::xpu::kXPUFormatSPIRV;
   Map<String, String> source_map;
   source_map.Set(tl::xpu::kXPUFormatSource, code);
   return tl::xpu::XPUModuleCreate(Bytes(binary.data(), binary.size()),
-                                  String(tl::xpu::kXPUFormatSPIRV),
-                                  ExtractFuncInfo(mod), source_map);
+                                  String(fmt), ExtractFuncInfo(mod),
+                                  source_map);
 }
 
 ffi::Module BuildTileLangXPUWithoutCompile(IRModule mod, Target target) {
