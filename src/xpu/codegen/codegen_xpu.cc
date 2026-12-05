@@ -1,0 +1,721 @@
+/*!
+ * \file tl/xpu/codegen/codegen_xpu.cc
+ * \brief SYCL free-function kernel codegen for Intel XPU.
+ */
+
+#include "codegen_xpu.h"
+
+#include <tvm/arith/analyzer.h>
+#include <tvm/ir/cast.h>
+#include <tvm/runtime/logging.h>
+#include <tvm/tirx/builtin.h>
+#include <tvm/tirx/op.h>
+
+#include <cmath>
+#include <cstdint>
+#include <iomanip>
+#include <limits>
+#include <sstream>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+#include "op/builtin.h"
+#include "support/check.h"
+#include "xpu/target_utils.h"
+
+namespace tvm {
+namespace codegen {
+
+using namespace tirx;
+
+namespace {
+
+/*! \brief SYCL dimension index for a CUDA-style x/y/z thread tag suffix.
+ *
+ * SYCL linearizes the last nd_range dimension fastest, so CUDA's x axis maps
+ * to SYCL dimension 2. Keeping that order makes consecutive threadIdx.x lanes
+ * form a sub-group, matching CUDA warp semantics.
+ */
+int SyclDim(char axis) {
+  switch (axis) {
+  case 'x':
+    return 2;
+  case 'y':
+    return 1;
+  case 'z':
+    return 0;
+  default:
+    TVM_FFI_THROW(InternalError) << "Unknown thread axis " << axis;
+  }
+  TVM_FFI_UNREACHABLE();
+}
+
+std::string ScalarTypeName(DataType t) {
+  if (t.is_bfloat16()) {
+    return "bfloat16_t";
+  }
+  if (t.is_float()) {
+    switch (t.bits()) {
+    case 16:
+      return "half_t";
+    case 32:
+      return "float";
+    case 64:
+      return "double";
+    default:
+      break;
+    }
+  } else if (t.is_bool()) {
+    return "bool";
+  } else if (t.is_int() || t.is_uint()) {
+    bool u = t.is_uint();
+    switch (t.bits()) {
+    case 8:
+      return u ? "uchar" : "signed char";
+    case 16:
+      return u ? "ushort" : "short";
+    case 32:
+      return u ? "uint" : "int";
+    case 64:
+      return u ? "uint64_t" : "int64_t";
+    default:
+      break;
+    }
+  }
+  return "";
+}
+
+/*! \brief Name prefix of the vector typedefs in tl_templates/xpu/common.h. */
+std::string VectorTypePrefix(DataType t) {
+  if (t.is_bfloat16()) {
+    return "bfloat16x";
+  }
+  if (t.is_float()) {
+    switch (t.bits()) {
+    case 16:
+      return "half";
+    case 32:
+      return "float";
+    case 64:
+      return "double";
+    default:
+      break;
+    }
+  } else if (t.is_int() || t.is_uint()) {
+    bool u = t.is_uint();
+    switch (t.bits()) {
+    case 8:
+      return u ? "uchar" : "char";
+    case 16:
+      return u ? "ushort" : "short";
+    case 32:
+      return u ? "uint" : "int";
+    case 64:
+      return u ? "ulong" : "long";
+    default:
+      break;
+    }
+  }
+  return "";
+}
+
+bool IsSupportedLanes(int lanes) {
+  return lanes == 2 || lanes == 3 || lanes == 4 || lanes == 8 || lanes == 16;
+}
+
+} // namespace
+
+CodeGenTileLangXPU::CodeGenTileLangXPU(Target target)
+    : target_(std::move(target)) {
+  restrict_keyword_ = "__restrict__";
+  sub_group_size_ = tl::TargetXPUGetSubGroupSize(target_);
+}
+
+bool CodeGenTileLangXPU::IsNativeVector(DataType t) {
+  return t.lanes() > 1 && !t.is_bfloat16() && !t.is_bool();
+}
+
+void CodeGenTileLangXPU::EmitPreamble_(std::ostream &os) const {
+  os << "#include <tl_templates/xpu/common.h>\n";
+  os << "#include <tl_templates/xpu/reduce.h>\n";
+  os << "#include <tl_templates/xpu/atomic.h>\n";
+  os << "#include <tl_templates/xpu/scan.h>\n";
+  os << "\n";
+}
+
+void CodeGenTileLangXPU::PrintFuncPrefix(std::ostream &os) {
+  // TL_XPU_KERNEL expands to extern "C" plus the free-function kernel
+  // properties (nd_range_kernel<3>, sub_group_size).
+  os << "TL_XPU_KERNEL(" << sub_group_size_ << ") ";
+}
+
+void CodeGenTileLangXPU::AddFunction(const GlobalVar &gvar, const PrimFunc &f) {
+  InitFuncState(f);
+  ReserveKeywordsAsUnique();
+
+  auto global_symbol = f->GetAttr<ffi::String>(tvm::attr::kGlobalSymbol);
+  TVM_FFI_ICHECK(global_symbol.has_value())
+      << "CodeGenTileLangXPU: Expect PrimFunc to have the global_symbol "
+         "attribute";
+  bool no_alias = f->HasNonzeroAttr(tirx::attr::kNoAlias);
+  std::unordered_set<const VarNode *> non_restrict;
+  if (auto opt =
+          f->GetAttr<ffi::Array<tirx::Var>>(tl::attr::kNonRestrictParams)) {
+    for (const tirx::Var &v : opt.value()) {
+      non_restrict.insert(v.get());
+    }
+  }
+
+  PrintFuncPrefix(stream);
+  stream << "void " << static_cast<std::string>(global_symbol.value()) << "(";
+  for (size_t i = 0; i < f->params.size(); ++i) {
+    tirx::Var v = f->params[i];
+    std::string vid = AllocVarID(v.get());
+    if (i != 0) {
+      stream << ", ";
+    }
+    if (v.dtype().is_handle()) {
+      alloc_storage_scope_[v.get()] = "global";
+      auto *ptr = v->type_annotation.as<PointerTypeNode>();
+      TVM_FFI_CHECK(ptr == nullptr || ptr->storage_scope != "grid_constant",
+                    ValueError)
+          << "XPU backend does not support grid_constant parameters";
+      CodeGenC::PrintType(GetType(v), stream);
+      if (ptr) {
+        if (auto *prim = ptr->element_type.as<PrimTypeNode>()) {
+          RegisterHandleType(v.get(), prim->dtype);
+        }
+      }
+      if (no_alias && !non_restrict.count(v.get())) {
+        PrintRestrict(v, stream);
+      }
+    } else {
+      CodeGenC::PrintType(GetType(v), stream);
+    }
+    stream << ' ' << vid;
+  }
+  stream << ") {\n";
+  int func_scope = BeginScope();
+  PrintIndent();
+  stream << "auto __tl_item = "
+            "sycl::ext::oneapi::this_work_item::get_nd_item<3>();\n";
+  PrintIndent();
+  stream << "(void)__tl_item;\n";
+  PreFunctionBody(f);
+  PrintStmt(f->body);
+  EndScope(func_scope);
+  PrintIndent();
+  stream << "}\n\n";
+}
+
+void CodeGenTileLangXPU::BindThreadIndex(const IterVar &iv) {
+  TVM_FFI_ICHECK(!var_idmap_.count(iv->var.get()));
+  const std::string &tag = iv->thread_tag;
+  std::ostringstream os;
+  if (tag.compare(0, 10, "threadIdx.") == 0 && tag.size() == 11) {
+    os << "__tl_item.get_local_id(" << SyclDim(tag[10]) << ")";
+  } else if (tag.compare(0, 9, "blockIdx.") == 0 && tag.size() == 10) {
+    os << "__tl_item.get_group(" << SyclDim(tag[9]) << ")";
+  } else {
+    TVM_FFI_THROW(InternalError)
+        << "XPU codegen does not support thread tag " << tag;
+  }
+  var_idmap_[iv->var.get()] =
+      CastFromTo(os.str(), DataType::UInt(64), iv->var.dtype());
+}
+
+void CodeGenTileLangXPU::PrintStorageScope(const std::string &scope,
+                                           std::ostream &os) { // NOLINT(*)
+  // Pointers are generic in SYCL; shared local memory is obtained from
+  // group_local_memory_for_overwrite, so no qualifier is printed.
+}
+
+void CodeGenTileLangXPU::PrintStorageSync(const CallNode *op) {
+  const std::string &sync = op->args[0].as<StringImmNode>()->value;
+  if (sync == "warp") {
+    PrintIndent();
+    stream << "sycl::group_barrier(__tl_item.get_sub_group());\n";
+  } else if (sync == "shared" || sync == "shared.dyn") {
+    PrintIndent();
+    stream << "sycl::group_barrier(__tl_item.get_group());\n";
+  } else if (sync == "global") {
+    TVM_FFI_THROW(InternalError)
+        << "XPU backend does not support grid-wide synchronization";
+  }
+}
+
+void CodeGenTileLangXPU::PrintType(DataType t, std::ostream &os) { // NOLINT(*)
+  if (t.is_handle()) {
+    TVM_FFI_ICHECK(t.is_scalar()) << "do not yet support vector handle types";
+    os << "void*";
+    return;
+  }
+  if (t.is_void()) {
+    os << "void";
+    return;
+  }
+  int lanes = t.lanes();
+  if (lanes == 1) {
+    std::string name = ScalarTypeName(t);
+    TVM_FFI_CHECK(!name.empty(), ValueError)
+        << "XPU backend does not support data type " << t;
+    os << name;
+    return;
+  }
+  std::string prefix = VectorTypePrefix(t);
+  TVM_FFI_CHECK(!prefix.empty() && IsSupportedLanes(lanes), ValueError)
+      << "XPU backend does not support vector data type " << t;
+  os << prefix << lanes;
+}
+
+std::string CodeGenTileLangXPU::CastFromTo(std::string value, DataType from,
+                                           DataType target) {
+  if (from == target) {
+    return value;
+  }
+  std::ostringstream os;
+  os << "((";
+  PrintType(target, os);
+  os << ")" << value << ")";
+  return os.str();
+}
+
+void CodeGenTileLangXPU::PrintVecElemLoad(const std::string &vec, DataType t,
+                                          int i,
+                                          std::ostream &os) { // NOLINT(*)
+  os << vec << "[" << i << "]";
+}
+
+void CodeGenTileLangXPU::PrintVecElemStore(const std::string &vec, DataType t,
+                                           int i, const std::string &value) {
+  PrintIndent();
+  stream << vec << "[" << i << "] = " << value << ";\n";
+}
+
+void CodeGenTileLangXPU::PrintVecElemLoadExpr(DataType t, int i,
+                                              const std::string &value,
+                                              std::ostream &os) {
+  TVM_FFI_ICHECK_GT(t.lanes(), 1);
+  if (i == 0) {
+    os << "(";
+    PrintType(t, os);
+    os << (IsNativeVector(t) ? "{" : "{{");
+  }
+  os << value;
+  if (i != t.lanes() - 1) {
+    os << ", ";
+  } else {
+    os << (IsNativeVector(t) ? "})" : "}})");
+  }
+}
+
+std::string CodeGenTileLangXPU::GetBufferRef(DataType t,
+                                             const BufferNode *buffer,
+                                             PrimExpr index) {
+  const VarNode *buffer_var = buffer->data.get();
+  std::string scope;
+  if (alloc_storage_scope_.count(buffer_var)) {
+    scope = alloc_storage_scope_.at(buffer_var);
+  }
+  if (scope.empty()) {
+    scope = GetPtrStorageScope(buffer->data);
+  }
+  if (scope == "local.var") {
+    return GetVarID(buffer_var);
+  }
+  return CodeGenC::GetBufferRef(t, buffer, index);
+}
+
+void CodeGenTileLangXPU::VisitExpr_(const RampNode *op, std::ostream &os) {
+  int lanes = static_cast<int>(Downcast<IntImm>(op->lanes)->value);
+  std::string base = SSAGetID(PrintExpr(op->base), op->base.dtype());
+  std::string stride = SSAGetID(PrintExpr(op->stride), op->stride.dtype());
+  for (int i = 0; i < lanes; ++i) {
+    std::ostringstream elem;
+    elem << "(" << base << " + " << stride << " * " << i << ")";
+    PrintVecElemLoadExpr(op->dtype, i, elem.str(), os);
+  }
+}
+
+void CodeGenTileLangXPU::VisitExpr_(const BroadcastNode *op,
+                                    std::ostream &os) { // NOLINT(*)
+  int lanes = static_cast<int>(Downcast<IntImm>(op->lanes)->value);
+  std::string value = PrintExpr(op->value);
+  if (IsNativeVector(op->dtype)) {
+    os << "((";
+    PrintType(op->dtype, os);
+    os << ")(" << value << "))";
+    return;
+  }
+  std::string v = SSAGetID(value, op->value.dtype());
+  for (int i = 0; i < lanes; ++i) {
+    PrintVecElemLoadExpr(op->dtype, i, v, os);
+  }
+}
+
+void CodeGenTileLangXPU::VisitExpr_(const FloatImmNode *op,
+                                    std::ostream &os) { // NOLINT(*)
+  double value = op->value;
+  std::ostringstream lit;
+  if (std::isinf(value)) {
+    lit << (value < 0 ? "-" : "")
+        << (op->dtype.bits() == 64 ? "__builtin_huge_val()"
+                                   : "__builtin_huge_valf()");
+  } else if (std::isnan(value)) {
+    lit << (op->dtype.bits() == 64 ? "__builtin_nan(\"\")"
+                                   : "__builtin_nanf(\"\")");
+  } else {
+    lit << std::scientific << std::setprecision(17) << value;
+    if (op->dtype.bits() != 64) {
+      lit << "f";
+    }
+  }
+  if (op->dtype.is_bfloat16()) {
+    os << "bfloat16_t(" << lit.str() << ")";
+  } else if (op->dtype.is_float16()) {
+    os << "((half_t)" << lit.str() << ")";
+  } else if (op->dtype.bits() == 32 || op->dtype.bits() == 64) {
+    os << lit.str();
+  } else {
+    TVM_FFI_THROW(ValueError)
+        << "XPU backend does not support float immediate of type " << op->dtype;
+  }
+}
+
+void CodeGenTileLangXPU::VisitExpr_(const CastNode *op, std::ostream &os) {
+  DataType from = op->value.dtype();
+  DataType to = op->dtype;
+  if (from == to) {
+    PrintExpr(op->value, os);
+    return;
+  }
+  if (to.lanes() == 1) {
+    os << "((";
+    PrintType(to, os);
+    os << ")";
+    // bfloat16_t only converts through float.
+    if ((from.is_bfloat16() && !to.is_float()) ||
+        (to.is_bfloat16() && !from.is_float())) {
+      os << "(float)";
+    }
+    os << "(" << PrintExpr(op->value) << "))";
+    return;
+  }
+  if (IsNativeVector(from) && IsNativeVector(to)) {
+    os << "__builtin_convertvector(" << PrintExpr(op->value) << ", ";
+    PrintType(to, os);
+    os << ")";
+    return;
+  }
+  // Element-wise conversion through float for bfloat16 vectors.
+  std::string src = SSAGetID(PrintExpr(op->value), from);
+  for (int i = 0; i < to.lanes(); ++i) {
+    std::ostringstream elem;
+    elem << "((";
+    PrintType(to.element_of(), elem);
+    elem << ")(float)(";
+    PrintVecElemLoad(src, from, i, elem);
+    elem << "))";
+    PrintVecElemLoadExpr(to, i, elem.str(), os);
+  }
+}
+
+void CodeGenTileLangXPU::PrintMinMax(const PrimExpr &a, const PrimExpr &b,
+                                     DataType t, const char *name,
+                                     std::ostream &os) {
+  if (t.is_scalar()) {
+    os << "tl::" << name << "(" << PrintExpr(a) << ", " << PrintExpr(b) << ")";
+    return;
+  }
+  std::string va = SSAGetID(PrintExpr(a), t);
+  std::string vb = SSAGetID(PrintExpr(b), t);
+  for (int i = 0; i < t.lanes(); ++i) {
+    std::ostringstream elem;
+    elem << "tl::" << name << "(";
+    PrintVecElemLoad(va, t, i, elem);
+    elem << ", ";
+    PrintVecElemLoad(vb, t, i, elem);
+    elem << ")";
+    PrintVecElemLoadExpr(t, i, elem.str(), os);
+  }
+}
+
+void CodeGenTileLangXPU::VisitExpr_(const MinNode *op, std::ostream &os) {
+  PrintMinMax(op->a, op->b, op->dtype, "min", os);
+}
+
+void CodeGenTileLangXPU::VisitExpr_(const MaxNode *op, std::ostream &os) {
+  PrintMinMax(op->a, op->b, op->dtype, "max", os);
+}
+
+void CodeGenTileLangXPU::VisitExpr_(const SelectNode *op, std::ostream &os) {
+  if (op->condition.dtype().is_scalar()) {
+    CodeGenC::VisitExpr_(op, os);
+    return;
+  }
+  // Vector condition: select lane by lane.
+  std::string cond = SSAGetID(PrintExpr(op->condition), op->condition.dtype());
+  std::string tval = SSAGetID(PrintExpr(op->true_value), op->dtype);
+  std::string fval = SSAGetID(PrintExpr(op->false_value), op->dtype);
+  for (int i = 0; i < op->dtype.lanes(); ++i) {
+    std::ostringstream elem;
+    elem << "(";
+    PrintVecElemLoad(cond, op->condition.dtype(), i, elem);
+    elem << " ? ";
+    PrintVecElemLoad(tval, op->dtype, i, elem);
+    elem << " : ";
+    PrintVecElemLoad(fval, op->dtype, i, elem);
+    elem << ")";
+    PrintVecElemLoadExpr(op->dtype, i, elem.str(), os);
+  }
+}
+
+void CodeGenTileLangXPU::PrintCallExtern(Type ret_type,
+                                         ffi::String global_symbol,
+                                         const ffi::Array<PrimExpr> &args,
+                                         bool skip_first_arg,
+                                         std::ostream &os) { // NOLINT(*)
+  DataType ret_dtype = GetRuntimeDataType(ret_type);
+  if (!ret_dtype.is_vector()) {
+    CodeGenC::PrintCallExtern(ret_type, global_symbol, args, skip_first_arg,
+                              os);
+    return;
+  }
+  // The tl:: math wrappers are scalar; emit one call per lane.
+  std::string sret = name_supply_->FreshName("_");
+  PrintIndent();
+  PrintType(ret_dtype, stream);
+  stream << ' ' << sret << ";\n";
+  std::vector<std::string> sargs;
+  size_t arg_begin = static_cast<size_t>(skip_first_arg);
+  for (size_t i = arg_begin; i < args.size(); ++i) {
+    sargs.push_back(SSAGetID(PrintExpr(args[i]), args[i].dtype()));
+  }
+  for (int i = 0; i < ret_dtype.lanes(); ++i) {
+    std::ostringstream scall;
+    scall << global_symbol << "(";
+    for (size_t j = 0; j < sargs.size(); ++j) {
+      if (j > 0) {
+        scall << ", ";
+      }
+      if (args[arg_begin + j].dtype().is_vector()) {
+        PrintVecElemLoad(sargs[j], args[arg_begin + j].dtype(), i, scall);
+      } else {
+        scall << sargs[j];
+      }
+    }
+    scall << ")";
+    PrintVecElemStore(sret, ret_dtype, i, scall.str());
+  }
+  os << sret;
+}
+
+void CodeGenTileLangXPU::VisitExpr_(const CallNode *op, std::ostream &os) {
+  auto print_call = [&](const std::string &name, size_t begin = 0) {
+    os << name << "(";
+    for (size_t i = begin; i < op->args.size(); ++i) {
+      if (i > begin) {
+        os << ", ";
+      }
+      os << PrintExpr(op->args[i]);
+    }
+    os << ")";
+  };
+  auto print_call_stmt = [&](const std::string &name, size_t begin = 0) {
+    PrintIndent();
+    stream << name << "(";
+    for (size_t i = begin; i < op->args.size(); ++i) {
+      if (i > begin) {
+        stream << ", ";
+      }
+      stream << PrintExpr(op->args[i]);
+    }
+    stream << ");\n";
+  };
+
+  if (op->op.same_as(builtin::reinterpret()) && op->args.size() == 1U) {
+    TVM_FFI_ICHECK_EQ(op->dtype.lanes() * op->dtype.bits(),
+                      op->args[0].dtype().lanes() * op->args[0].dtype().bits())
+        << "reinterpret expects source and target to have the same number of "
+           "bits";
+    os << "__builtin_bit_cast(";
+    PrintType(op->dtype, os);
+    os << ", ";
+    PrintExpr(op->args[0], os);
+    os << ")";
+  } else if (op->op.same_as(builtin::thread_return())) {
+    os << "return";
+  } else if (op->op.same_as(tl::loop_break())) {
+    PrintIndent();
+    stream << "break;\n";
+  } else if (op->op.same_as(tl::no_set_max_nreg()) ||
+             op->op.same_as(tl::annotate_producer_reg_dealloc()) ||
+             op->op.same_as(tl::annotate_consumer_reg_alloc())) {
+    return;
+  } else if (op->op.same_as(tl::sync_warp())) {
+    PrintIndent();
+    stream << "sycl::group_barrier(__tl_item.get_sub_group());\n";
+  } else if (op->op.same_as(tl::sync_grid())) {
+    TVM_FFI_THROW(ValueError)
+        << "T.sync_grid() is not supported by the XPU backend";
+  } else if (op->op.same_as(tl::shfl_sync())) {
+    TVM_FFI_ICHECK_EQ(op->args.size(), 4U);
+    print_call("tl::shfl", 1);
+  } else if (op->op.same_as(tl::shfl_xor_sync())) {
+    TVM_FFI_ICHECK_EQ(op->args.size(), 4U);
+    print_call("tl::shfl_xor", 1);
+  } else if (op->op.same_as(tl::shfl_down_sync())) {
+    TVM_FFI_ICHECK_EQ(op->args.size(), 4U);
+    print_call("tl::shfl_down", 1);
+  } else if (op->op.same_as(tl::shfl_up_sync())) {
+    TVM_FFI_ICHECK_EQ(op->args.size(), 4U);
+    print_call("tl::shfl_up", 1);
+  } else if (op->op.same_as(tl::any_sync())) {
+    TVM_FFI_ICHECK_EQ(op->args.size(), 2U);
+    print_call("tl::any_sync", 1);
+  } else if (op->op.same_as(tl::all_sync())) {
+    TVM_FFI_ICHECK_EQ(op->args.size(), 2U);
+    print_call("tl::all_sync", 1);
+  } else if (op->op.same_as(tl::ballot_sync())) {
+    TVM_FFI_ICHECK_EQ(op->args.size(), 2U);
+    print_call("tl::ballot", 1);
+  } else if (op->op.same_as(tl::ballot())) {
+    print_call("tl::ballot");
+  } else if (op->op.same_as(tl::activemask())) {
+    os << "tl::activemask()";
+  } else if (op->op.same_as(tl::syncthreads_count())) {
+    print_call("tl::syncthreads_count");
+  } else if (op->op.same_as(tl::syncthreads_and())) {
+    print_call("tl::syncthreads_and");
+  } else if (op->op.same_as(tl::syncthreads_or())) {
+    print_call("tl::syncthreads_or");
+  } else if (op->op.same_as(tl::add2()) || op->op.same_as(tl::sub2()) ||
+             op->op.same_as(tl::mul2()) || op->op.same_as(tl::fma2()) ||
+             op->op.same_as(tl::max2()) || op->op.same_as(tl::min2()) ||
+             op->op.same_as(tl::abs2())) {
+    std::string name = Downcast<Op>(op->op)->name;
+    print_call("tl::" + name.substr(name.find('.') + 1));
+  } else if (op->op.same_as(tl::warp_reduce_sum())) {
+    print_call("tl::warp_reduce_sum");
+  } else if (op->op.same_as(tl::warp_reduce_max())) {
+    print_call("tl::warp_reduce_max");
+  } else if (op->op.same_as(tl::warp_reduce_min())) {
+    print_call("tl::warp_reduce_min");
+  } else if (op->op.same_as(tl::warp_reduce_bitand())) {
+    print_call("tl::warp_reduce_bitand");
+  } else if (op->op.same_as(tl::warp_reduce_bitor())) {
+    print_call("tl::warp_reduce_bitor");
+  } else if (op->op.same_as(tl::atomic_add_elem_op())) {
+    print_call_stmt("AtomicAdd");
+  } else if (op->op.same_as(tl::atomic_add_ret_elem_op())) {
+    print_call("AtomicAddRet");
+  } else if (op->op.same_as(tl::atomic_addx2_elem_op())) {
+    print_call_stmt("AtomicAddx2");
+  } else if (op->op.same_as(tl::atomic_addx4_elem_op())) {
+    print_call_stmt("AtomicAddx4");
+  } else if (op->op.same_as(tl::atomic_load_elem_op())) {
+    print_call("AtomicLoad");
+  } else if (op->op.same_as(tl::atomic_store_elem_op())) {
+    print_call_stmt("AtomicStore");
+  } else if (op->op.same_as(tl::atomic_or_elem_op())) {
+    print_call_stmt("AtomicOr");
+  } else if (op->op.same_as(tl::atomic_max_elem_op())) {
+    print_call_stmt("AtomicMax");
+  } else if (op->op.same_as(tl::atomic_max_ret_elem_op())) {
+    print_call("AtomicMaxRet");
+  } else if (op->op.same_as(tl::atomic_min_elem_op())) {
+    print_call_stmt("AtomicMin");
+  } else if (op->op.same_as(tl::atomic_min_ret_elem_op())) {
+    print_call("AtomicMinRet");
+  } else {
+    CodeGenC::VisitExpr_(op, os);
+  }
+}
+
+void CodeGenTileLangXPU::VisitStmt_(const AllocBufferNode *op) {
+  std::string vid = AllocVarID(op->buffer->data.get());
+  std::string scope = GetPtrStorageScope(op->buffer->data);
+  DataType dtype = op->buffer->dtype;
+  alloc_storage_scope_[op->buffer->data.get()] = scope;
+
+  auto opt_size = ffi::GetRef<AllocBuffer>(op).ConstantAllocationSize();
+  PrintIndent();
+  if (scope == "shared" || scope == "shared.dyn") {
+    TVM_FFI_CHECK(opt_size.has_value() && opt_size.value() > 0, ValueError)
+        << "XPU backend requires a compile-time shared memory size for "
+        << op->buffer->name;
+    int64_t bytes = opt_size.value() * dtype.bytes();
+    int64_t words = (bytes + 15) / 16;
+    PrintType(dtype, stream);
+    stream << "* " << vid << " = (";
+    PrintType(dtype, stream);
+    stream << "*)(*sycl::ext::oneapi::group_local_memory_for_overwrite<"
+           << "tl::slm_word<" << slm_alloc_count_++ << ">[" << words
+           << "]>(__tl_item.get_group()));\n";
+  } else if (scope == "local.var") {
+    PrimExpr init = make_const(dtype, 0);
+    auto init_it = op->annotations.find(tl::attr::kLocalVarInit);
+    if (init_it != op->annotations.end()) {
+      PrimExpr user_init = Downcast<PrimExpr>((*init_it).second);
+      if (!user_init.dtype().is_void() && user_init.dtype() != dtype) {
+        user_init = Cast(dtype, user_init);
+      }
+      init = user_init;
+    }
+    PrintType(dtype, stream);
+    stream << ' ' << vid << " = " << PrintExpr(init) << ";\n";
+  } else {
+    TVM_FFI_CHECK(opt_size.has_value() && opt_size.value() > 0, ValueError)
+        << "XPU backend requires a constant-size allocation for "
+        << op->buffer->name;
+    PrintType(dtype, stream);
+    stream << ' ' << vid << '[' << opt_size.value() << "];\n";
+  }
+  RegisterHandleType(op->buffer->data.get(), dtype);
+}
+
+void CodeGenTileLangXPU::VisitStmt_(const AttrStmtNode *op) {
+  if (op->attr_key == tl::attr::kLexicalAllocScope) {
+    PrintIndent();
+    stream << "{\n";
+    int scope = BeginScope();
+    PrintStmt(op->body);
+    EndScope(scope);
+    PrintIndent();
+    stream << "}\n";
+    return;
+  }
+  if (op->attr_key == "threadblock_swizzle_pattern") {
+    TVM_FFI_THROW(ValueError)
+        << "T.use_swizzle is not supported by the XPU backend yet";
+  }
+  CodeGenC::VisitStmt_(op);
+}
+
+void CodeGenTileLangXPU::VisitStmt_(const ForNode *op) {
+  if (op->kind == ForKind::kUnrolled) {
+    PrintIndent();
+    stream << "#pragma unroll\n";
+  }
+  Stmt body = op->body;
+  while (const auto *attr = body.as<AttrStmtNode>()) {
+    if (attr->attr_key != tl::attr::kLexicalAllocScope) {
+      break;
+    }
+    body = attr->body;
+  }
+  For loop = ffi::GetRef<For>(op);
+  auto *loop_node = loop.CopyOnWrite();
+  arith::Analyzer analyzer;
+  loop_node->min = analyzer.Simplify(loop_node->min);
+  loop_node->extent = analyzer.Simplify(loop_node->extent);
+  if (loop_node->step.defined()) {
+    loop_node->step = analyzer.Simplify(loop_node->step.value());
+  }
+  loop_node->body = body;
+  CodeGenC::VisitStmt_(loop.get());
+}
+
+} // namespace codegen
+} // namespace tvm

@@ -1,0 +1,83 @@
+/*!
+ * \file tl/xpu/codegen/codegen_xpu.h
+ * \brief Generate SYCL free-function kernels for Intel XPU.
+ *
+ * Every device PrimFunc becomes one `extern "C"` SYCL free-function kernel
+ * (sycl_ext_oneapi_free_function_kernels). The source is compiled device-only
+ * to SPIR-V and the runtime launches the kernel named `__sycl_kernel_<name>`
+ * on PyTorch's current `sycl::queue`.
+ */
+#ifndef TILELANG_XPU_CODEGEN_CODEGEN_XPU_H_
+#define TILELANG_XPU_CODEGEN_CODEGEN_XPU_H_
+
+#include <tvm/target/codegen.h>
+#include <tvm/target/target.h>
+
+#include <string>
+
+#include "backend/common/codegen/codegen_c_base.h"
+
+namespace tvm {
+namespace codegen {
+
+class CodeGenTileLangXPU final : public CodeGenTileLangCBase {
+public:
+  explicit CodeGenTileLangXPU(Target target);
+
+  // Kernels never call each other, so no forward declarations are emitted.
+  void AddFunction(const GlobalVar &gvar, const PrimFunc &f) final;
+  void PrintFuncPrefix(std::ostream &os) final;
+  void PrintStorageSync(const CallNode *op) final;
+  void PrintStorageScope(const std::string &scope,
+                         std::ostream &os) final;     // NOLINT(*)
+  void PrintType(DataType t, std::ostream &os) final; // NOLINT(*)
+  void BindThreadIndex(const IterVar &iv) final;      // NOLINT(*)
+  void PrintVecElemLoad(const std::string &vec, DataType t, int i,
+                        std::ostream &os) final; // NOLINT(*)
+  void PrintVecElemStore(const std::string &vec, DataType t, int i,
+                         const std::string &value) final;
+  void PrintVecElemLoadExpr(DataType t, int i, const std::string &value,
+                            std::ostream &os) final;
+  std::string CastFromTo(std::string value, DataType from,
+                         DataType target) final;
+
+  void VisitExpr_(const RampNode *op, std::ostream &os) final;
+  void VisitExpr_(const BroadcastNode *op, std::ostream &os) final;
+  void VisitExpr_(const FloatImmNode *op, std::ostream &os) final;
+  void VisitExpr_(const CallNode *op, std::ostream &os) final;
+  void VisitExpr_(const CastNode *op, std::ostream &os) final;
+  void VisitExpr_(const SelectNode *op, std::ostream &os) final;
+  void VisitExpr_(const MinNode *op, std::ostream &os) final;
+  void VisitExpr_(const MaxNode *op, std::ostream &os) final;
+  void VisitStmt_(const AllocBufferNode *op) final;
+  void VisitStmt_(const AttrStmtNode *op) final;
+  void VisitStmt_(const ForNode *op) final;
+
+  using CodeGenC::PrintType;
+
+protected:
+  void EmitPreamble_(std::ostream &os) const final;
+  void PrintCallExtern(Type ret_type, ffi::String global_symbol,
+                       const ffi::Array<PrimExpr> &args, bool skip_first_arg,
+                       std::ostream &os) final; // NOLINT(*)
+  std::string GetBufferRef(DataType t, const BufferNode *buffer,
+                           PrimExpr index) final;
+
+private:
+  bool IsScopePartOfType() const final { return false; }
+  /*! \brief Whether \p t maps to a clang ext_vector_type in the templates. */
+  static bool IsNativeVector(DataType t);
+  void PrintMinMax(const PrimExpr &a, const PrimExpr &b, DataType t,
+                   const char *name, std::ostream &os);
+
+  Target target_;
+  int sub_group_size_{16};
+  // Distinct template id per shared allocation, so each one gets its own
+  // __sycl_allocateLocalMemory call site.
+  int slm_alloc_count_{0};
+};
+
+} // namespace codegen
+} // namespace tvm
+
+#endif // TILELANG_XPU_CODEGEN_CODEGEN_XPU_H_

@@ -1,0 +1,213 @@
+/*!
+ * \file tl/xpu/codegen/intrin_rule_xpu.cc
+ * \brief Intrinsic lowering rules for Intel XPU.
+ *
+ * Device-only SPIR-V builds cannot link the SYCL device libraries that back
+ * the C math functions (expf, ...), so every math intrinsic is mapped onto a
+ * tl:: wrapper from tl_templates/xpu/common.h, which calls the SPIR-V
+ * built-ins (sycl::exp, ...). The wrappers are scalar; vector calls are
+ * emitted lane by lane by CodeGenTileLangXPU::PrintCallExtern.
+ */
+#include <tvm/ir/cast.h>
+#include <tvm/tirx/builtin.h>
+#include <tvm/tirx/op.h>
+#include <tvm/tirx/op_attr_types.h>
+
+#include <string>
+
+#include "support/check.h"
+
+namespace tvm {
+namespace codegen {
+namespace intrin {
+
+using tirx::FLowerIntrinsic;
+using namespace tirx;
+
+namespace {
+
+bool IsXPUMathType(DataType t) {
+  return t.is_float() || t.is_bfloat16() || t.is_int() || t.is_uint();
+}
+
+PrimExpr MakeExternCall(const CallNode *call, const std::string &name) {
+  ffi::Array<PrimExpr> args = {StringImm(name)};
+  for (const auto &arg : call->args) {
+    args.push_back(arg);
+  }
+  return Call(call->dtype, builtin::call_pure_extern(), args,
+              call->annotations);
+}
+
+/*! \brief Lower tirx.<name> to tl::<name>. */
+template <bool dtype_from_arg> PrimExpr DispatchXPUMath(const PrimExpr &e) {
+  const CallNode *call = e.as<CallNode>();
+  TVM_FFI_ICHECK(call != nullptr);
+  DataType t = dtype_from_arg ? call->args[0].dtype() : call->dtype;
+  if (!IsXPUMathType(t.element_of())) {
+    return e;
+  }
+  const OpNode *op = call->op.as<OpNode>();
+  TVM_FFI_ICHECK(op != nullptr);
+  return MakeExternCall(call, "tl::" + std::string(op->name.substr(5)));
+}
+
+/*! \brief Lower tl.__<name> to tl::fast_<name> (sycl::native::<name>). */
+PrimExpr DispatchXPUFastMath(const PrimExpr &e) {
+  const CallNode *call = e.as<CallNode>();
+  TVM_FFI_ICHECK(call != nullptr);
+  const OpNode *op = call->op.as<OpNode>();
+  TVM_FFI_ICHECK(op != nullptr);
+  TVM_FFI_ICHECK_EQ(op->name.substr(0, 5), "tl.__");
+  return MakeExternCall(call, "tl::fast_" + std::string(op->name.substr(5)));
+}
+
+} // namespace
+
+TVM_REGISTER_OP("tirx.exp")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<false>);
+
+TVM_REGISTER_OP("tirx.exp2")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<false>);
+
+TVM_REGISTER_OP("tirx.exp10")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<false>);
+
+TVM_REGISTER_OP("tirx.erf")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<false>);
+
+TVM_REGISTER_OP("tirx.log")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<false>);
+
+TVM_REGISTER_OP("tirx.log2")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<false>);
+
+TVM_REGISTER_OP("tirx.log10")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<false>);
+
+TVM_REGISTER_OP("tirx.log1p")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<false>);
+
+TVM_REGISTER_OP("tirx.tanh")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<false>);
+
+TVM_REGISTER_OP("tirx.tan")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<false>);
+
+TVM_REGISTER_OP("tirx.trunc")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<false>);
+
+TVM_REGISTER_OP("tirx.atan")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<false>);
+
+TVM_REGISTER_OP("tirx.atanh")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<false>);
+
+TVM_REGISTER_OP("tirx.atan2")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<false>);
+
+TVM_REGISTER_OP("tirx.cos")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<false>);
+
+TVM_REGISTER_OP("tirx.acos")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<false>);
+
+TVM_REGISTER_OP("tirx.cosh")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<false>);
+
+TVM_REGISTER_OP("tirx.acosh")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<false>);
+
+TVM_REGISTER_OP("tirx.sin")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<false>);
+
+TVM_REGISTER_OP("tirx.asin")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<false>);
+
+TVM_REGISTER_OP("tirx.sinh")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<false>);
+
+TVM_REGISTER_OP("tirx.asinh")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<false>);
+
+TVM_REGISTER_OP("tirx.hypot")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<false>);
+
+TVM_REGISTER_OP("tirx.nextafter")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<false>);
+
+TVM_REGISTER_OP("tirx.copysign")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<false>);
+
+TVM_REGISTER_OP("tirx.ldexp")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<false>);
+
+TVM_REGISTER_OP("tirx.sqrt")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<false>);
+
+TVM_REGISTER_OP("tirx.floor")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<false>);
+
+TVM_REGISTER_OP("tirx.ceil")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<false>);
+
+TVM_REGISTER_OP("tirx.round")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<false>);
+
+TVM_REGISTER_OP("tirx.nearbyint")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<false>);
+
+TVM_REGISTER_OP("tirx.pow")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<false>);
+
+TVM_REGISTER_OP("tirx.rsqrt")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<false>);
+
+TVM_REGISTER_OP("tirx.fabs")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<false>);
+
+TVM_REGISTER_OP("tirx.fmod")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<false>);
+
+TVM_REGISTER_OP("tirx.isnan")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<true>);
+
+TVM_REGISTER_OP("tirx.isinf")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<true>);
+
+TVM_REGISTER_OP("tirx.isfinite")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<true>);
+
+TVM_REGISTER_OP("tirx.clz")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<true>);
+
+TVM_REGISTER_OP("tirx.popcount")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<true>);
+
+TVM_REGISTER_OP("tl.__exp")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUFastMath);
+
+TVM_REGISTER_OP("tl.__exp10")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUFastMath);
+
+TVM_REGISTER_OP("tl.__log")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUFastMath);
+
+TVM_REGISTER_OP("tl.__log2")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUFastMath);
+
+TVM_REGISTER_OP("tl.__log10")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUFastMath);
+
+TVM_REGISTER_OP("tl.__tan")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUFastMath);
+
+TVM_REGISTER_OP("tl.__cos")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUFastMath);
+
+TVM_REGISTER_OP("tl.__sin")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUFastMath);
+
+} // namespace intrin
+} // namespace codegen
+} // namespace tvm

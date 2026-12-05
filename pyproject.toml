@@ -257,6 +257,7 @@ markers = [
     # they must be registered here to avoid PytestUnknownMarkWarning.
     "pto: tests for the PTO backend",
     "ascend: Mark a test as using Ascend",
+    "xpu: Mark a test as using Intel XPU",
     "cutedsl: Mark a test as using CuTeDSL",
     "cpu: Mark a test as running on CPU",
     "gpu: Mark a test as using a GPU",
