@@ -1157,7 +1157,9 @@ A 32-wide 16-bit block store gives lane l columns 2l and 2l+1 (probed), not the 
 | plus one alignment check per GEMM | 24.5 | 47% |
 | plus B staging re-tuned | 30.3 | 57% |
 | plus prefetch of the next K/V tiles, split across sub-groups | 33.2 | 63% |
-| plus one alignment check per kernel (below) | **38.6** | **73%** |
+| plus one alignment check per kernel (below) | 38.6 | 73% |
+| plus row statistics kept uniform (below) | 41.3 | 78% |
+| same, 16 rows per sub-group (256x32, 256 threads) | **42.5** | **80%** |
 
 *Alignment check per kernel.* The per-GEMM alignment branch keeps a per-element fallback loop next to each block-load loop. IGC allocates registers for both, so even though the fallback never runs it costs the hot loop: removing the fallbacks by hand took the 8-row attention kernel from 5.9 KB of spill to none. Two changes address it:
 - **Smaller fallback.** The fallback stages one B tile at a time, which alone removes the spill (34.8 TFLOPS).
@@ -1174,7 +1176,7 @@ The best tile is block_M = 128, block_N = 64, 256 threads, with 8 rows per sub-g
 - **Row statistics.** Each `[block_M]` fragment (row max, sum, scale and so on) holds every row of the sub-group in every lane, so 16 rows per sub-group cost 16 registers per array. sycl-tla's BMG configuration for D = 128 uses 16 sub-groups of 16 rows (Q tile 256, K/V tile 32). Here that shape spills about 5 KB per thread even with the 256-register file. Without the softmax it does not spill, but it is only 12% faster (28.4 TFLOPS), so a compact layout for row statistics (one row per lane) is worth at most that.
 - **Prefetch.** At the time, the prefetch missed K and V entirely (now fixed, above).
 - **Q in registers.** Loading the Q tile into registers once, as sycl-tla does, made no difference with the per-load branches, and costs 30% without them (hand-edited source, 30.3 → 21.4 TFLOPS), most likely from register pressure.
-- **Sub-group shape** (re-measured after the alignment change). With 8 rows per sub-group, all 16 sub-groups read the whole K tile, and Q·Kᵀ alone runs at 17.0 TFLOPS; with 16 rows per sub-group (128 threads) it runs at 35.5. The full kernel at 16 rows still spills (5–11 KB per thread with the changes above) and runs at 15–18 TFLOPS. Half of the spill goes away without the `acc_o *= scores_scale` rescale, where the replicated `scores_scale` array is live beside the 128-register accumulator. That is the next item.
+- **Sub-group shape** (re-measured after the alignment change). With 8 rows per sub-group, all 16 sub-groups read the whole K tile, and Q·Kᵀ alone runs at 17.0 TFLOPS; with 16 rows per sub-group (128 threads) it runs at 35.5. The full kernel at 16 rows still spills (5–11 KB per thread with the changes above) and runs at 15–18 TFLOPS. Half of the spill goes away without the `acc_o *= scores_scale` rescale, where the replicated `scores_scale` array is live beside the 128-register accumulator. Since fixed (*Row statistics*, below).
 
 **The other forward attention examples.** `example_mha_fwd_bhsd`, `example_mha_fwd_bshd`, `example_gqa_fwd_bshd` (4 query heads per KV head), `example_mha_fwd_varlen` and `example_gqa_fwd_varlen` all compile unchanged for XPU with `tl.xpu_gemm_global_operands`. They match the reference (SDPA; for varlen, the PyTorch reference in `varlen_utils.py`) in fp16 and bf16 (the dtype swapped in a scratch copy), causal and not. The first run found two problems:
 - **Strided rows.** bshd and GQA ran at 8–24% of SDPA: their tiles have strided rows, so the pass declined them. With the row dimension generalized (above), they reach the bhsd speed.
@@ -1215,6 +1217,12 @@ Four sequences of 2048 (B = 4, H = 32, D = 128, fp16, block_M = 128, block_N = 6
 - **dQ** costs about 30% (77.9 → 52.6 ms without it). The atomics are about 5% of that. Loading `dsT_shared` as 16-byte vectors instead of elements changes nothing: IGC already merges the loads.
 - **Shape.** Every GEMM runs 8 rows per sub-group, with all sub-groups reading the same B tile (Q or dO). That is the shape that is weakest in forward attention too, and the remaining gap mostly comes from there. It overlaps with the row-statistics and tile-tuning items below.
 - **Layout inference** rejects block_M = 64 with 256 threads ("loop threads read elements that qkT holds on other threads"). With 4 rows per sub-group, the GEMM producing `qkT` and the one consuming `dsT_cast` split the work differently. The examples do not use that configuration.
+
+*Row statistics.* Each `[block_M]` fragment (row max, sum, scale) holds the same values in all 16 lanes of a sub-group. Two codegen changes let IGC keep them compactly, and with them 16 rows per sub-group stops spilling:
+- **Uniform reductions.** `tl::AllReduce` over exactly one sub-group now uses `sycl::reduce_over_group` for sum, max and min of 32- and 64-bit values, instead of a shuffle butterfly (`reduce.h`). IGC knows the group instruction's result is uniform and stores it as a scalar, 16 per register, instead of one copy per lane. Everything computed from such values stays uniform. With 8 rows per sub-group, the last 128 bytes of spill go, and attention goes from 38.7 to 41.3 TFLOPS. With 16 rows, the spill stayed.
+- **Element-wise stores into register arrays.** At 16 rows, the spill came entirely from the rescale `acc_o *= scores_scale`: without it, nothing spilled. Writing its `float4` results as four scalar stores removed the spill: 256x32 with 256 threads went from 20.7 to 42.5 TFLOPS. Through a vector pointer, IGC has to keep the 128-element accumulator in a memory-like layout. The XPU codegen now stores vectors into 32-bit register arrays element by element. 16-bit arrays keep vector stores: for the fp16 P operand, element-wise stores cost 10%. Vector loads made no difference either way.
+
+With 64-column K/V tiles, 16 rows per sub-group still spills 11 KB, which looks like a genuine budget: `acc_s` (64 registers), `acc_o` (128), P (32) and the operands. The 16-row 256x32 tile is the fastest for fixed-length bhsd (42.5 fp16, 42.0 bf16), but 128x64 with 256 threads stays the most even choice across layouts, causal masks and GQA (38.9–41.7 TFLOPS, 69–82% of SDPA). Choosing between them per kernel is tile-tuning work.
 
 **Later in Phase 3:** the flash-attention items above, SLM swizzles for kernels that keep shared operands, and the carver's XPU arch model and tile tuning.
 
