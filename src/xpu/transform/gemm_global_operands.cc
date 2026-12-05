@@ -24,9 +24,12 @@
  *    memory;
  *  - the source region is provably inside the tensor (T.copy would guard a
  *    partial tile; the GEMM does not);
- *  - each GEMM selects xpu.dpas with the operand untransposed, and the source
- *    tensor qualifies for 2D block loads (2D, row-major, static shape, 8- or
- *    16-bit elements, rows of at least 64 bytes and a multiple of 16).
+ *  - each GEMM selects xpu.dpas, and the source tensor qualifies for 2D
+ *    block loads (2D, row-major, static shape, 8- or 16-bit elements, rows of
+ *    at least 64 bytes and a multiple of 16);
+ *  - a transposed operand is 16-bit, or an int8 B, and its region starts on a
+ *    32-bit word along the contiguous dimension, so transposed block loads
+ *    can read it (DpasIntrinEmitter._block_io_mode).
  *
  * The rewrite changes what T.alloc_shared means on XPU (the buffer may no
  * longer exist), so it is off unless tl.xpu_gemm_global_operands is set.
@@ -264,8 +267,10 @@ private:
       if (!a_hit && !b_hit) {
         continue;
       }
-      if ((a_hit && (gemm->transA_ || !IsFull(gemm->aRegion_))) ||
-          (b_hit && (gemm->transB_ || !IsFull(gemm->bRegion_))) ||
+      if ((a_hit && (!IsFull(gemm->aRegion_) ||
+                     (gemm->transA_ && !TransposeLoadable(src, 0)))) ||
+          (b_hit && (!IsFull(gemm->bRegion_) ||
+                     (gemm->transB_ && !TransposeLoadable(src, 1)))) ||
           !xpu::CanUseDpas(*gemm, block_size, target_)) {
         return false;
       }
@@ -315,6 +320,17 @@ private:
       }
     }
     return true;
+  }
+
+  // Whether transposed 2D block loads can read the transposed operand in
+  // `slot` (0 = A, 1 = B) from `src`. They address 32-bit words, and an int8
+  // A^T would need bytes of two K rows per word.
+  bool TransposeLoadable(const BufferRegion &src, int slot) {
+    const int esize = src->buffer->dtype.bytes();
+    if (esize == 1 && slot == 0) {
+      return false;
+    }
+    return analyzer_.CanProveEqual(floormod(src->region[1]->min, 4 / esize), 0);
   }
 
   bool IsFull(const BufferRegion &region) {

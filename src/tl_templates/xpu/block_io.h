@@ -9,6 +9,12 @@
 // holds column x + c * 16 + l, with 32 / (8 * ESIZE) consecutive rows packed
 // per 32-bit word.
 //
+// The "transpose" form reads 32-bit elements only: with H = 16, lane l gets
+// row y + l of the block, dst[j] = M[y + l][x + j] for j < W <= 8, with x in
+// 32-bit units. Read as words, a row-major K x M fp16 A^T or N x K B^T then
+// lands in exactly the DPAS operand layout (two 16-bit K or M values, or
+// four int8 K values, per word).
+//
 // Hardware limits (checked by the caller, except for prefetches): the base
 // address must be 64-byte aligned, width and pitch at least 64 bytes, pitch a
 // multiple of 16 bytes. Out-of-bounds elements read as zero.
@@ -25,6 +31,14 @@ __spirv_Subgroup2DBlockLoadINTEL(int element_size, int block_width,
 
 extern SYCL_EXTERNAL __attribute__((convergent)) void
 __spirv_Subgroup2DBlockLoadTransformINTEL(int element_size, int block_width,
+                                          int block_height, int block_count,
+                                          const void *src_base,
+                                          int memory_width, int memory_height,
+                                          int memory_pitch, int2 coordinate,
+                                          void *dst) noexcept;
+
+extern SYCL_EXTERNAL __attribute__((convergent)) void
+__spirv_Subgroup2DBlockLoadTransposeINTEL(int element_size, int block_width,
                                           int block_height, int block_count,
                                           const void *src_base,
                                           int memory_width, int memory_height,
@@ -60,6 +74,18 @@ TL_DEVICE void block_load_2d_vnni(T *dst, int dst_offset, const void *base,
                                   int width_bytes, int height, int pitch_bytes,
                                   int x, int y) {
   __spirv_Subgroup2DBlockLoadTransformINTEL(ESIZE, W, H, C, base, width_bytes,
+                                            height, pitch_bytes, int2{x, y},
+                                            dst + dst_offset);
+}
+
+// Transposed load of W 32-bit words from each of H = 16 rows; x is in words.
+template <int W, int H, typename T>
+TL_DEVICE void block_load_2d_transpose(T *dst, int dst_offset, const void *base,
+                                       int width_bytes, int height,
+                                       int pitch_bytes, int x, int y) {
+  static_assert(W >= 1 && W <= 8 && H == 16,
+                "transposed 2D block loads read 1-8 words from 16 rows");
+  __spirv_Subgroup2DBlockLoadTransposeINTEL(4, W, H, 1, base, width_bytes,
                                             height, pitch_bytes, int2{x, y},
                                             dst + dst_offset);
 }

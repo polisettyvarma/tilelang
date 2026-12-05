@@ -1,6 +1,7 @@
 """Intel XPU backend: hardware-free registration/codegen checks and on-device numerics."""
 
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -294,11 +295,36 @@ def test_xpu_gemm_global_operands_codegen(dtype, accum, a_load, b_load, prefetch
     assert "block_prefetch_2d" not in _lower_source(func, {"tl.xpu_prefetch_distance": 0})
 
 
-def test_xpu_gemm_global_operands_transposed_codegen():
-    # Transposed global operands fall back to per-element loads.
-    src = _lower_source(_gemm_global(256, 256, 256, 64, 64, 32, T.float16, T.float32, trans_A=True, trans_B=True))
-    assert "tl::dpas_m8n16k16(" in src
-    assert "block_load_2d" not in src and "block_prefetch_2d" not in src
+@pytest.mark.parametrize(
+    "dtype,accum,BK,trans_A,trans_B,a_load,b_load,prefetches",
+    [
+        # Transposed 32-bit loads read A^T / B^T straight into the DPAS layout.
+        (
+            T.float16,
+            T.float32,
+            32,
+            True,
+            True,
+            "tl::block_load_2d_transpose<8, 16>(A_local",
+            "tl::block_load_2d_transpose<8, 16>(B_local",
+            2,
+        ),
+        (T.int8, T.int32, 64, False, True, "tl::block_load_2d<1, 32, 32, 1>(A_local", "tl::block_load_2d_transpose<8, 16>(B_local", 2),
+        # int8 A^T needs bytes of two K rows per word: per-element loads.
+        # (B's 16-column sub-group slice is narrower than an 8-bit prefetch.)
+        (T.int8, T.int32, 64, True, False, None, "tl::block_load_2d_vnni<1, 16, 32, 1>(B_local", 0),
+    ],
+)
+def test_xpu_gemm_global_operands_transposed_codegen(dtype, accum, BK, trans_A, trans_B, a_load, b_load, prefetches):
+    src = _lower_source(_gemm_global(256, 256, 256, 64, 64, BK, dtype, accum, trans_A=trans_A, trans_B=trans_B))
+    assert "tl::dpas_m8n16k" in src
+    assert b_load in src
+    if a_load is None:
+        assert not re.search(r"tl::block_load_2d\w*<[^>]*>\(A_local", src)
+    else:
+        assert a_load in src
+    # Transposed operands are prefetched too.
+    assert src.count("tl::block_prefetch_2d<") == prefetches
 
 
 def test_xpu_gemm_rejects_negative_prefetch_distance():
@@ -362,17 +388,17 @@ def test_xpu_gemm_global_operands_pass():
 @pytest.mark.parametrize(
     "case,a_global,b_global",
     [
-        ("trans_A", False, True),  # a transposed operand keeps its shared buffer
-        ("trans_AB", False, False),
+        ("int8_trans_A", False, True),  # int8 A^T cannot use block loads: keeps its shared buffer
         ("partial_M", False, True),  # 200 rows: A tiles are not provably in bounds
         ("fp32", False, False),  # FMA GEMM
     ],
 )
 def test_xpu_gemm_global_operands_pass_declines(case, a_global, b_global):
-    kw = {"trans_A": {"trans_A": True}, "trans_AB": {"trans_A": True, "trans_B": True}}.get(case, {})
+    kw = {"int8_trans_A": {"trans_A": True, "accum": T.int32}}.get(case, {})
     M = 200 if case == "partial_M" else 256
-    dtype = T.float32 if case == "fp32" else T.float16
-    src = _lower_source(_gemm(M, 256, 256, 64, 64, 32, dtype, **kw), GLOBAL_OPERANDS)
+    dtype = {"fp32": T.float32, "int8_trans_A": T.int8}.get(case, T.float16)
+    BK = 64 if dtype == T.int8 else 32
+    src = _lower_source(_gemm(M, 256, 256, 64, 64, BK, dtype, **kw), GLOBAL_OPERANDS)
     assert ("block_load_2d<" in src) == a_global
     assert ("block_load_2d_vnni<" in src) == b_global
     assert "group_local_memory" in src
