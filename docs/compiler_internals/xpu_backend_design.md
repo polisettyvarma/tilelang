@@ -1032,7 +1032,7 @@ Left for Phase 3: 2D block loads and prefetch (step 1 done, 9.4), shared-memory 
 
 **Step 1, global operands (done, opt-in).** `T.gemm` on BMG now accepts A and B as regions of global tensors, for example `T.gemm(A[by * BM : (by + 1) * BM, k * BK : (k + 1) * BK], B[...], C_local)` in place of `T.copy` into shared memory followed by `T.gemm`. The program's semantics are unchanged: only GEMMs written this way take the new path.
 
-- **Loads.** An untransposed, row-major, statically shaped 2D operand is read with 2D block loads straight into DPAS registers (`src/tl_templates/xpu/block_io.h`). A uses `Subgroup2DBlockLoadINTEL` with up to 32 rows per load. B uses `…LoadTransformINTEL`, which returns VNNI form, with up to 64 bytes of row per load. The block-I/O limits are checked at compile time: width and pitch at least 64 B, pitch a multiple of 16 B, 8- or 16-bit elements. 64-byte base alignment is checked at run time, with a fallback to per-element loads, so a misaligned view stays correct. Transposed operands use per-element loads.
+- **Loads.** An untransposed, row-major, statically shaped 2D operand is read with 2D block loads straight into DPAS registers (`src/tl_templates/xpu/block_io.h`). A uses `Subgroup2DBlockLoadINTEL` with up to 32 rows per load. B uses `…LoadTransformINTEL`, which returns VNNI form, with up to 64 bytes of row per load. The block-I/O limits are checked at compile time: width and pitch at least 64 B, pitch a multiple of 16 B, 8- or 16-bit elements. 64-byte base alignment is checked at run time, with a fallback to per-element loads, so a misaligned view stays correct. Transposed operands use `…LoadTransposeINTEL`, described below.
 - **Prefetch.** Each K step prefetches each sub-group's A rows and B columns `tl.xpu_prefetch_distance` K tiles ahead (default 1; 0 turns it off) with `Subgroup2DBlockPrefetchINTEL`. Distance 1 beats 2–4. The prefetch has no alignment branch, which cost about 5% of fp16 throughput. `tl::block_prefetch_2d` instead rounds the base down to 64 B: at worst it prefetches up to one cache line off.
 - **int8 staging is packed.** The per-step A and B arrays hold `int16` (two K values) and `int32` (four K values), which is the DPAS register form. With byte arrays, IGC places every byte in its own register slice and spent about 1,600 byte moves per K step converting the block loads to that layout and back. That held int8 at about 33 TOPS.
 
@@ -1075,12 +1075,32 @@ For fp16, block loads alone reach 48 TFLOPS, and prefetch adds the rest. This me
 - the shared buffer has no use besides that copy and the GEMM reads that follow it in the same statement sequence;
 - nothing in between touches the source tensor, except copies that read it;
 - the tile is provably in bounds, since `T.copy` guards a partial tile and the GEMM does not;
-- the GEMM selects DPAS with that operand untransposed;
+- the GEMM selects DPAS, and a transposed operand can use transposed block loads (below);
 - the tensor qualifies for 2D block loads.
 
-Each operand is decided separately. For example, a transposed A keeps its shared buffer while B is rewritten. Because the rewrite removes `T.alloc_shared` buffers, it stays opt-in until maintainers review it.
+Each operand is decided separately. For example, an int8 Aᵀ keeps its shared buffer while B is rewritten. Because the rewrite removes `T.alloc_shared` buffers, it stays opt-in until maintainers review it.
 
-**Later in Phase 3:** SLM swizzles for kernels that keep shared operands, 2D block loads for transposed operands (transpose loads), the carver's XPU arch model and tile tuning, and a flash-attention example.
+**Transposed operands (done).** `Subgroup2DBlockLoadTransposeINTEL` reads 32-bit elements only. With block height 16, lane l receives row y + l of the block (`dst[j] = M[y + l][x + j]`, x in words; probed on the B60). With height 32 the rows of two lanes interleave, so the emitter uses 16. Read as words, a row-major operand stored transposed lands directly in the DPAS layout, with no shuffle:
+
+- **Bᵀ** (N×K): each word holds the VNNI pair or quad of one column. One load of 8 words × 16 rows gives each lane its column's K values for one DPAS step, for 16-bit and int8 alike.
+- **Aᵀ** (K×M, 16-bit): each lane receives the M values of its K row. One load of 8 words × 16 rows fills two A tiles.
+- **int8 Aᵀ** would need bytes from two K rows per word. It keeps per-element loads, and the pass leaves its shared buffer in place.
+
+A transposed region must start on a 32-bit word along its contiguous dimension. The emitter and the pass both prove this at compile time. Prefetch covers transposed operands too.
+
+At 4096³ with a 256x256 tile and 512 threads, against torch on the same layout:
+
+| Layout | shared (default) | global operands | torch |
+| --- | --- | --- | --- |
+| fp16 Aᵀ·B | 29.5 | 62.4 (68%) | 92.4 |
+| fp16 A·Bᵀ | 18.2 | 71.7 (77%) | 93.5 |
+| fp16 Aᵀ·Bᵀ | 28.2 | 51.8 (61%) | 85.3 |
+| bf16 A·Bᵀ | 17.4 | 73.2 (78%) | 93.9 |
+| int8 A·Bᵀ (TOPS) | 43.3 | 168.0 (102%) | 164.3 |
+
+Transposed A trails plain A (62 vs 77 TFLOPS), because each transposed load reads 16 rows × 32 B, half of what a plain A load reads. That is a candidate for tile tuning.
+
+**Later in Phase 3:** SLM swizzles for kernels that keep shared operands, the carver's XPU arch model and tile tuning, and a flash-attention example.
 
 ## 10. Risks & Open Questions
 

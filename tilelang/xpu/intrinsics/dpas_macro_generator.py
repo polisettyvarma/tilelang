@@ -132,17 +132,19 @@ class DpasIntrinEmitter:
     # Operand loads ------------------------------------------------------
     #
     # A and B come from shared memory or, when T.gemm is given global tensor
-    # regions, straight from global memory. Untransposed global operands that
-    # satisfy the 2D block I/O limits use one block load per tile group
-    # (src/tl_templates/xpu/block_io.h); everything else, and a global base
-    # that turns out not to be 64-byte aligned at run time, uses per-element
-    # loads.
+    # regions, straight from global memory. Global operands that satisfy the
+    # 2D block I/O limits use one block load per tile group
+    # (src/tl_templates/xpu/block_io.h): plain loads for A, VNNI loads for B
+    # and, for a transposed operand, transposed 32-bit loads, which read a
+    # row-major A^T or B^T straight into the DPAS layout (16-bit A and B, int8
+    # B). Everything else, and a global base that turns out not to be 64-byte
+    # aligned at run time, uses per-element loads.
 
     @staticmethod
-    def _block_io_params(region: BufferRegion, transposed: bool):
-        """(element bytes, width bytes, height, pitch bytes) for a 2D block load, or None."""
+    def _block_io_surface(region: BufferRegion):
+        """(element bytes, width bytes, height, pitch bytes) of a global 2D operand, or None."""
         buf = region.buffer
-        if buf.scope() != "global" or transposed or len(buf.shape) != 2:
+        if buf.scope() != "global" or len(buf.shape) != 2:
             return None
         if not all(isinstance(d, tirx.IntImm) for d in buf.shape):
             return None
@@ -156,6 +158,25 @@ class DpasIntrinEmitter:
         if esize not in (1, 2) or width < 64 or width % 16 != 0 or width >= 1 << 24 or rows >= 1 << 24:
             return None
         return esize, width, rows, width
+
+    @classmethod
+    def _block_io_mode(cls, region: BufferRegion, transposed: bool, operand: str):
+        """How a 2D block load reads this operand: None, "plain" or "transpose"."""
+        surface = cls._block_io_surface(region)
+        if surface is None:
+            return None
+        if not transposed:
+            return "plain"
+        esize = surface[0]
+        # int8 A^T would need bytes of two K rows per word.
+        if esize == 1 and operand == "A":
+            return None
+        # Transposed loads address 32-bit words: the region must start on one
+        # along the contiguous dimension (src/xpu/transform/ mirrors this).
+        words = 4 // esize
+        if not tvm.arith.Analyzer().can_prove_equal(tirx.floormod(region.region[-1].min, words), 0):
+            return None
+        return "transpose"
 
     @staticmethod
     def _largest_divisor(n: int, options: tuple[int, ...]) -> int:
@@ -189,13 +210,20 @@ class DpasIntrinEmitter:
                 return buf[other + (base0 + col, base1 + row)]
             return buf[other + (base0 + row, base1 + col)]
 
-        block_io = self._block_io_params(region, transposed)
-        if block_io is not None:
-            esize, width, height, pitch = block_io
+        mode = self._block_io_mode(region, transposed, "A")
+        if mode is not None:
+            esize, width, height, pitch = self._block_io_surface(region)
+        if mode == "plain":
             # Rows per load: lane l gets row r of the group at dst[r * a_pack].
             rows_per_load = self._largest_divisor(warp_row_tiles, (32, 16, 8))
             loads = warp_row_tiles // rows_per_load
             load = f"tl::block_load_2d<{esize}, {16 * a_pack}, {rows_per_load}, 1>"
+        elif mode == "transpose":
+            # A^T is K x M: lane l reads row k = l, 8 M values per tile, i.e.
+            # 4 words; two tiles (8 words) per load when they pair up.
+            tiles_per_load = self._largest_divisor(warp_rows, (2, 1))
+            loads = warp_rows // tiles_per_load
+            load = f"tl::block_load_2d_transpose<{4 * tiles_per_load}, 16>"
 
         @T.macro
         def _scalar_a(A_local_buf, thread_binding, ki):
@@ -229,9 +257,31 @@ class DpasIntrinEmitter:
             else:
                 _scalar_a(A_local_buf, thread_binding, ki)
 
-        if block_io is None:
-            return _scalar_a(A_local_buf, thread_binding, ki)
-        return _block_a(A_local_buf, thread_binding, ki)
+        @T.macro
+        def _transposed_a(A_local_buf, thread_binding, ki):
+            _, warp_m, _ = self.extract_thread_binding(thread_binding)
+            if T.call_extern("bool", "tl::block_io_aligned", buf.data):
+                for c in T.unroll(loads):
+                    T.call_extern(
+                        "handle",
+                        load,
+                        A_local_buf.data,
+                        c * tiles_per_load * stage_a,
+                        buf.data,
+                        width,
+                        height,
+                        pitch,
+                        (base1 + warp_m * warp_row_tiles + c * tiles_per_load * m_dim) // 2,
+                        base0 + ki * micro_k,
+                    )
+            else:
+                _scalar_a(A_local_buf, thread_binding, ki)
+
+        if mode == "plain":
+            return _block_a(A_local_buf, thread_binding, ki)
+        if mode == "transpose":
+            return _transposed_a(A_local_buf, thread_binding, ki)
+        return _scalar_a(A_local_buf, thread_binding, ki)
 
     def ldmatrix_b(self, B_local_buf: Buffer, B_shared, ki: PrimExpr):
         """Fill this K step's B staging array (see the module docstring)."""
@@ -250,13 +300,19 @@ class DpasIntrinEmitter:
                 return buf[other + (base0 + col, base1 + row)]
             return buf[other + (base0 + row, base1 + col)]
 
-        block_io = self._block_io_params(region, transposed)
-        if block_io is not None:
-            esize, width, height, pitch = block_io
+        mode = self._block_io_mode(region, transposed, "B")
+        if mode is not None:
+            esize, width, height, pitch = self._block_io_surface(region)
+        if mode == "plain":
             # Up to 64 bytes of row per load: 2 tiles of 16-bit, 4 of 8-bit.
             tiles_per_load = self._largest_divisor(warp_cols, (4, 2, 1) if esize == 1 else (2, 1))
             loads = warp_cols // tiles_per_load
             load = f"tl::block_load_2d_vnni<{esize}, {n_dim}, {micro_k}, {tiles_per_load}>"
+        elif mode == "transpose":
+            # B^T is N x K: lane l reads row n = l, all K of one DPAS step as
+            # 8 words (the VNNI form), one tile per load.
+            words_per_k = 4 // esize
+            load = "tl::block_load_2d_transpose<8, 16>"
 
         @T.macro
         def _scalar_b(B_local_buf, thread_binding, ki):
@@ -290,38 +346,59 @@ class DpasIntrinEmitter:
             else:
                 _scalar_b(B_local_buf, thread_binding, ki)
 
-        if block_io is None:
-            return _scalar_b(B_local_buf, thread_binding, ki)
-        return _block_b(B_local_buf, thread_binding, ki)
+        @T.macro
+        def _transposed_b(B_local_buf, thread_binding, ki):
+            _, _, warp_n = self.extract_thread_binding(thread_binding)
+            if T.call_extern("bool", "tl::block_io_aligned", buf.data):
+                for j in T.unroll(warp_cols):
+                    T.call_extern(
+                        "handle",
+                        load,
+                        B_local_buf.data,
+                        j * stage_b,
+                        buf.data,
+                        width,
+                        height,
+                        pitch,
+                        (base1 + ki * micro_k) // words_per_k,
+                        base0 + warp_n * warp_col_tiles + j * n_dim,
+                    )
+            else:
+                _scalar_b(B_local_buf, thread_binding, ki)
+
+        if mode == "plain":
+            return _block_b(B_local_buf, thread_binding, ki)
+        if mode == "transpose":
+            return _transposed_b(B_local_buf, thread_binding, ki)
+        return _scalar_b(B_local_buf, thread_binding, ki)
 
     def prefetch(self, A_region, B_region, distance: int):
         """Prefetch this sub-group's A rows and B columns `distance` K tiles ahead.
 
         Assumes the enclosing loop walks K in steps of this GEMM's K extent,
         as a standard tiled GEMM does; any other access pattern only wastes
-        the prefetch. Only untransposed global operands that qualify for 2D
-        block loads are prefetched.
+        the prefetch. Global operands that are read with 2D block loads are
+        prefetched, transposed or not.
         """
         chunk = self.chunk
         calls = []
         for which, obj, transposed in (("A", A_region, self.a_transposed), ("B", B_region, self.b_transposed)):
             region = self._legalize_to_buffer_region(obj)
-            params = self._block_io_params(region, transposed)
-            if params is None:
+            if self._block_io_mode(region, transposed, which) is None:
                 continue
-            esize, width, height, pitch = params
+            esize, width, height, pitch = self._block_io_surface(region)
             base0, base1 = region.region[-2].min, region.region[-1].min
-            if which == "A":
-                rows, cols = self.warp_row_tiles, chunk
-            else:
-                rows, cols = chunk, self.warp_col_tiles
+            # The sub-group's tile in memory (rows x cols of the stored
+            # tensor), and whether K runs along its rows or its columns.
+            tile = self.warp_row_tiles if which == "A" else self.warp_col_tiles
+            k_on_cols = (which == "A") != transposed
+            rows, cols = (tile, chunk) if k_on_cols else (chunk, tile)
             # One prefetch covers up to 32 rows x 64 bytes: 16-bit 16 x 2
             # blocks, 8-bit 32 x 2; one block when the width needs it.
             w_elems = 16 if esize == 2 else 32
             if cols % w_elems != 0:
                 continue
             count = 2 if cols % (2 * w_elems) == 0 else 1
-            tile_cols = w_elems * count
             h = self._largest_divisor(rows, (32, 16, 8, 4, 2, 1))
             calls.append(
                 (
@@ -333,12 +410,12 @@ class DpasIntrinEmitter:
                     pitch,
                     base0,
                     base1,
+                    k_on_cols,
                     rows // h,
-                    cols // tile_cols,
+                    cols // (w_elems * count),
                     h,
                     w_elems,
                     count,
-                    tile_cols,
                 )
             )
         thread_binding = self.get_thread_binding()
@@ -346,21 +423,23 @@ class DpasIntrinEmitter:
 
         # One macro per operand, with the buffer captured by the closure: a
         # macro loop variable bound to a Buffer would rename the buffer.
-        def make(which, buf, esize, width, height, pitch, base0, base1, n_r, n_c, h, w_elems, count, tile_cols):
+        def make(which, buf, esize, width, height, pitch, base0, base1, k_on_cols, n_r, n_c, h, w_elems, count):
             fn = f"tl::block_prefetch_2d<{esize}, {w_elems}, {h}, {count}>"
+            tile_cols = w_elems * count
 
             @T.macro
             def _prefetch(thread_binding):
                 _, warp_m, warp_n = self.extract_thread_binding(thread_binding)
+                tile_start = warp_m * warp_row_tiles if which == "A" else warp_n * warp_col_tiles
                 # No alignment branch: tl::block_prefetch_2d aligns the base
                 # itself, and a branch here costs ~5% of fp16 throughput.
                 for r in T.unroll(n_r):
                     for c in T.unroll(n_c):
-                        if which == "A":
+                        if k_on_cols:
                             x = base1 + distance * chunk + c * tile_cols
-                            y = base0 + warp_m * warp_row_tiles + r * h
+                            y = base0 + tile_start + r * h
                         else:
-                            x = base1 + warp_n * warp_col_tiles + c * tile_cols
+                            x = base1 + tile_start + c * tile_cols
                             y = base0 + distance * chunk + r * h
                         T.call_extern("handle", fn, buf.data, width, height, pitch, x, y)
 
