@@ -553,6 +553,16 @@ def test_xpu_unswitch_block_io_alignment():
     assert src.index(check) < src.index("for (int n = 0;")
 
 
+def test_xpu_register_array_stores():
+    # Vector stores into 32-bit register arrays are written per element
+    # (the fp32 accumulators o and s); 16-bit ones keep the vector store
+    # (the fp16 P operand).
+    src = _lower_source(_qk_pv())
+    assert not re.search(r"\*\(float4\*\)\((o|s) \+ [^;]*\) =", src)
+    assert re.search(r"\bo\[v__\d+ \+ 3\] = v_\w*\[3\];", src)
+    assert "*(half4*)(p + (i_2 * 4)) = __builtin_convertvector(" in src
+
+
 @tilelang.testing.requires_xpu
 @pytest.mark.parametrize("skew", [0, 1])
 def test_xpu_unswitch_block_io_alignment_runs(skew):

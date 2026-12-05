@@ -52,6 +52,8 @@ public:
   void VisitExpr_(const MinNode *op, std::ostream &os) final;
   void VisitExpr_(const MaxNode *op, std::ostream &os) final;
   void VisitStmt_(const AllocBufferNode *op) final;
+  void PrintVecStore(const BufferNode *buffer, DataType t, PrimExpr base,
+                     const std::string &value) final;
   void VisitStmt_(const AttrStmtNode *op) final;
   void VisitStmt_(const ForNode *op) final;
 

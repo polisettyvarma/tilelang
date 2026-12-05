@@ -707,6 +707,39 @@ void CodeGenTileLangXPU::VisitExpr_(const CallNode *op, std::ostream &os) {
   }
 }
 
+// A vector store into a private (register) array of 32-bit elements is
+// written element by element. Through a vector pointer, IGC has to keep the
+// array in a memory-like layout: in flash attention with 16 rows per
+// sub-group, the rescale acc_o *= scores_scale stored as float4 spilled
+// 8 KB (20 against 42 TFLOPS on BMG). 16-bit arrays, such as the fp16 P
+// operand of attention's second GEMM, keep vector stores: element by
+// element they cost that kernel 10%. Loads keep the vector form; they
+// made no difference.
+void CodeGenTileLangXPU::PrintVecStore(const BufferNode *buffer, DataType t,
+                                       PrimExpr base,
+                                       const std::string &value) {
+  auto it = alloc_storage_scope_.find(buffer->data.get());
+  const bool private_array =
+      it != alloc_storage_scope_.end() &&
+      (it->second == "local" || it->second.rfind("local.", 0) == 0) &&
+      buffer->dtype.lanes() == 1 && buffer->dtype.bits() == 32;
+  if (!private_array) {
+    CodeGenC::PrintVecStore(buffer, t, base, value);
+    return;
+  }
+  const int scope = BeginScope();
+  const std::string v = SSAGetID(value, t);
+  const std::string offset = SSAGetID(PrintExpr(base), base.dtype());
+  const std::string vid = GetVarID(buffer->data.get());
+  for (int i = 0; i < t.lanes(); ++i) {
+    PrintIndent();
+    stream << vid << '[' << offset << " + " << i << "] = ";
+    PrintVecElemLoad(v, t, i, stream);
+    stream << ";\n";
+  }
+  EndScope(scope);
+}
+
 void CodeGenTileLangXPU::VisitStmt_(const AllocBufferNode *op) {
   std::string vid = AllocVarID(op->buffer->data.get());
   std::string scope = GetPtrStorageScope(op->buffer->data);
