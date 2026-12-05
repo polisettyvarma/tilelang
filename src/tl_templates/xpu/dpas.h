@@ -20,11 +20,17 @@
 // short8 / int8 / float8 are the ext_vector_type typedefs from common.h.
 extern SYCL_EXTERNAL float8 __spirv_SubgroupMatrixMultiplyAccumulateINTEL(
     int32_t, short8, int8, float8, int32_t) noexcept;
+extern SYCL_EXTERNAL int8 __spirv_SubgroupMatrixMultiplyAccumulateINTEL(
+    int32_t, short8, int8, int8, int32_t) noexcept;
 
 namespace tl {
 namespace detail {
 
 // Matrix operand flags of SPV_INTEL_subgroup_matrix_multiply_accumulate.
+constexpr int32_t kDpasMatrixASigned = 0x1;
+constexpr int32_t kDpasMatrixBSigned = 0x2;
+constexpr int32_t kDpasMatrixAInt8 = 0x10;
+constexpr int32_t kDpasMatrixBInt8 = 0x20;
 constexpr int32_t kDpasMatrixAFp16 = 0x400;
 constexpr int32_t kDpasMatrixBFp16 = 0x800;
 constexpr int32_t kDpasMatrixABf16 = 0x1000;
@@ -64,6 +70,30 @@ template <typename T>
 TL_DEVICE void dpas_m8n16k16(float *c, int c_offset, const T *a, int a_offset,
                              const T *b, int b_offset) {
   dpas_m8n16k16(c + c_offset, a + a_offset, b + b_offset);
+}
+
+// int8: c[0..7] += A[8x32] * B[32x16] with int32 accumulation. For lane l:
+//   a[2m + t] = A[m][2l + t]   m = 0..7, t = 0..1  (16 x int8)
+//   b[k]      = B[k][l]        k = 0..31           (32 x int8)
+//   c[m]      = C[m][l]        m = 0..7            (8 x int32)
+// As for 16-bit inputs, the hardware's VNNI form of B (four consecutive k
+// per 32-bit word) is b[] reinterpreted as eight words.
+template <typename T>
+TL_DEVICE void dpas_m8n16k32(int *c, int c_offset, const T *a, int a_offset,
+                             const T *b, int b_offset) {
+  static_assert(sizeof(T) == 1 && std::is_signed_v<T>,
+                "int8 DPAS takes signed 8-bit inputs");
+  short8 va;
+  int8 vb;
+  int8 vc;
+  __builtin_memcpy(&va, a + a_offset, sizeof(va));
+  __builtin_memcpy(&vb, b + b_offset, sizeof(vb));
+  __builtin_memcpy(&vc, c + c_offset, sizeof(vc));
+  constexpr int32_t flags =
+      detail::kDpasMatrixAInt8 | detail::kDpasMatrixBInt8 |
+      detail::kDpasMatrixASigned | detail::kDpasMatrixBSigned;
+  vc = __spirv_SubgroupMatrixMultiplyAccumulateINTEL(32, va, vb, vc, flags);
+  __builtin_memcpy(c + c_offset, &vc, sizeof(vc));
 }
 
 } // namespace tl

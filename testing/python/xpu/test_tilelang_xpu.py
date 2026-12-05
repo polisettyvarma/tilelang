@@ -1,6 +1,10 @@
 """Intel XPU backend: hardware-free registration/codegen checks and on-device numerics."""
 
+import os
 import struct
+import subprocess
+import sys
+import textwrap
 
 import pytest
 import torch
@@ -41,16 +45,17 @@ def _softmax(M=64, N=1024, BM=4, threads=256):
     return main
 
 
-def _gemm(M, N, K, BM, BN, BK, dtype, stages=2, threads=128, trans_A=False, trans_B=False):
+def _gemm(M, N, K, BM, BN, BK, dtype, stages=2, threads=128, trans_A=False, trans_B=False, a_regs=False, b_regs=False, accum=T.float32):
+    """C = A @ B; ``a_regs``/``b_regs`` keep that operand in registers instead of shared memory."""
     a_shape, a_tile = ((K, M), (BK, BM)) if trans_A else ((M, K), (BM, BK))
     b_shape, b_tile = ((N, K), (BN, BK)) if trans_B else ((K, N), (BK, BN))
 
     @T.prim_func
-    def main(A: T.Tensor(a_shape, dtype), B: T.Tensor(b_shape, dtype), C: T.Tensor((M, N), T.float32)):
+    def main(A: T.Tensor(a_shape, dtype), B: T.Tensor(b_shape, dtype), C: T.Tensor((M, N), accum)):
         with T.Kernel(T.ceildiv(N, BN), T.ceildiv(M, BM), threads=threads) as (bx, by):
-            As = T.alloc_shared(a_tile, dtype)
-            Bs = T.alloc_shared(b_tile, dtype)
-            Cl = T.alloc_fragment((BM, BN), T.float32)
+            As = T.alloc_fragment(a_tile, dtype) if a_regs else T.alloc_shared(a_tile, dtype)
+            Bs = T.alloc_fragment(b_tile, dtype) if b_regs else T.alloc_shared(b_tile, dtype)
+            Cl = T.alloc_fragment((BM, BN), accum)
             T.clear(Cl)
             for k in T.Pipelined(T.ceildiv(K, BK), num_stages=stages):
                 if trans_A:
@@ -122,11 +127,21 @@ def test_xpu_source_codegen():
     assert "tl::exp(" in src and "expf(" not in src
 
 
-@pytest.mark.parametrize("dtype,uses_dpas", [(T.float16, True), (T.bfloat16, True), (T.float32, False)])
-def test_xpu_gemm_instruction_selection(dtype, uses_dpas):
-    # fp16/bf16 with shared operands go to the XMX engines; fp32 stays on FMA.
-    src = _lower_source(_gemm(128, 128, 64, 64, 64, 32, dtype))
-    assert ("tl::dpas_m8n16k16(" in src) == uses_dpas
+@pytest.mark.parametrize(
+    "dtype,accum,intrin",
+    [
+        (T.float16, T.float32, "tl::dpas_m8n16k16("),
+        (T.bfloat16, T.float32, "tl::dpas_m8n16k16("),
+        (T.int8, T.int32, "tl::dpas_m8n16k32("),
+        (T.float32, T.float32, None),
+    ],
+)
+def test_xpu_gemm_instruction_selection(dtype, accum, intrin):
+    # fp16/bf16/int8 go to the XMX engines; fp32 stays on FMA.
+    src = _lower_source(_gemm(128, 128, 64, 64, 64, 32, dtype, accum=accum))
+    assert ("tl::dpas_m8n16k" in src) == (intrin is not None)
+    if intrin is not None:
+        assert intrin in src
 
 
 def test_xpu_zebin_spill_size():
@@ -197,6 +212,104 @@ def test_xpu_gemm(dtype, tdtype, trans_A, trans_B):
     b = torch.randn((N, K) if trans_B else (K, N), device="xpu", dtype=tdtype)
     ref = (a.t() if trans_A else a).float() @ (b.t() if trans_B else b).float()
     torch.testing.assert_close(kernel(a, b), ref, atol=1e-2, rtol=1e-2)
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("dtype,tdtype", [(T.float16, torch.float16), (T.bfloat16, torch.bfloat16)])
+@pytest.mark.parametrize("a_regs,b_regs", [(True, False), (False, True), (True, True)])
+def test_xpu_gemm_register_operands(dtype, tdtype, a_regs, b_regs):
+    M, N, K = 256, 256, 128
+    kernel = tilelang.compile(_gemm(M, N, K, 64, 64, 32, dtype, a_regs=a_regs, b_regs=b_regs), target="xpu", out_idx=[2])
+    assert "tl::dpas_m8n16k16(" in kernel.get_kernel_source()
+    a = torch.randn(M, K, device="xpu", dtype=tdtype)
+    b = torch.randn(K, N, device="xpu", dtype=tdtype)
+    torch.testing.assert_close(kernel(a, b), a.float() @ b.float(), atol=1e-2, rtol=1e-2)
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize(
+    "kw", [{}, {"trans_A": True}, {"trans_B": True}, {"trans_A": True, "trans_B": True}, {"a_regs": True}, {"b_regs": True}]
+)
+def test_xpu_gemm_int8(kw):
+    M, N, K = 256, 256, 256
+    kernel = tilelang.compile(_gemm(M, N, K, 64, 64, 64, T.int8, accum=T.int32, **kw), target="xpu", out_idx=[2])
+    assert "tl::dpas_m8n16k32(" in kernel.get_kernel_source()
+    a = torch.randint(-128, 128, (K, M) if kw.get("trans_A") else (M, K), dtype=torch.int8, device="xpu")
+    b = torch.randint(-128, 128, (N, K) if kw.get("trans_B") else (K, N), dtype=torch.int8, device="xpu")
+    ref = (a.t() if kw.get("trans_A") else a).cpu().int() @ (b.t() if kw.get("trans_B") else b).cpu().int()
+    assert torch.equal(kernel(a, b).cpu(), ref)
+
+
+def _attention_pv(S, D, BM, BN, dtype, threads=128):
+    """O = (Q @ K^T) @ V without softmax: P = cast(S) feeds the second GEMM from registers."""
+
+    @T.prim_func
+    def main(Q: T.Tensor((S, D), dtype), K: T.Tensor((S, D), dtype), V: T.Tensor((S, D), dtype), O: T.Tensor((S, D), T.float32)):
+        with T.Kernel(T.ceildiv(S, BM), threads=threads) as bx:
+            Qs = T.alloc_shared((BM, D), dtype)
+            Ks = T.alloc_shared((BN, D), dtype)
+            Vs = T.alloc_shared((BN, D), dtype)
+            Sl = T.alloc_fragment((BM, BN), T.float32)
+            P = T.alloc_fragment((BM, BN), dtype)
+            Ol = T.alloc_fragment((BM, D), T.float32)
+            T.copy(Q[bx * BM, 0], Qs)
+            T.clear(Ol)
+            for n in T.serial(T.ceildiv(S, BN)):
+                T.copy(K[n * BN, 0], Ks)
+                T.copy(V[n * BN, 0], Vs)
+                T.gemm(Qs, Ks, Sl, transpose_B=True, clear_accum=True, policy=T.GemmWarpPolicy.FullRow)
+                T.copy(Sl, P)
+                T.gemm(P, Vs, Ol, policy=T.GemmWarpPolicy.FullRow)
+            T.copy(Ol, O[bx * BM, 0])
+
+    return main
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("D", [64, 128])
+def test_xpu_attention_pv_in_registers(D):
+    S = 256
+    kernel = tilelang.compile(_attention_pv(S, D, 64, 64, T.float16), target="xpu", out_idx=[3])
+    q, k, v = (torch.randn(S, D, device="xpu", dtype=torch.float16) * 0.3 for _ in range(3))
+    ref = (q.float() @ k.float().t()).half().float() @ v.float()
+    torch.testing.assert_close(kernel(q, k, v), ref, atol=2e-2, rtol=2e-2)
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_disk_cache_reuses_native_binary(tmp_path):
+    # A second process must load the cached zebin without running icpx or ocloc.
+    script = tmp_path / "run.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import torch, tilelang
+            from tilelang.contrib import icpx, ocloc
+            from tilelang.xpu import language as T
+            calls = []
+            for mod, name in ((icpx, "compile_sycl_to_spirv"), (ocloc, "compile_spirv_to_zebin")):
+                f = getattr(mod, name)
+                setattr(mod, name, lambda *a, _f=f, _n=name, **k: (calls.append(_n), _f(*a, **k))[1])
+            N = 4096
+            @T.prim_func
+            def main(A: T.Tensor((N,), T.float32), B: T.Tensor((N,), T.float32)):
+                with T.Kernel(T.ceildiv(N, 256), threads=256) as bx:
+                    for i in T.Parallel(256):
+                        B[bx * 256 + i] = A[bx * 256 + i] * 3.0
+            kernel = tilelang.compile(main, target="xpu", out_idx=[1])
+            a = torch.randn(N, device="xpu")
+            assert torch.allclose(kernel(a), a * 3.0)
+            print("CALLS", len(calls))
+            """
+        )
+    )
+    env = {**os.environ, "TILELANG_CACHE_DIR": str(tmp_path / "cache")}
+    env.pop("TILELANG_DISABLE_CACHE", None)
+    runs = [subprocess.run([sys.executable, str(script)], env=env, capture_output=True, text=True, timeout=600) for _ in range(2)]
+    counts = []
+    for run in runs:
+        assert run.returncode == 0, run.stderr[-2000:]
+        counts.append(int(run.stdout.split("CALLS")[-1].split()[0]))
+    assert counts[0] >= 1 and counts[1] == 0
 
 
 @tilelang.testing.requires_xpu

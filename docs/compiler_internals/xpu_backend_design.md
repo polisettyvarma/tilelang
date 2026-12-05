@@ -990,7 +990,7 @@ gantt
 | --- | --- | --- |
 | **0. Spike** — **done** (Section 5.1) | ~~PyTorch XPU env~~, ~~DLPack device type and tvm-ffi stream exchange~~ (P8), ~~AOT free-function image loading~~ (P6/P7), ~~SYCL runtime ABI with torch's `intel-sycl-rt`~~ (P9). tvm-ffi versions: works with the current pins (P10), no bump needed. | go |
 | **1. MVP** — **done on BMG** (9.1) | `tilelang.xpu` package, `xpu` target, SIMT codegen, icpx → SPIR-V build callback, `XPUModuleNode` (Level Zero load, interop launch) in a lazily loaded `libtilelang_xpu_rt.so`, `tvm_ffi` execution; ops: copy, fill, transpose, reduce, atomic, cumsum, FMA GEMM | elementwise, reduction, softmax, FMA GEMM examples pass on B60; source-only codegen tests pass without hardware |
-| **2. DPAS** — **in progress** (9.2) | `xpu.dpas` GEMM (fp16/bf16 → fp32, int8 → int32), native zebin via ocloc with spill-driven GRF retry, kernel cache/export | `examples/gemm` correct; GEMM ≥ ~50% of oneDNN on B60 |
+| **2. DPAS** — **done on BMG** (9.2) | `xpu.dpas` GEMM (fp16/bf16 → fp32, int8 → int32), native zebin via ocloc with spill-driven GRF retry, kernel cache/export | `examples/gemm` correct; GEMM ≥ ~50% of oneDNN on B60 |
 | **3. Perf & breadth** | 2D block loads/prefetch in pipelines, SLM swizzles, carver arch + autotuner, flash-attention example | flash-attention correct; GEMM within ~80–90% of oneDNN |
 
 ### 9.1 Phase 1 status (BMG, 2026-12-04)
@@ -1009,16 +1009,18 @@ Measured on one B60: vector add 64M fp32 at 396 GB/s (torch: 398). Small-kernel 
 
 Not done yet: XPU support in `tilelang.profiler` / `utils.device` / autotuner / carver, `T.use_swizzle`, the `LowerThreadAllreduce` warp-shuffle path (it falls back to shared memory), and the bf16 vector math fast path.
 
-### 9.2 Phase 2 status (BMG, 2026-12-05)
+### 9.2 Phase 2 status (BMG, done 2026-12-05)
 
 - **Instruction.** `tl::dpas_m8n16k16` (`src/tl_templates/xpu/dpas.h`) wraps `__spirv_SubgroupMatrixMultiplyAccumulateINTEL` for one 8x16x16 tile per sub-group (fp16/bf16 in, fp32 accumulate). Per lane `l`: `a[m] = A[m][l]`, `b[k] = B[k][l]`, `c[m] = C[m][l]`. The VNNI packing of B is `b[]` read as eight 32-bit words, so the emitter only fills arrays.
-- **GEMM.** `src/xpu/op/gemm.cc` selects `xpu.dpas` for fp16/bf16 A and B in shared memory with an fp32 fragment C and M/N/K multiples of 8/16/16; everything else stays on `xpu.fma`. The warp partition gives each sub-group whole 8x16 tiles. `tilelang/xpu/intrinsics/dpas_macro_generator.py` emits the loads and calls (all transposes), and `tilelang/xpu/op/gemm/gemm_dpas.py` is the `GemmBase` implementation.
+- **int8.** `tl::dpas_m8n16k32` takes int8 A and B with int32 accumulation and K = 32. Each lane holds two consecutive K values per A row (`a[2m + t] = A[m][2l + t]`) and 32 of B (`b[k] = B[k][l]`), and B's four-way VNNI packing is again `b[]` read as words.
+- **GEMM.** `src/xpu/op/gemm.cc` selects `xpu.dpas` for fp16/bf16 with an fp32 fragment C, or int8 with int32, when M/N/K are multiples of 8/16/K-step. A and B may each be in shared memory or, untransposed, in registers (`ss`, `rs`, `sr`, `rr`); everything else stays on `xpu.fma`. A register A uses C's per-thread order, so with one sub-group per row (`FullRow`) a C fragment cast to fp16/bf16 feeds the next GEMM with no data movement (P·V in attention). The warp partition gives each sub-group whole 8x16 tiles. `tilelang/xpu/intrinsics/dpas_macro_generator.py` emits the loads and calls (all transposes), and `tilelang/xpu/op/gemm/gemm_dpas.py` is the `GemmBase` implementation.
 - **Native binaries and register file.** With a known `arch`, the build callback turns the SPIR-V into a zebin with ocloc (`tilelang/contrib/ocloc.py`). If the default 128-register build spills at least 1024 bytes per thread (`spill_size` in `.ze_info`) and the work-group has at most 512 work-items, it rebuilds with `-cl-intel-256-GRF-per-thread`, as Triton does. Without `arch`, the SPIR-V is kept and JIT-compiled at load. ocloc adds about 0.3 s per kernel (0.9 s with the rebuild).
-- **Lesson.** Loops that index per-thread arrays must be unrolled, or IGC places the arrays in private memory (reported as `private_size`, not `spill_size`).
+- **Cache and export.** The disk cache stores the zebin; a second process loads it without running icpx or ocloc. `export_library` output reloads through `tvm.runtime.load_module`.
+- **Lesson.** Loops that index per-thread arrays must be unrolled, or IGC places the arrays in private memory (reported as `private_size`, not `spill_size`). The GEMM K loop is unrolled whenever an operand is in registers.
 
-Measured at 2048³ fp16 on one B60 (torch/oneDNN: 40 TFLOPS in the same harness): 128x256x32 tile, 256 threads: 24.6 TFLOPS (62%); 128x128x32, 256 threads: 20.1; 64x64x32, 128 threads: 12.9. Before DPAS, the FMA GEMM ran at 1.9.
+Measured at 2048³ on one B60, same harness for both. fp16 (torch/oneDNN: 40 TFLOPS): 128x256x32 tile, 256 threads: 24.6 TFLOPS (62%); 128x128x32, 256 threads: 20.1; 64x64x32, 128 threads: 12.9. Before DPAS, the FMA GEMM ran at 1.9. int8 (torch `_int_mm`: 67.6 TOPS): 128x256x64, 256 threads: 25.2 TOPS (37%); its operands are loaded from shared memory one byte per lane, which Phase 3's 2D block loads replace.
 
-Not done yet: A or B in registers (`gemm_rs`/`gemm_sr`), int8 DPAS, 2D block loads and prefetch, shared-memory swizzles, and tile tuning (Phase 3).
+Left for Phase 3: 2D block loads and prefetch, shared-memory swizzles, transposed register operands, and tile tuning. Profiler and autotuner support comes first, as a separate step.
 
 ---
 
