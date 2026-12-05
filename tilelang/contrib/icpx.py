@@ -1,7 +1,8 @@
 """Intel oneAPI DPC++ (icpx) helpers for the XPU backend.
 
-Kernels are compiled device-only to SPIR-V. The driver JIT-compiles the
-SPIR-V for the local GPU when the module is loaded.
+Kernels are compiled device-only to SPIR-V. With a known architecture,
+tilelang/contrib/ocloc.py then builds a native binary from it; otherwise the
+driver JIT-compiles the SPIR-V when the module is loaded.
 """
 
 from __future__ import annotations

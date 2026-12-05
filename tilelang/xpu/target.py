@@ -17,7 +17,6 @@ XPU_KIND = "xpu"
 _IP_VERSION_TO_ARCH = {
     "20.1": "bmg",
     "20.2": "bmg",
-    "20.4": "lnl-m",
     "35.11": "cri",
 }
 

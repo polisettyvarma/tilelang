@@ -575,7 +575,7 @@ flowchart TB
 * **Kind:** `xpu`, device type `kDLOneAPI` (14 — the DLPack type PyTorch uses
   for XPU tensors). Registered in `src/xpu/target.cc` exactly like
   `src/ascend/target.cc:36`.
-* **Attributes:** `arch` (`bmg`, `lnl`, `pvc`, `acm-g10`, …),
+* **Attributes:** `arch` (`bmg`, `cri`),
   `thread_warp_size` (default **16**; `32` allowed for SIMT-only kernels),
   `max_num_threads` (1024), `max_shared_memory_per_block` (from device),
   `supports_dpas`, `supports_2d_block_io`, `supports_kernel_status_return=false`,
@@ -587,7 +587,7 @@ flowchart TB
   → `torch.xpu.get_device_capability()` (`architecture` enum, `has_*` flags,
   `driver_version`) → canonical `Target`. Map the
   `sycl::ext::oneapi::experimental::architecture` value to an ocloc device
-  name (`bmg`, `pvc`, `lnl`, `dg2`, `mtl`, `arl_h`, `ptl_h`, …) as Triton's
+  name (`bmg`, `cri`) as Triton's
   `backend/arch_parser.c` does. Confirm features with
   `device.ext_oneapi_supports_cl_extension` (`cl_intel_subgroup_matrix_multiply_accumulate`,
   `cl_intel_subgroup_2d_block_io`, `cl_intel_bfloat16_conversions`), with an
@@ -871,20 +871,22 @@ Triton parameterises the same instruction with `DpasEncodingAttr`
 (`include/Dialect/TritonIntelGPU/IR/TritonIntelGPUAttrDefs.td:26-322`). Use the
 same vocabulary in `dpas_layout.py` so per-arch tables can be cross-checked:
 
-| Parameter | Meaning | Xe2 (BMG/LNL), Xe-HPC (PVC) | Xe-HPG (ACM/DG2) |
-| --- | --- | --- | --- |
-| `repeatCount` | M rows per instruction | 1..8 (8 used) | 1..8 |
-| `systolicDepth` | systolic stages | 8 | 8 |
-| `executionSize` | N = lanes | **16** | **8** |
-| `opsPerChannel` | K packing: K = 8 × ops | 4 (int8/fp8), 2 (fp16/bf16), 1 (tf32) | same |
-| `repCluster` | DPAS tiles covered by one 2D load | bounded by 32 rows × 64 B | — |
+| Parameter | Meaning | Xe2 (BMG) |
+| --- | --- | --- |
+| `repeatCount` | M rows per instruction | 1..8 (8 used) |
+| `systolicDepth` | systolic stages | 8 |
+| `executionSize` | N = lanes | **16** |
+| `opsPerChannel` | K packing: K = 8 × ops | 4 (int8/fp8), 2 (fp16/bf16), 1 (tf32) |
+| `repCluster` | DPAS tiles covered by one 2D load | bounded by 32 rows × 64 B |
+
+CRI (Xe3P) values are to be confirmed on hardware (7.8).
 
 * Lower `tl.xpu_dpas` to `__spirv_SubgroupMatrixMultiplyAccumulateINTEL(K, a, b, c, flags)`,
   passing A/B as packed `i16`/`i32` vectors and bf16 as `i16`. That is
   Triton's lowering (`TritonGENToLLVMPass.cpp:781`), with GenISA intrinsics only
   on old LTS drivers. Keep `joint_matrix` only as a first-cut fallback.
 * Like Triton, the first version enables DPAS **only for sub-group size 16**;
-  devices with a minimum sub-group size of 8 (ACM/DG2) use the FMA GEMM.
+  any other sub-group size uses the FMA GEMM.
 
 **2D block I/O constraints** (Triton `lib/Dialect/TritonGEN/IR/TritonGENOps.cpp:33-170`).
 `src/xpu/op/copy.cc` must check these before choosing a 2D block copy, and
@@ -988,7 +990,7 @@ gantt
 | --- | --- | --- |
 | **0. Spike** — **done** (Section 5.1) | ~~PyTorch XPU env~~, ~~DLPack device type and tvm-ffi stream exchange~~ (P8), ~~AOT free-function image loading~~ (P6/P7), ~~SYCL runtime ABI with torch's `intel-sycl-rt`~~ (P9). tvm-ffi versions: works with the current pins (P10), no bump needed. | go |
 | **1. MVP** — **done on BMG** (9.1) | `tilelang.xpu` package, `xpu` target, SIMT codegen, icpx → SPIR-V build callback, `XPUModuleNode` (Level Zero load, interop launch) in a lazily loaded `libtilelang_xpu_rt.so`, `tvm_ffi` execution; ops: copy, fill, transpose, reduce, atomic, cumsum, FMA GEMM | elementwise, reduction, softmax, FMA GEMM examples pass on B60; source-only codegen tests pass without hardware |
-| **2. DPAS** | `xpu.dpas` GEMM (fp16/bf16 → fp32, int8 → int32), native zebin via ocloc with spill-driven GRF retry, kernel cache/export | `examples/gemm` correct; GEMM ≥ ~50% of oneDNN on B60 |
+| **2. DPAS** — **in progress** (9.2) | `xpu.dpas` GEMM (fp16/bf16 → fp32, int8 → int32), native zebin via ocloc with spill-driven GRF retry, kernel cache/export | `examples/gemm` correct; GEMM ≥ ~50% of oneDNN on B60 |
 | **3. Perf & breadth** | 2D block loads/prefetch in pipelines, SLM swizzles, carver arch + autotuner, flash-attention example | flash-attention correct; GEMM within ~80–90% of oneDNN |
 
 ### 9.1 Phase 1 status (BMG, 2026-12-04)
@@ -1007,6 +1009,17 @@ Measured on one B60: vector add 64M fp32 at 396 GB/s (torch: 398). Small-kernel 
 
 Not done yet: XPU support in `tilelang.profiler` / `utils.device` / autotuner / carver, `T.use_swizzle`, the `LowerThreadAllreduce` warp-shuffle path (it falls back to shared memory), and the bf16 vector math fast path.
 
+### 9.2 Phase 2 status (BMG, 2026-12-05)
+
+- **Instruction.** `tl::dpas_m8n16k16` (`src/tl_templates/xpu/dpas.h`) wraps `__spirv_SubgroupMatrixMultiplyAccumulateINTEL` for one 8x16x16 tile per sub-group (fp16/bf16 in, fp32 accumulate). Per lane `l`: `a[m] = A[m][l]`, `b[k] = B[k][l]`, `c[m] = C[m][l]`. The VNNI packing of B is `b[]` read as eight 32-bit words, so the emitter only fills arrays.
+- **GEMM.** `src/xpu/op/gemm.cc` selects `xpu.dpas` for fp16/bf16 A and B in shared memory with an fp32 fragment C and M/N/K multiples of 8/16/16; everything else stays on `xpu.fma`. The warp partition gives each sub-group whole 8x16 tiles. `tilelang/xpu/intrinsics/dpas_macro_generator.py` emits the loads and calls (all transposes), and `tilelang/xpu/op/gemm/gemm_dpas.py` is the `GemmBase` implementation.
+- **Native binaries and register file.** With a known `arch`, the build callback turns the SPIR-V into a zebin with ocloc (`tilelang/contrib/ocloc.py`). If the default 128-register build spills at least 1024 bytes per thread (`spill_size` in `.ze_info`) and the work-group has at most 512 work-items, it rebuilds with `-cl-intel-256-GRF-per-thread`, as Triton does. Without `arch`, the SPIR-V is kept and JIT-compiled at load. ocloc adds about 0.3 s per kernel (0.9 s with the rebuild).
+- **Lesson.** Loops that index per-thread arrays must be unrolled, or IGC places the arrays in private memory (reported as `private_size`, not `spill_size`).
+
+Measured at 2048³ fp16 on one B60 (torch/oneDNN: 40 TFLOPS in the same harness): 128x256x32 tile, 256 threads: 24.6 TFLOPS (62%); 128x128x32, 256 threads: 20.1; 64x64x32, 128 threads: 12.9. Before DPAS, the FMA GEMM ran at 1.9.
+
+Not done yet: A or B in registers (`gemm_rs`/`gemm_sr`), int8 DPAS, 2D block loads and prefetch, shared-memory swizzles, and tile tuning (Phase 3).
+
 ---
 
 ## 10. Risks & Open Questions
@@ -1022,13 +1035,13 @@ Not done yet: XPU support in `tilelang.profiler` / `utils.device` / autotuner / 
 | **Driver variance** (LTS vs rolling drivers, IGC versions) changes which SPIR-V builtins work. | Medium | Driver-version gates and Triton-style **SPIR-V probes** (`backend/spirv_probes.py`): compile a tiny module in a subprocess to check that an extension is accepted. |
 | **DPAS emitter / layout work** is the bulk of performance engineering. | Medium | Mirror ROCm `MatrixCoreIntrinEmitter`; use Intel's SYCL CUTLASS port (sycl-tla) and oneDNN as reference for layouts/sequences; optional `3rdparty` dependency only if needed. |
 | **Sub-group size 16** vs shared code assuming 32 (`gemm_layouts.cc` asserts `warp_m % 32`; thread-sync / cost-model defaults). | Low–Med | XPU GEMM uses its own layouts; always set `thread_warp_size`; audit with tests. |
-| **Arch spread** (Xe-LPG/LNL, Xe-HPG/ACM, Xe-HPC/PVC, Xe2/BMG) differ in DPAS shapes & sub-group sizes. | Low (MVP is BMG) | `arch` attribute + predicates; gate DPAS shapes per arch. |
+| **Arch spread**: BMG (Xe2) and CRI (Xe3P) differ in register-file modes (CRI offers 128–512 GRF in Triton's `GRF_MODES`) and may differ in DPAS shapes. | Low (MVP is BMG) | `arch` attribute + per-arch tables; gate DPAS shapes and GRF modes per arch. |
 | **CI hardware** | Low | Hardware-free codegen tests run everywhere; self-hosted B60 runner for execution tests. |
 
 Open questions for the team:
 
 1. Target name: `xpu` (matches PyTorch) vs `sycl` / `intel_gpu`. Recommendation: `xpu`.
-2. Supported arches for v1: **BMG (Xe2) and CRI (Xe3P)** (both available to the team; see 7.8). PVC/LNL later?
+2. Supported arches for v1: **BMG (Xe2) and CRI (Xe3P)** (both available to the team; see 7.8).
 3. GEMM instruction wrappers: own SPIR-V-builtin wrappers vs. sycl-tla's instruction-level atoms (the way CUDA uses CuTe atoms; measured +0.5 s per kernel, 13.3). Decide in Phase 2 by benchmark.
 4. Windows support (Arc on Windows) in scope?
 5. Should the target kind and runtime later move into the TileLang TVM fork
