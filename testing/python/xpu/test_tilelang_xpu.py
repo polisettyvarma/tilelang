@@ -441,6 +441,51 @@ def test_xpu_gemm_global_operands_pass_keeps_shared_with_other_uses():
     assert "block_load_2d<" not in src and "block_load_2d_vnni<" in src
 
 
+def _scores(B=2, H=2, S=256, D=64, BM=64, BN=32, write_q=False):
+    """S[b, h] = Q[b, h] @ K[b, h]^T, attention-shaped: 4D tensors, the Q tile
+    copied once before the loop over K tiles. With write_q the loop also
+    writes Q, so the hoisted copy must stay."""
+    shape = (B, H, S, D)
+
+    @T.prim_func
+    def main(Q: T.Tensor(shape, T.float16), K: T.Tensor(shape, T.float16), Out: T.Tensor((B, H, S, S), T.float32)):
+        with T.Kernel(S // BM, H, B, threads=128) as (bx, by, bz):
+            Q_shared = T.alloc_shared((BM, D), T.float16)
+            K_shared = T.alloc_shared((BN, D), T.float16)
+            acc = T.alloc_fragment((BM, BN), T.float32)
+            T.copy(Q[bz, by, bx * BM : (bx + 1) * BM, :], Q_shared)
+            for n in T.Pipelined(S // BN, num_stages=1):
+                T.copy(K[bz, by, n * BN : (n + 1) * BN, :], K_shared)
+                T.gemm(Q_shared, K_shared, acc, transpose_B=True, clear_accum=True)
+                T.copy(acc, Out[bz, by, bx * BM : (bx + 1) * BM, n * BN : (n + 1) * BN])
+                if write_q:
+                    T.copy(K[bz, by, n * BN : (n + 1) * BN, :], Q[bz, by, n * BN : (n + 1) * BN, :])
+
+    return main
+
+
+def test_xpu_gemm_global_operands_pass_batched_hoisted():
+    src = _lower_source(_scores(), GLOBAL_OPERANDS)
+    # Q (copied before the loop) and K (in it) both come from global memory:
+    # Q with plain block loads, K^T with transposed ones.
+    assert "tl::block_load_2d<2, 16, 16, 1>(A_local" in src
+    assert "tl::block_load_2d_transpose<8, 16>(B_local" in src
+    assert "group_local_memory" not in src
+    # The loop writes Q, so the hoisted Q copy stays; K still goes direct.
+    src = _lower_source(_scores(write_q=True), GLOBAL_OPERANDS)
+    assert "block_load_2d<" not in src and "block_load_2d_transpose<" in src
+    assert "group_local_memory" in src
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_gemm_global_operands_pass_batched_hoisted_runs():
+    B, H, S, D = 2, 2, 256, 64
+    kernel = tilelang.compile(_scores(B, H, S, D), target="xpu", out_idx=[2], pass_configs=GLOBAL_OPERANDS)
+    q = torch.randn(B, H, S, D, dtype=torch.float16, device="xpu")
+    k = torch.randn(B, H, S, D, dtype=torch.float16, device="xpu")
+    torch.testing.assert_close(kernel(q, k), q.float() @ k.float().transpose(-1, -2), atol=1e-2, rtol=1e-2)
+
+
 @tilelang.testing.requires_xpu
 @pytest.mark.parametrize(
     "dtype,accum,tdtype,BK",

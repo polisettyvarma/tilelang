@@ -17,16 +17,18 @@
  * the same:
  *
  *  - the shared buffer is written by that one copy and read only by GEMMs that
- *    follow it in the same statement sequence, as their A or B operand, over
- *    the whole buffer;
+ *    follow it in the same statement sequence, directly or nested in a later
+ *    statement such as a loop, as their A or B operand, over the whole
+ *    buffer;
  *  - nothing between the copy and those GEMMs touches the source tensor,
  *    except other copies reading it, and the source indices do not read
  *    memory;
  *  - the source region is provably inside the tensor (T.copy would guard a
  *    partial tile; the GEMM does not);
  *  - each GEMM selects xpu.dpas, and the source tensor qualifies for 2D
- *    block loads (2D, row-major, static shape, 8- or 16-bit elements, rows of
- *    at least 64 bytes and a multiple of 16);
+ *    block loads (row-major, static shape, 8- or 16-bit elements, rows of at
+ *    least 64 bytes and a multiple of 16), with any leading dimensions
+ *    (batch, head) indexed by the copy;
  *  - a transposed operand is 16-bit, or an int8 B, and its region starts on a
  *    32-bit word along the contiguous dimension, so transposed block loads
  *    can read it (DpasIntrinEmitter._block_io_mode).
@@ -128,30 +130,76 @@ bool ReadsMemory(const PrimExpr &expr) {
   return reads;
 }
 
-// Mirrors DpasIntrinEmitter._block_io_params: whether 2D block loads can
-// read `buf` (dpas_macro_generator.py).
+// Mirrors DpasIntrinEmitter._block_io_surface (dpas_macro_generator.py):
+// whether 2D block loads can read the matrices formed by the last two
+// dimensions of `buf` (row-major, static shape, contiguous).
 bool QualifiesForBlockIO(const Buffer &buf) {
-  if (buf->shape.size() != 2 || buf->dtype.lanes() != 1) {
+  const size_t ndim = buf->shape.size();
+  if (ndim < 2 || buf->dtype.lanes() != 1) {
     return false;
   }
-  const auto *rows = buf->shape[0].as<IntImmNode>();
-  const auto *cols = buf->shape[1].as<IntImmNode>();
-  if (rows == nullptr || cols == nullptr) {
-    return false;
+  std::vector<int64_t> shape;
+  for (const PrimExpr &dim : buf->shape) {
+    const auto *imm = dim.as<IntImmNode>();
+    if (imm == nullptr) {
+      return false;
+    }
+    shape.push_back(imm->value);
   }
   if (!buf->strides.empty()) {
-    const auto *s0 = buf->strides[0].as<IntImmNode>();
-    const auto *s1 = buf->strides[1].as<IntImmNode>();
-    if (s0 == nullptr || s1 == nullptr || s0->value != cols->value ||
-        s1->value != 1) {
-      return false;
+    int64_t compact = 1;
+    for (size_t d = ndim; d-- > 0;) {
+      const auto *stride = buf->strides[d].as<IntImmNode>();
+      if (stride == nullptr || stride->value != compact) {
+        return false;
+      }
+      compact *= shape[d];
     }
   }
   const int64_t esize = buf->dtype.bytes();
-  const int64_t width = cols->value * esize;
+  const int64_t width = shape[ndim - 1] * esize;
   constexpr int64_t kLimit = int64_t{1} << 24;
   return (esize == 1 || esize == 2) && width >= 64 && width % 16 == 0 &&
-         width < kLimit && rows->value < kLimit;
+         width < kLimit && shape[ndim - 2] < kLimit;
+}
+
+// Replaces operand `slot` of the GEMMs that read `shared` with `region`.
+class GemmOperandReplacer : public StmtExprMutator {
+public:
+  GemmOperandReplacer(const Buffer &shared, PrimExpr region)
+      : shared_(shared), region_(std::move(region)) {}
+
+private:
+  Stmt VisitStmt_(const EvaluateNode *op) final {
+    auto call = AsTileCall(GetRef<Stmt>(op), Gemm::Get());
+    if (!call) {
+      return StmtExprMutator::VisitStmt_(op);
+    }
+    Call new_call = call.value();
+    for (int slot = 0; slot < 2; ++slot) {
+      if (NormalizeToBufferRegion(new_call->args[slot])
+              ->buffer.same_as(shared_)) {
+        new_call.CopyOnWrite()->args.Set(slot, region_);
+      }
+    }
+    return Evaluate(new_call);
+  }
+
+  const Buffer &shared_;
+  PrimExpr region_;
+};
+
+// The GEMM calls anywhere inside a statement.
+std::vector<Call> CollectGemms(const Stmt &stmt) {
+  std::vector<Call> gemms;
+  PostOrderVisit(stmt, [&](const ObjectRef &node) {
+    if (const auto *eval = node.as<EvaluateNode>()) {
+      if (auto call = AsTileCall(GetRef<Stmt>(eval), Gemm::Get())) {
+        gemms.push_back(call.value());
+      }
+    }
+  });
+  return gemms;
 }
 
 class GemmGlobalOperandRewriter : public StmtExprMutator {
@@ -249,54 +297,56 @@ private:
       return false;
     }
 
-    // (statement index, operand slot) of every GEMM read of `shared`.
-    std::vector<std::pair<size_t, int>> slots;
+    // GEMM reads of `shared` in the statements after the copy: directly, or
+    // nested in them (a copy hoisted out of a loop, like Q in attention).
+    int reads = 0;
     size_t last = i;
+    bool nested = false;
     for (size_t j = i + 1; j < seq->size(); ++j) {
-      auto gemm_call = AsTileCall((*seq)[j], Gemm::Get());
-      if (!gemm_call) {
-        continue;
+      const bool direct = AsTileCall((*seq)[j], Gemm::Get()).has_value();
+      int hits = 0;
+      for (const Call &gemm_call : CollectGemms((*seq)[j])) {
+        TileOperator tile_op = ParseOperator(gemm_call);
+        const auto *gemm = tile_op.as<GemmNode>();
+        if (gemm == nullptr) {
+          continue;
+        }
+        const bool a_hit = gemm->a_.same_as(shared);
+        const bool b_hit = gemm->b_.same_as(shared);
+        if (!a_hit && !b_hit) {
+          continue;
+        }
+        if ((a_hit && (!IsFull(gemm->aRegion_) ||
+                       (gemm->transA_ && !TransposeLoadable(src, 0)))) ||
+            (b_hit && (!IsFull(gemm->bRegion_) ||
+                       (gemm->transB_ && !TransposeLoadable(src, 1)))) ||
+            !xpu::CanUseDpas(*gemm, block_size, target_)) {
+          return false;
+        }
+        hits += static_cast<int>(a_hit) + static_cast<int>(b_hit);
       }
-      TileOperator tile_op = ParseOperator(gemm_call.value());
-      const auto *gemm = tile_op.as<GemmNode>();
-      if (gemm == nullptr) {
-        continue;
+      if (hits > 0) {
+        reads += hits;
+        last = j;
+        nested = nested || !direct;
       }
-      const bool a_hit = gemm->a_.same_as(shared);
-      const bool b_hit = gemm->b_.same_as(shared);
-      if (!a_hit && !b_hit) {
-        continue;
-      }
-      if ((a_hit && (!IsFull(gemm->aRegion_) ||
-                     (gemm->transA_ && !TransposeLoadable(src, 0)))) ||
-          (b_hit && (!IsFull(gemm->bRegion_) ||
-                     (gemm->transB_ && !TransposeLoadable(src, 1)))) ||
-          !xpu::CanUseDpas(*gemm, block_size, target_)) {
-        return false;
-      }
-      if (a_hit) {
-        slots.emplace_back(j, 0);
-      }
-      if (b_hit) {
-        slots.emplace_back(j, 1);
-      }
-      last = j;
     }
     // Every other use of the buffer must be one of these GEMM reads.
-    if (slots.empty() ||
-        uses_[shared->data.get()] != 1 + static_cast<int>(slots.size())) {
+    if (reads == 0 || uses_[shared->data.get()] != 1 + reads) {
       return false;
     }
-    for (size_t k = i + 1; k < last; ++k) {
+    // Nothing may write the source between the copy and the reads. A nested
+    // read can follow anything in its statement (a later loop iteration), so
+    // that statement must not touch the source either.
+    for (size_t k = i + 1; k < last + (nested ? 1 : 0); ++k) {
       if (TouchesSource((*seq)[k], src->buffer)) {
         return false;
       }
     }
 
-    for (const auto &[j, slot] : slots) {
-      Call gemm_call = AsTileCall((*seq)[j], Gemm::Get()).value();
-      gemm_call.CopyOnWrite()->args.Set(slot, src_arg);
-      (*seq)[j] = Evaluate(gemm_call);
+    GemmOperandReplacer replacer(shared, src_arg);
+    for (size_t j = i + 1; j <= last; ++j) {
+      (*seq)[j] = replacer((*seq)[j]);
     }
     removed_.insert(shared->data.get());
     return true;
@@ -305,15 +355,19 @@ private:
   bool SourceQualifies(const BufferRegion &src, const BufferRegion &dst) {
     const Buffer &sbuf = src->buffer;
     const Buffer &dbuf = dst->buffer;
+    const size_t ndim = sbuf->shape.size();
     if (!IsGlobalBuffer(sbuf) || !IsSharedBuffer(dbuf) ||
         sbuf->dtype != dbuf->dtype || dbuf->shape.size() != 2 || !IsFull(dst) ||
-        !QualifiesForBlockIO(sbuf) || src->region.size() != 2) {
+        !QualifiesForBlockIO(sbuf) || src->region.size() != ndim) {
       return false;
     }
-    for (size_t d = 0; d < 2; ++d) {
+    // Leading dimensions (batch, head, ...) pick one matrix; the last two
+    // are the tile.
+    for (size_t d = 0; d < ndim; ++d) {
       const Range &r = src->region[d];
-      if (ReadsMemory(r->min) ||
-          !analyzer_.CanProveEqual(r->extent, dbuf->shape[d]) ||
+      const PrimExpr extent = d + 2 < ndim ? make_const(r->extent.dtype(), 1)
+                                           : dbuf->shape[d + 2 - ndim];
+      if (ReadsMemory(r->min) || !analyzer_.CanProveEqual(r->extent, extent) ||
           !analyzer_.CanProve(r->min >= 0) ||
           !analyzer_.CanProve(r->min + r->extent <= sbuf->shape[d])) {
         return false;
@@ -330,7 +384,8 @@ private:
     if (esize == 1 && slot == 0) {
       return false;
     }
-    return analyzer_.CanProveEqual(floormod(src->region[1]->min, 4 / esize), 0);
+    return analyzer_.CanProveEqual(floormod(src->region.back()->min, 4 / esize),
+                                   0);
   }
 
   bool IsFull(const BufferRegion &region) {

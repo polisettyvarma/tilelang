@@ -83,8 +83,12 @@ class GemmXPUDpas(GemmBase):
         # Per-K-step staging arrays for memory operands (packed for int8);
         # unused, and removed, for register operands.
         a_dtype, b_dtype = emitter.stage_a_dtype, emitter.stage_b_dtype
+        # B is staged and consumed one group of tiles at a time (one block
+        # load's worth): fewer live registers, and loads interleave with DPAS.
+        b_group = emitter.warp_cols if b_in_regs else emitter.b_group_tiles(B_region)
+        b_groups = emitter.warp_cols // b_group
         a_size = emitter.warp_rows * emitter.stage_size_a
-        b_size = emitter.warp_cols * emitter.stage_size_b
+        b_size = b_group * emitter.stage_size_b
         k_steps = emitter.k_tiles
         clear_accum = self.clear_accum
         # A register operand is indexed by the K step, so unroll the K loop to
@@ -108,8 +112,9 @@ class GemmXPUDpas(GemmBase):
             for ki in k_loop(k_steps):
                 if not a_in_regs:
                     emitter.ldmatrix_a(A_local, A_region, ki)
-                if not b_in_regs:
-                    emitter.ldmatrix_b(B_local, B_region, ki)
-                emitter.dpas(A_buf if a_in_regs else A_local, B_buf if b_in_regs else B_local, C_buf, ki)
+                for g in T.unroll(b_groups):
+                    if not b_in_regs:
+                        emitter.ldmatrix_b(B_local, B_region, ki, g * b_group, b_group)
+                    emitter.dpas(A_buf if a_in_regs else A_local, B_buf if b_in_regs else B_local, C_buf, ki, g * b_group, b_group)
 
         return _Simplify(_gemm, inline_let=True)

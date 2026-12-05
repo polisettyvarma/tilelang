@@ -1072,11 +1072,11 @@ For fp16, block loads alone reach 48 TFLOPS, and prefetch adds the rest. This me
 
 **Step 2, automatic rewrite (done, off by default).** With `tl.xpu_gemm_global_operands` set, the XPU pass `GemmGlobalOperands` (`src/xpu/transform/gemm_global_operands.cc`) runs before `PipelinePlanning`. It turns `T.copy(global → shared)` followed by `T.gemm` on that shared buffer into `T.gemm` on the global region, and it deletes both the copy and the shared buffer. Unmodified GEMM kernels then reach the step 1 speeds: 4096³ fp16 goes from 24.4 to 75.4 TFLOPS with 128x256x32 and 256 threads, and from 26.4 to 77.2 with 256x256x32 and 512 threads. The pass rewrites an operand only when the result is guaranteed identical:
 
-- the shared buffer has no use besides that copy and the GEMM reads that follow it in the same statement sequence;
-- nothing in between touches the source tensor, except copies that read it;
+- the shared buffer has no use besides that copy and the GEMM reads that follow it in the same statement sequence, either directly or nested in a later statement such as a loop (attention copies its Q tile once, before the loop over K/V tiles);
+- nothing in between touches the source tensor, except copies that read it; for a GEMM nested in a later statement, that whole statement must not touch it either, since a later iteration could write it before the next read;
 - the tile is provably in bounds, since `T.copy` guards a partial tile and the GEMM does not;
 - the GEMM selects DPAS, and a transposed operand can use transposed block loads (below);
-- the tensor qualifies for 2D block loads.
+- the tensor qualifies for 2D block loads: row-major, static shape and contiguous. Leading dimensions such as batch and head must have extent 1 in the copy, and the block load then reads the matrix those indices select.
 
 Each operand is decided separately. For example, an int8 Aᵀ keeps its shared buffer while B is rewritten. Because the rewrite removes `T.alloc_shared` buffers, it stays opt-in until maintainers review it.
 
@@ -1092,11 +1092,13 @@ At 4096³ with a 256x256 tile and 512 threads, against torch on the same layout:
 
 | Layout | shared (default) | global operands | torch |
 | --- | --- | --- | --- |
-| fp16 Aᵀ·B | 29.5 | 62.4 (68%) | 92.4 |
-| fp16 A·Bᵀ | 18.2 | 71.7 (77%) | 93.5 |
-| fp16 Aᵀ·Bᵀ | 28.2 | 51.8 (61%) | 85.3 |
-| bf16 A·Bᵀ | 17.4 | 73.2 (78%) | 93.9 |
-| int8 A·Bᵀ (TOPS) | 43.3 | 168.0 (102%) | 164.3 |
+| fp16 Aᵀ·B | 29.5 | 62.4 (67%) | 92.5 |
+| fp16 A·Bᵀ | 18.2 | 78.7 (84%) | 93.5 |
+| fp16 Aᵀ·Bᵀ | 28.2 | 55.2 (65%) | 84.9 |
+| bf16 A·Bᵀ | 17.4 | 79.7 (85%) | 94.1 |
+| int8 A·Bᵀ (TOPS) | 43.3 | 166.7 (101%) | 165.4 |
+
+These numbers include the B staging groups described under flash attention below, which took fp16 A·Bᵀ from 71.7 to 78.7 TFLOPS. The other layouts did not change.
 
 Transposed A trails plain A (62 vs 77 TFLOPS), because each transposed load reads 16 rows × 32 B, half of what a plain A load reads. That is a candidate for tile tuning.
 
@@ -1112,7 +1114,24 @@ Transposed A trails plain A (62 vs 77 TFLOPS), because each transposed load read
 
 A 32-wide 16-bit block store gives lane l columns 2l and 2l+1 (probed), not the two DPAS tiles' columns l and l + 16, so full lines need data to move across lanes. Shuffles cost more than they save. The fix is SLM staging, which kernels can already express as `T.copy(C_local, C_shared)` followed by `T.copy(C_shared, C[...])`. In the K = 128 GEMM this cuts the fp16 epilogue from 151 to 99 µs. It needs BM × BN × 2 bytes of SLM, which is 128 KB, all of BMG's, for a 256x256 tile. Doing it automatically is a candidate for a later opt-in pass. The XPU codegen now rejects kernels whose shared memory exceeds the target's `max_shared_memory_per_block` with a clear error. Previously, the driver only reported a module build failure at load time.
 
-**Later in Phase 3:** SLM swizzles for kernels that keep shared operands, the carver's XPU arch model and tile tuning, and a flash-attention example.
+**Flash attention (in progress).** The kernel from `examples/flash_attention/example_mha_fwd_bhsd.py`, compiled for XPU without changes, gives correct results on the B60. Measured at B = 1, H = 32, S = 4096, D = 128, fp16, non-causal, against `torch.nn.functional.scaled_dot_product_attention` (52.7 TFLOPS), best tile shown:
+
+| Version | TFLOPS | % of SDPA |
+| --- | --- | --- |
+| default (operands through SLM) | 11.6 | 22% |
+| `tl.xpu_gemm_global_operands`, pass handles 4D tensors and the hoisted Q copy | 16.6 | 32% |
+| plus B staged in load-sized groups | 22.9 | 43% |
+
+The best tile is block_M = 128, block_N = 64, 256 threads, with 8 rows per sub-group (`FullRow`).
+
+*B staging groups.* The emitter used to stage all of a K step's B tiles before any DPAS. For P·V with D = 128 that is a 16 × 128 fp16 slab, 64 registers live at once, and every load issues before the first DPAS. B is now loaded and consumed one block load at a time: 2 tiles for 16-bit VNNI loads, 4 for int8, and 1 for transposed loads. A group is widened until it feeds at least two DPAS, because with one A tile per sub-group a single DPAS per load leaves the load latency exposed (attention Q·Kᵀ: 19.2 TFLOPS with one tile per group, 22.9 with two). Per-element loads still stage every tile.
+
+*What is left.*
+- **Softmax** takes about 40% of the time: with it removed, the same kernel reaches about 26 TFLOPS.
+- **Row statistics.** Each `[block_M]` fragment (row max, sum, scale and so on) holds every row of the sub-group in every lane, so 16 rows per sub-group cost 16 registers per array. sycl-tla's BMG configuration for D = 128 uses 16 sub-groups of 16 rows (Q tile 256, K/V tile 32). Here that shape spills about 5 KB per thread even with the 256-register file. A compact layout for row statistics, one row per lane, would make it fit.
+- **Prefetch.** The prefetch assumes the next tile is one K step further along. In attention the next K/V tile comes from the next iteration of the outer loop, so these prefetches miss. Measured effect: within ±5%.
+
+**Later in Phase 3:** the flash-attention items above, SLM swizzles for kernels that keep shared operands, and the carver's XPU arch model and tile tuning.
 
 ## 10. Risks & Open Questions
 
