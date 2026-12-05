@@ -105,6 +105,13 @@ class GemmXPUDpas(GemmBase):
         if prefetch_distance < 0:
             raise ValueError(f"{PassConfigKey.TL_XPU_PREFETCH_DISTANCE.value} must be >= 0, got {prefetch_distance}")
 
+        # LowerTileOp derives mbar_phase_expr from the variable of the nearest
+        # enclosing serial loop; prefetches target that loop's next iteration.
+        loop_vars = []
+        if mbar_phase_expr is not None:
+            tirx.stmt_functor.post_order_visit(mbar_phase_expr, lambda n: loop_vars.append(n) if isinstance(n, tirx.Var) else None)
+        loop_var = loop_vars[0] if len({v.name for v in loop_vars}) == 1 else None
+
         @T.macro
         def k_steps_loop(A_local, B_local, block_io):
             group = emitter.warp_cols if b_in_regs else emitter.b_group_tiles(B_region, block_io=block_io)
@@ -123,7 +130,7 @@ class GemmXPUDpas(GemmBase):
             if clear_accum:
                 T.clear(C_buf)
             if prefetch_distance > 0:
-                emitter.prefetch(A_region, B_region, prefetch_distance)
+                emitter.prefetch(A_region, B_region, prefetch_distance, loop_var)
             # 2D block loads need 64-byte aligned bases, known only at run
             # time. Check once and run one of two whole K loops: a check per
             # load splits the loop into basic blocks, and IGC then waits for

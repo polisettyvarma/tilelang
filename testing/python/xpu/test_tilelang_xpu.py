@@ -290,9 +290,15 @@ def _gemm_global(M, N, K, BM, BN, BK, dtype, accum, threads=128, trans_A=False, 
             T.float32,
             "tl::block_load_2d<2, 16, 32, 1>",
             "tl::block_load_2d_vnni<2, 16, 16, 1>",
-            "tl::block_prefetch_2d<2, 16, 32, 2>",
+            "tl::block_prefetch_2d<2, 16, 8, 2>(A",
         ),
-        (T.int8, T.int32, "tl::block_load_2d<1, 32, 32, 1>", "tl::block_load_2d_vnni<1, 16, 32, 1>", "tl::block_prefetch_2d<1, 32, 32, 2>"),
+        (
+            T.int8,
+            T.int32,
+            "tl::block_load_2d<1, 32, 32, 1>",
+            "tl::block_load_2d_vnni<1, 16, 32, 1>",
+            "tl::block_prefetch_2d<1, 32, 8, 2>(A",
+        ),
     ],
 )
 def test_xpu_gemm_global_operands_codegen(dtype, accum, a_load, b_load, prefetch):
@@ -300,6 +306,10 @@ def test_xpu_gemm_global_operands_codegen(dtype, accum, a_load, b_load, prefetch
     src = _lower_source(func)
     assert "#include <tl_templates/xpu/block_io.h>" in src
     assert a_load in src and b_load in src and prefetch in src
+    # Prefetches target the next iteration of the K loop, each sub-group
+    # sharing A's tile taking a slice of its rows.
+    prefetches = [line for line in src.splitlines() if "tl::block_prefetch_2d<" in line]
+    assert prefetches and all("(k * 64)" in line and "+ 64)" in line for line in prefetches)
     # Runtime fallback to per-element loads for a misaligned base.
     assert "tl::block_io_aligned(A)" in src and "tl::block_io_aligned(B)" in src
     if dtype == T.int8:
@@ -471,6 +481,10 @@ def test_xpu_gemm_global_operands_pass_batched_hoisted():
     assert "tl::block_load_2d<2, 16, 16, 1>(A_local" in src
     assert "tl::block_load_2d_transpose<8, 16>(B_local" in src
     assert "group_local_memory" not in src
+    # Only K is prefetched, at the next K tile (n + 1), 4 rows per sub-group;
+    # Q does not change across the loop.
+    assert "tl::block_prefetch_2d<2, 16, 4, 2>((&(K[" in src and "+ 32))" in src
+    assert "block_prefetch_2d<2, 16, 4, 2>((&(Q[" not in src and src.count("block_prefetch_2d<") == 1
     # The loop writes Q, so the hoisted Q copy stays; K still goes direct.
     src = _lower_source(_scores(write_q=True), GLOBAL_OPERANDS)
     assert "block_load_2d<" not in src and "block_load_2d_transpose<" in src
