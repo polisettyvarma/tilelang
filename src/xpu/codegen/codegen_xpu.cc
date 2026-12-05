@@ -169,6 +169,9 @@ void CodeGenTileLangXPU::AddFunction(const GlobalVar &gvar, const PrimFunc &f) {
     }
   }
 
+  slm_bytes_ = 0;
+  kernel_name_ = static_cast<std::string>(global_symbol.value());
+
   PrintFuncPrefix(stream);
   stream << "void " << static_cast<std::string>(global_symbol.value()) << "(";
   for (size_t i = 0; i < f->params.size(); ++i) {
@@ -649,6 +652,18 @@ void CodeGenTileLangXPU::VisitStmt_(const AllocBufferNode *op) {
         << op->buffer->name;
     int64_t bytes = opt_size.value() * dtype.bytes();
     int64_t words = (bytes + 15) / 16;
+    // Over the limit, the driver only reports a module build failure at
+    // load time; say what is wrong here instead.
+    slm_bytes_ += words * 16;
+    if (auto limit = target_->GetAttr<Integer>("max_shared_memory_per_block")) {
+      TVM_FFI_CHECK(slm_bytes_ <= limit.value()->value, ValueError)
+          << "Kernel " << kernel_name_ << " needs " << slm_bytes_
+          << " bytes of shared local memory, but the XPU target ("
+          << target_->GetAttr<ffi::String>("arch").value_or("unknown arch")
+          << ") provides " << limit.value()->value
+          << " per work-group. Use smaller T.alloc_shared buffers (for "
+             "example a smaller tile) or fewer pipeline stages.";
+    }
     PrintType(dtype, stream);
     stream << "* " << vid << " = (";
     PrintType(dtype, stream);
