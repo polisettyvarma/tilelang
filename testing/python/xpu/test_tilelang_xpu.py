@@ -471,11 +471,15 @@ def test_xpu_gemm_global_operands_pass_keeps_shared_with_other_uses():
     assert "block_load_2d<" not in src and "block_load_2d_vnni<" in src
 
 
-def _scores(B=2, H=2, S=256, D=64, BM=64, BN=32, write_q=False):
+def _scores(B=2, H=2, S=256, D=64, BM=64, BN=32, write_q=False, bshd=False):
     """S[b, h] = Q[b, h] @ K[b, h]^T, attention-shaped: 4D tensors, the Q tile
     copied once before the loop over K tiles. With write_q the loop also
-    writes Q, so the hoisted copy must stay."""
-    shape = (B, H, S, D)
+    writes Q, so the hoisted copy must stay. With bshd, Q and K are
+    [batch, seq, heads, dim]: a tile's rows are H * D elements apart."""
+    shape = (B, S, H, D) if bshd else (B, H, S, D)
+
+    def tile(X, b, h, s0, rows):
+        return X[b, s0 : s0 + rows, h, :] if bshd else X[b, h, s0 : s0 + rows, :]
 
     @T.prim_func
     def main(Q: T.Tensor(shape, T.float16), K: T.Tensor(shape, T.float16), Out: T.Tensor((B, H, S, S), T.float32)):
@@ -483,13 +487,13 @@ def _scores(B=2, H=2, S=256, D=64, BM=64, BN=32, write_q=False):
             Q_shared = T.alloc_shared((BM, D), T.float16)
             K_shared = T.alloc_shared((BN, D), T.float16)
             acc = T.alloc_fragment((BM, BN), T.float32)
-            T.copy(Q[bz, by, bx * BM : (bx + 1) * BM, :], Q_shared)
+            T.copy(tile(Q, bz, by, bx * BM, BM), Q_shared)
             for n in T.Pipelined(S // BN, num_stages=1):
-                T.copy(K[bz, by, n * BN : (n + 1) * BN, :], K_shared)
+                T.copy(tile(K, bz, by, n * BN, BN), K_shared)
                 T.gemm(Q_shared, K_shared, acc, transpose_B=True, clear_accum=True)
                 T.copy(acc, Out[bz, by, bx * BM : (bx + 1) * BM, n * BN : (n + 1) * BN])
                 if write_q:
-                    T.copy(K[bz, by, n * BN : (n + 1) * BN, :], Q[bz, by, n * BN : (n + 1) * BN, :])
+                    T.copy(tile(K, bz, by, n * BN, BN), tile(Q, bz, by, n * BN, BN))
 
     return main
 
@@ -566,13 +570,27 @@ def test_xpu_unswitch_block_io_alignment_runs(skew):
     torch.testing.assert_close(kernel(q, k, v), ref, atol=2e-2, rtol=2e-2)
 
 
+def test_xpu_gemm_global_operands_pass_strided_rows():
+    # [batch, seq, heads, dim]: the surface is seq x dim with a pitch of
+    # heads * dim elements (2 * 64 fp16 = 256 bytes, rows of 128 bytes), and
+    # the head index folds into the base pointer.
+    src = _lower_source(_scores(bshd=True), GLOBAL_OPERANDS)
+    assert "group_local_memory" not in src
+    assert re.search(r"tl::block_load_2d<2, 16, 16, 1>\(A_local[^;]*, 128, 256, 256,", src)
+    assert re.search(r"tl::block_load_2d_transpose<8, 16>\(B_local[^;]*, 128, 256, 256,", src)
+
+
 @tilelang.testing.requires_xpu
-def test_xpu_gemm_global_operands_pass_batched_hoisted_runs():
+@pytest.mark.parametrize("bshd", [False, True])
+def test_xpu_gemm_global_operands_pass_batched_hoisted_runs(bshd):
     B, H, S, D = 2, 2, 256, 64
-    kernel = tilelang.compile(_scores(B, H, S, D), target="xpu", out_idx=[2], pass_configs=GLOBAL_OPERANDS)
+    kernel = tilelang.compile(_scores(B, H, S, D, bshd=bshd), target="xpu", out_idx=[2], pass_configs=GLOBAL_OPERANDS)
     q = torch.randn(B, H, S, D, dtype=torch.float16, device="xpu")
     k = torch.randn(B, H, S, D, dtype=torch.float16, device="xpu")
-    torch.testing.assert_close(kernel(q, k), q.float() @ k.float().transpose(-1, -2), atol=1e-2, rtol=1e-2)
+    ref = q.float() @ k.float().transpose(-1, -2)
+    if bshd:
+        q, k = (x.transpose(1, 2).contiguous() for x in (q, k))
+    torch.testing.assert_close(kernel(q, k), ref, atol=1e-2, rtol=1e-2)
 
 
 @tilelang.testing.requires_xpu
@@ -810,6 +828,40 @@ def test_xpu_output_only_kernel_allocates_on_xpu():
     out = kernel()
     assert out.device.type == "xpu"
     torch.testing.assert_close(out, torch.full((N,), 2.0, device="xpu"))
+
+
+def _convert(src_dtype, dst_dtype, N=1 << 16):
+    @T.prim_func
+    def main(A: T.Tensor((N,), src_dtype), B: T.Tensor((N,), dst_dtype)):
+        with T.Kernel(N // 1024, threads=256) as bx:
+            for i in T.Parallel(1024):
+                B[bx * 1024 + i] = A[bx * 1024 + i]
+
+    return main
+
+
+def test_xpu_bf16_vector_convert_codegen():
+    # float <-> bf16 vectors convert in one call, not element by element.
+    src = _lower_source(_convert(T.float32, T.bfloat16))
+    assert "= tl::bf16_from_float(*(float4*)" in src
+    src = _lower_source(_convert(T.bfloat16, T.float32))
+    assert "= tl::float_from_bf16(*(bfloat16x4*)" in src
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_bf16_vector_convert():
+    N = 1 << 16
+    to_bf16 = tilelang.compile(_convert(T.float32, T.bfloat16, N), target="xpu", out_idx=[1])
+    to_f32 = tilelang.compile(_convert(T.bfloat16, T.float32, N), target="xpu", out_idx=[1])
+    # Random finite bit patterns, half of them exact ties (low half 0x8000),
+    # so round-to-nearest-even is checked bit for bit against torch.
+    bits = torch.randint(0, 0x7F7FFFFF, (N,), dtype=torch.int32)
+    bits[::2] = (bits[::2] & ~0xFFFF) | 0x8000
+    bits[1::4] |= -0x80000000
+    a = bits.view(torch.float32).to("xpu")
+    assert torch.equal(to_bf16(a).view(torch.int16), a.bfloat16().view(torch.int16))
+    b = torch.randint(0, 0x7F80, (N,), dtype=torch.int16).view(torch.bfloat16).to("xpu")
+    assert torch.equal(to_f32(b), b.float())
 
 
 if __name__ == "__main__":

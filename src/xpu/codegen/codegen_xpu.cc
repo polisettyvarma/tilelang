@@ -413,7 +413,18 @@ void CodeGenTileLangXPU::VisitExpr_(const CastNode *op, std::ostream &os) {
     os << ")";
     return;
   }
-  // Element-wise conversion through float for bfloat16 vectors.
+  // float <-> bfloat16 vectors convert as a whole (common.h).
+  const int lanes = to.lanes();
+  const bool whole = lanes == 2 || lanes == 4 || lanes == 8 || lanes == 16;
+  if (whole && from.is_float() && from.bits() == 32 && to.is_bfloat16()) {
+    os << "tl::bf16_from_float(" << PrintExpr(op->value) << ")";
+    return;
+  }
+  if (whole && from.is_bfloat16() && to.is_float() && to.bits() == 32) {
+    os << "tl::float_from_bf16(" << PrintExpr(op->value) << ")";
+    return;
+  }
+  // Element-wise conversion through float for other bfloat16 vectors.
   std::string src = SSAGetID(PrintExpr(op->value), from);
   for (int i = 0; i < to.lanes(); ++i) {
     std::ostringstream elem;
