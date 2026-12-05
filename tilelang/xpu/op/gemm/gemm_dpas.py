@@ -85,14 +85,13 @@ class GemmXPUDpas(GemmBase):
         # Per-K-step staging arrays for memory operands (packed for int8);
         # unused, and removed, for register operands.
         a_dtype, b_dtype = emitter.stage_a_dtype, emitter.stage_b_dtype
-        # B is staged and consumed one group of tiles at a time (one block
-        # load's worth): fewer live registers, and loads interleave with DPAS.
-        # The per-element fallback stages all of B's tiles at once, so the
-        # array has room for them; the block-load loop uses the first group.
+        # B is staged and consumed in groups of tiles (emitter.b_group_tiles);
+        # the array has room for all of them.
         a_size = emitter.warp_rows * emitter.stage_size_a
         b_size = emitter.warp_cols * emitter.stage_size_b
         bases = emitter.block_io_bases(None if a_in_regs else A_region, None if b_in_regs else B_region)
-        aligned = functools.reduce(tirx.And, [tirx.call_extern("bool", "tl::block_io_aligned", base) for base in bases]) if bases else None
+        # Pure, so LoopUnswitching can lift the check out of enclosing loops.
+        aligned = functools.reduce(tirx.And, [tirx.call_pure_extern("bool", "tl::block_io_aligned", b) for b in bases]) if bases else None
         k_steps = emitter.k_tiles
         clear_accum = self.clear_accum
         # A register operand is indexed by the K step, so unroll the K loop to
@@ -112,9 +111,17 @@ class GemmXPUDpas(GemmBase):
             tirx.stmt_functor.post_order_visit(mbar_phase_expr, lambda n: loop_vars.append(n) if isinstance(n, tirx.Var) else None)
         loop_var = loop_vars[0] if len({v.name for v in loop_vars}) == 1 else None
 
+        def b_group(block_io, fallback):
+            if b_in_regs:
+                return emitter.warp_cols
+            # A fallback next to the block-load loop stages one tile at a
+            # time: IGC allocates registers across both loops, and a full
+            # per-element slab made the attention example spill.
+            return 1 if fallback else emitter.b_group_tiles(B_region, block_io=block_io)
+
         @T.macro
-        def k_steps_loop(A_local, B_local, block_io):
-            group = emitter.warp_cols if b_in_regs else emitter.b_group_tiles(B_region, block_io=block_io)
+        def k_steps_loop(A_local, B_local, block_io, fallback):
+            group = b_group(block_io, fallback)
             for ki in k_loop(k_steps):
                 if not a_in_regs:
                     emitter.ldmatrix_a(A_local, A_region, ki, block_io=block_io)
@@ -131,15 +138,15 @@ class GemmXPUDpas(GemmBase):
                 T.clear(C_buf)
             if prefetch_distance > 0:
                 emitter.prefetch(A_region, B_region, prefetch_distance, loop_var)
-            # 2D block loads need 64-byte aligned bases, known only at run
-            # time. Check once and run one of two whole K loops: a check per
-            # load splits the loop into basic blocks, and IGC then waits for
-            # each load before its DPAS (fp16 4096^3: 77 vs 84 TFLOPS).
+            # Any runtime check runs once, choosing between two whole K loops:
+            # a check per load splits the loop into basic blocks, and IGC
+            # then waits for each load before its DPAS (fp16 4096^3: 77 vs
+            # 84 TFLOPS).
             if aligned is None:
-                k_steps_loop(A_local, B_local, False)
+                k_steps_loop(A_local, B_local, False, False)
             elif aligned:
-                k_steps_loop(A_local, B_local, True)
+                k_steps_loop(A_local, B_local, True, False)
             else:
-                k_steps_loop(A_local, B_local, False)
+                k_steps_loop(A_local, B_local, False, True)
 
         return _Simplify(_gemm, inline_let=True)

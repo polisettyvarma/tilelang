@@ -282,6 +282,13 @@ def _gemm_global(M, N, K, BM, BN, BK, dtype, accum, threads=128, trans_A=False, 
     return main
 
 
+def _prefetches(src):
+    """The distinct prefetch calls of a kernel. Kernels versioned on block-load
+    alignment hold two copies of the body, the second with renamed loop
+    variables (k_1, ...)."""
+    return {re.sub(r"\b([a-z]+)_\d+\b", r"\1", line.strip()) for line in src.splitlines() if "tl::block_prefetch_2d<" in line}
+
+
 @pytest.mark.parametrize(
     "dtype,accum,a_load,b_load,prefetch",
     [
@@ -308,10 +315,12 @@ def test_xpu_gemm_global_operands_codegen(dtype, accum, a_load, b_load, prefetch
     assert a_load in src and b_load in src and prefetch in src
     # Prefetches target the next iteration of the K loop, each sub-group
     # sharing A's tile taking a slice of its rows.
-    prefetches = [line for line in src.splitlines() if "tl::block_prefetch_2d<" in line]
+    prefetches = _prefetches(src)
     assert prefetches and all("(k * 64)" in line and "+ 64)" in line for line in prefetches)
-    # Runtime fallback to per-element loads for a misaligned base.
-    assert "tl::block_io_aligned(A)" in src and "tl::block_io_aligned(B)" in src
+    # Runtime fallback to per-element loads for a misaligned base, chosen
+    # once per GEMM (a kernel with one GEMM is not versioned as a whole).
+    assert src.count("if (tl::block_io_aligned(A) && tl::block_io_aligned(B)) {") == 1
+    assert src.index("for (int k = 0;") < src.index("tl::block_io_aligned(A)")
     if dtype == T.int8:
         # int8 staging is packed into the DPAS register form.
         assert "short A_local[" in src and "int B_local[" in src
@@ -343,12 +352,14 @@ def test_xpu_gemm_global_operands_transposed_codegen(dtype, accum, BK, trans_A, 
     src = _lower_source(_gemm_global(256, 256, 256, 64, 64, BK, dtype, accum, trans_A=trans_A, trans_B=trans_B))
     assert "tl::dpas_m8n16k" in src
     assert b_load in src
+    # Block-loaded bases are checked for 64-byte alignment once, at run time.
+    assert "tl::block_io_aligned(" in src
     if a_load is None:
         assert not re.search(r"tl::block_load_2d\w*<[^>]*>\(A_local", src)
     else:
         assert a_load in src
     # Transposed operands are prefetched too.
-    assert src.count("tl::block_prefetch_2d<") == prefetches
+    assert len(_prefetches(src)) == prefetches
 
 
 def test_xpu_gemm_rejects_negative_prefetch_distance():
@@ -362,7 +373,19 @@ def test_xpu_gemm_rejects_negative_prefetch_distance():
     [(T.float16, T.float32, torch.float16), (T.bfloat16, T.float32, torch.bfloat16), (T.int8, T.int32, torch.int8)],
 )
 @pytest.mark.parametrize(
-    "kw", [{}, {"trans_A": True}, {"trans_B": True}, {"trans_A": True, "trans_B": True}, {"misaligned": True}, {"prefetch": 0}]
+    "kw",
+    [
+        {},
+        {"trans_A": True},
+        {"trans_B": True},
+        {"trans_A": True, "trans_B": True},
+        # Bases off the 64-byte block-load alignment, by 1 or 2 elements:
+        # the per-element fallback, plain and transposed.
+        {"misaligned": 1},
+        {"misaligned": 1, "trans_B": True},
+        {"misaligned": 2, "trans_A": True, "trans_B": True},
+        {"prefetch": 0},
+    ],
 )
 def test_xpu_gemm_global_operands(dtype, accum, tdtype, kw):
     M, N, K = 256, 256, 256
@@ -380,12 +403,9 @@ def test_xpu_gemm_global_operands(dtype, accum, tdtype, kw):
             return torch.randint(-128, 128, (n,), dtype=tdtype, device="xpu")
         return torch.randn(n, dtype=tdtype, device="xpu")
 
-    if kw.get("misaligned"):
-        # Base pointer one element off the 64-byte alignment of block loads.
-        a = make(shape_a, 1)[1:].view(shape_a)
-    else:
-        a = make(shape_a).view(shape_a)
-    b = make(shape_b).view(shape_b)
+    skew = kw.get("misaligned", 0)
+    a = make(shape_a, skew)[skew:].view(shape_a)
+    b = make(shape_b, skew)[skew:].view(shape_b)
     ref_a = a.t() if trans_A else a
     ref_b = b.t() if trans_B else b
     out = kernel(a, b)
@@ -484,11 +504,66 @@ def test_xpu_gemm_global_operands_pass_batched_hoisted():
     # Only K is prefetched, at the next K tile (n + 1), 4 rows per sub-group;
     # Q does not change across the loop.
     assert "tl::block_prefetch_2d<2, 16, 4, 2>((&(K[" in src and "+ 32))" in src
-    assert "block_prefetch_2d<2, 16, 4, 2>((&(Q[" not in src and src.count("block_prefetch_2d<") == 1
+    assert "block_prefetch_2d<2, 16, 4, 2>((&(Q[" not in src and len(_prefetches(src)) == 1
     # The loop writes Q, so the hoisted Q copy stays; K still goes direct.
     src = _lower_source(_scores(write_q=True), GLOBAL_OPERANDS)
     assert "block_load_2d<" not in src and "block_load_2d_transpose<" in src
     assert "group_local_memory" in src
+
+
+def _qk_pv(S=256, D=64, BM=64, BN=32):
+    """O = (Q @ K^T) @ V per 64-row block, unnormalized: attention's two GEMMs
+    on global operands, without the softmax."""
+
+    @T.prim_func
+    def main(
+        Q: T.Tensor((S, D), T.float16), K: T.Tensor((S, D), T.float16), V: T.Tensor((S, D), T.float16), O: T.Tensor((S, D), T.float32)
+    ):
+        with T.Kernel(S // BM, threads=128) as bx:
+            s = T.alloc_fragment((BM, BN), T.float32)
+            p = T.alloc_fragment((BM, BN), T.float16)
+            o = T.alloc_fragment((BM, D), T.float32)
+            T.clear(o)
+            for n in T.serial(S // BN):
+                T.gemm(
+                    Q[bx * BM : (bx + 1) * BM, :],
+                    K[n * BN : (n + 1) * BN, :],
+                    s,
+                    transpose_B=True,
+                    clear_accum=True,
+                    policy=T.GemmWarpPolicy.FullRow,
+                )
+                T.copy(s, p)
+                T.gemm(p, V[n * BN : (n + 1) * BN, :], o, policy=T.GemmWarpPolicy.FullRow)
+            T.copy(o, O[bx * BM, 0])
+
+    return main
+
+
+def test_xpu_unswitch_block_io_alignment():
+    # Two checked GEMMs in the loop: one combined check, above the loop,
+    # selects between two copies of the kernel body.
+    src = _lower_source(_qk_pv())
+    check = "if ((tl::block_io_aligned(Q) && tl::block_io_aligned(K)) && tl::block_io_aligned(V)) {"
+    assert src.count("tl::block_io_aligned(Q)") == 1 and check in src
+    assert src.index(check) < src.index("for (int n = 0;")
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("skew", [0, 1])
+def test_xpu_unswitch_block_io_alignment_runs(skew):
+    S, D = 256, 64
+    kernel = tilelang.compile(_qk_pv(S, D), target="xpu", out_idx=[3])
+    q, k = (torch.randn(S, D, dtype=torch.float16, device="xpu") / 4 for _ in range(2))
+    # skew = 1: V one element off the 64-byte alignment runs the fallback copy.
+    v = (torch.randn(S * D + skew, dtype=torch.float16, device="xpu") / 4)[skew:].view(S, D)
+    ref = torch.zeros(S, D, device="xpu")
+    for b in range(S // 64):
+        rows = slice(b * 64, (b + 1) * 64)
+        for n in range(S // 32):
+            cols = slice(n * 32, (n + 1) * 32)
+            ref[rows] += (q[rows].float() @ k[cols].float().t()).half().float() @ v[cols].float()
+    torch.testing.assert_close(kernel(q, k, v), ref, atol=2e-2, rtol=2e-2)
 
 
 @tilelang.testing.requires_xpu

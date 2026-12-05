@@ -13,3 +13,14 @@ def GemmGlobalOperands():
     by ``tl.xpu_gemm_global_operands``.
     """
     return _ffi_api.GemmGlobalOperands()  # type: ignore
+
+
+def UnswitchBlockIOAlignment():
+    """Version a kernel once on the 64-byte alignment of its 2D block-load
+    bases, instead of branching in each GEMM.
+
+    Returns
+    -------
+    fpass : tvm.transform.Pass
+    """
+    return _ffi_api.UnswitchBlockIOAlignment()  # type: ignore
