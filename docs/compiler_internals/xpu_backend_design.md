@@ -1044,7 +1044,31 @@ Measured at 4096³ on one B60, warmed, median of five rounds, against torch in t
 | fp16 → fp32 | 128x256x32, 256 | 24.4 (26%) | 75.1 (80%) |
 | int8 → int32 | 128x256x64, 256 | 32.5 TOPS (19%) | **164.2 TOPS (96%)** |
 
+**fp16 and bf16 by tile.** The table above covers fp16 and int8. The tables below compare bf16 with fp16 tile by tile, measured in a separate run, all with an fp32 accumulator. "Shared" is the default path, with operands staged through SLM. "Global" is the same kernel built with `tl.xpu_gemm_global_operands` (step 2 below). Percentages are of torch for the same dtype, run in the same warmed process. torch's bf16 GEMM is about 5% slower than its fp16 one. Our bf16 and fp16 kernels run at the same speed, since DPAS executes both at the same rate, so bf16 shows a higher share.
+
+4096³ (torch: bf16 89.6, fp16 93.9 TFLOPS):
+
+| Tile (threads) | bf16 shared | bf16 global | fp16 shared | fp16 global |
+| --- | --- | --- | --- | --- |
+| 128x256x32 (256) | 23.4 (26%) | 76.7 (86%) | 24.6 (26%) | 75.6 (81%) |
+| 256x256x32 (512) | 25.6 (29%) | **78.4 (88%)** | 26.4 (28%) | 77.3 (82%) |
+| 256x128x32 (256) | 24.7 (28%) | 73.6 (82%) | 25.8 (27%) | 72.0 (77%) |
+| 128x128x32 (128) | 23.3 (26%) | 59.0 (66%) | 24.0 (26%) | 58.6 (62%) |
+
+2048³ (torch: bf16 78.1, fp16 80.0 TFLOPS):
+
+| Tile (threads) | bf16 shared | bf16 global | fp16 shared | fp16 global |
+| --- | --- | --- | --- | --- |
+| 128x256x32 (256) | 21.0 (27%) | 61.8 (79%) | 23.3 (29%) | 64.0 (80%) |
+| 256x256x32 (512) | 21.7 (28%) | 62.5 (80%) | 22.3 (28%) | 63.0 (79%) |
+| 256x128x32 (256) | 21.7 (28%) | 62.0 (79%) | 22.9 (29%) | 63.1 (79%) |
+| 128x128x32 (128) | 22.0 (28%) | 62.9 (81%) | 23.5 (29%) | 52.0 (65%) |
+
+The 128x128 tile is the weak spot: at 4096³ it reaches only 62–66% for both dtypes, and 65% for fp16 at 2048³. Tile tuning should address it.
+
 For fp16, block loads alone reach 48 TFLOPS, and prefetch adds the rest. This meets the Phase 3 GEMM exit criterion (80–90% of oneDNN) on this path. A microbenchmark of back-to-back DPAS reaches 98.2 TFLOPS fp16 and 196.4 TOPS int8 on one B60.
+
+**16-bit accumulators.** `xpu.dpas` also accepts an fp16 or bf16 C fragment with inputs of the same type (`fp16 += fp16 × fp16`, `bf16 += bf16 × bf16`), as Intel's Triton backend does (`FP16_FP16_FP16_FP16` and `BF16_BF16_BF16_BF16` in `third_party/intel/include/Analysis/DPAS.h`). Previously such kernels fell back to FMA. The kernel's declared accumulator type selects this; fp32 stays the norm. On the B60, a DPAS microbenchmark runs at the same 98.3 TFLOPS with any of the three accumulator types. In a GEMM (4096³, global operands, 256x256x32), the 16-bit accumulator is about 4% faster because C takes half the registers: fp16 80.0 vs 77.1 TFLOPS, bf16 81.7 vs 78.5. A bf16 accumulator travels as raw bits (`short8`) with flags `0x4 | 0x8`. Results move through `memcpy`, because icpx miscompiles element access of the `_Float16` vector the builtin returns (every element reads as element 0).
 
 **Step 2, automatic rewrite (done, off by default).** With `tl.xpu_gemm_global_operands` set, the XPU pass `GemmGlobalOperands` (`src/xpu/transform/gemm_global_operands.cc`) runs before `PipelinePlanning`. It turns `T.copy(global → shared)` followed by `T.gemm` on that shared buffer into `T.gemm` on the global region, and it deletes both the copy and the shared buffer. Unmodified GEMM kernels then reach the step 1 speeds: 4096³ fp16 goes from 24.4 to 75.4 TFLOPS with 128x256x32 and 256 threads, and from 26.4 to 77.2 with 256x256x32 and 512 threads. The pass rewrites an operand only when the result is guaranteed identical:
 

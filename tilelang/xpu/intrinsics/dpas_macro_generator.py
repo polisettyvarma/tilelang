@@ -3,7 +3,8 @@
 One instruction (src/tl_templates/xpu/dpas.h) computes C[8x16] += A[8xK] *
 B[Kx16] on one 16-lane sub-group:
 
-* ``tl::dpas_m8n16k16``: fp16/bf16 inputs, fp32 accumulation, K = 16;
+* ``tl::dpas_m8n16k16``: fp16/bf16 inputs, fp32 (or same-type) accumulation,
+  K = 16;
 * ``tl::dpas_m8n16k32``: int8 inputs, int32 accumulation, K = 32.
 
 Each lane holds ``a_pack = K // 16`` consecutive K values of every A row.
@@ -49,11 +50,13 @@ class DpasIntrinEmitter:
     N_DIM = 16
     SUB_GROUP_SIZE = 16
 
-    # input dtype -> (accumulator dtype, K per instruction, template function)
+    # input dtype -> (accumulator dtypes, K per instruction, template function).
+    # fp32 is the usual fp16/bf16 accumulator; same-type accumulation is what
+    # a kernel gets when it declares a 16-bit C fragment.
     SUPPORTED = {
-        "float16": ("float32", 16, "tl::dpas_m8n16k16"),
-        "bfloat16": ("float32", 16, "tl::dpas_m8n16k16"),
-        "int8": ("int32", 32, "tl::dpas_m8n16k32"),
+        "float16": (("float32", "float16"), 16, "tl::dpas_m8n16k16"),
+        "bfloat16": (("float32", "bfloat16"), 16, "tl::dpas_m8n16k16"),
+        "int8": (("int32",), 32, "tl::dpas_m8n16k32"),
     }
 
     def __init__(
@@ -73,8 +76,8 @@ class DpasIntrinEmitter:
         assert str(a_dtype) in self.SUPPORTED and str(a_dtype) == str(b_dtype), (
             f"DPAS needs fp16/bf16/int8 inputs, got {a_dtype}, {b_dtype}"
         )
-        accum, k_dim, intrin = self.SUPPORTED[str(a_dtype)]
-        assert str(accum_dtype) == accum, f"DPAS with {a_dtype} inputs accumulates in {accum}, got {accum_dtype}"
+        accums, k_dim, intrin = self.SUPPORTED[str(a_dtype)]
+        assert str(accum_dtype) in accums, f"DPAS with {a_dtype} inputs accumulates in {' or '.join(accums)}, got {accum_dtype}"
         assert warp_row_tiles % self.M_DIM == 0 and warp_col_tiles % self.N_DIM == 0
         assert chunk % k_dim == 0
 

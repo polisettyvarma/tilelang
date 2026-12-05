@@ -4,9 +4,10 @@
  *
  * "xpu.dpas" runs the GEMM on the XMX engines through 8x16x16 DPAS tiles
  * (tl::dpas_m8n16k16, and tl::dpas_m8n16k32 for int8). It needs fp16/bf16
- * operands with an fp32 fragment accumulator, or int8 with int32, each operand
- * in global memory, shared memory or (untransposed) registers. Everything else
- * uses scalar FMA on the vector engines ("xpu.fma").
+ * operands with an fp32 (or same-type) fragment accumulator, or int8 with
+ * int32, each operand in global memory, shared memory or (untransposed)
+ * registers. Everything else uses scalar FMA on the vector engines
+ * ("xpu.fma").
  */
 
 #include "xpu/op/gemm.h"
@@ -41,15 +42,16 @@ int NumSubGroups(int block_size, Target target) {
 }
 
 bool CanUseDpas(const GemmNode &op, int block_size, Target target) {
-  // fp16/bf16 accumulate in fp32 with K = 16 per instruction; int8 in int32
-  // with K = 32 (tl::dpas_m8n16k16 / tl::dpas_m8n16k32).
+  // fp16/bf16 accumulate in fp32, or in the input type, with K = 16 per
+  // instruction; int8 in int32 with K = 32 (tl::dpas_m8n16k16 /
+  // tl::dpas_m8n16k32).
   const DataType in = op.a_->dtype;
   if (in != op.b_->dtype || op.kPack_ != 1) {
     return false;
   }
   int k_dim = 0;
   if ((in == DataType::Float(16) || in == DataType::BFloat(16)) &&
-      op.c_->dtype == DataType::Float(32)) {
+      (op.c_->dtype == DataType::Float(32) || op.c_->dtype == in)) {
     k_dim = kDpasK;
   } else if (in == DataType::Int(8) && op.c_->dtype == DataType::Int(32)) {
     k_dim = kDpasKInt8;

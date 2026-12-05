@@ -1,15 +1,16 @@
 // DPAS (XMX) matrix multiply-accumulate for TileLang's Intel XPU backend.
 //
 // One call computes C[8x16] += A[8x16] * B[16x16] for one sub-group of 16
-// lanes, with 16-bit inputs (fp16 or bf16) and fp32 accumulation. It lowers to
-// __spirv_SubgroupMatrixMultiplyAccumulateINTEL, which needs
+// lanes, with 16-bit inputs (fp16 or bf16) and an fp32 accumulator, or an
+// accumulator of the input type (fp16 += fp16 * fp16, bf16 += bf16 * bf16).
+// It lowers to __spirv_SubgroupMatrixMultiplyAccumulateINTEL, which needs
 // +SPV_INTEL_subgroup_matrix_multiply_accumulate (passed by
 // tilelang/contrib/icpx.py).
 //
 // Fragment layout (Xe2, sub-group size 16), for lane l:
 //   a[m] = A[m][l]   m = 0..7   (8 x 16-bit)
 //   b[k] = B[k][l]   k = 0..15  (16 x 16-bit)
-//   c[m] = C[m][l]   m = 0..7   (8 x fp32)
+//   c[m] = C[m][l]   m = 0..7   (8 x fp32, or 8 x the 16-bit input type)
 // The hardware wants B in VNNI form, two consecutive k per 32-bit word with
 // the even k in the low half. On a little-endian device that is exactly b[]
 // reinterpreted as eight 32-bit words, so no shuffling is needed.
@@ -22,6 +23,11 @@ extern SYCL_EXTERNAL float8 __spirv_SubgroupMatrixMultiplyAccumulateINTEL(
     int32_t, short8, int8, float8, int32_t) noexcept;
 extern SYCL_EXTERNAL int8 __spirv_SubgroupMatrixMultiplyAccumulateINTEL(
     int32_t, short8, int8, int8, int32_t) noexcept;
+extern SYCL_EXTERNAL half8 __spirv_SubgroupMatrixMultiplyAccumulateINTEL(
+    int32_t, short8, int8, half8, int32_t) noexcept;
+// bf16 accumulators travel as their raw bits (as in OpenCL's builtins).
+extern SYCL_EXTERNAL short8 __spirv_SubgroupMatrixMultiplyAccumulateINTEL(
+    int32_t, short8, int8, short8, int32_t) noexcept;
 
 namespace tl {
 namespace detail {
@@ -29,6 +35,8 @@ namespace detail {
 // Matrix operand flags of SPV_INTEL_subgroup_matrix_multiply_accumulate.
 constexpr int32_t kDpasMatrixASigned = 0x1;
 constexpr int32_t kDpasMatrixBSigned = 0x2;
+constexpr int32_t kDpasMatrixCBf16 = 0x4;
+constexpr int32_t kDpasMatrixResultBf16 = 0x8;
 constexpr int32_t kDpasMatrixAInt8 = 0x10;
 constexpr int32_t kDpasMatrixBInt8 = 0x20;
 constexpr int32_t kDpasMatrixAFp16 = 0x400;
@@ -48,26 +56,45 @@ template <typename T> constexpr int32_t dpas_operand_flags() {
 
 } // namespace detail
 
-// c[0..7] += A * B for one 8x16x16 tile; see the layout above.
-template <typename T>
-TL_DEVICE void dpas_m8n16k16(float *c, const T *a, const T *b) {
+// c[0..7] += A * B for one 8x16x16 tile; see the layout above. TC is float,
+// or T itself for a 16-bit accumulator. Operands move with memcpy, never by
+// element: icpx miscompiles element access of a _Float16 vector returned by
+// the builtin (every element reads as element 0).
+template <typename T, typename TC>
+TL_DEVICE void dpas_m8n16k16(TC *c, const T *a, const T *b) {
   static_assert(sizeof(T) == 2, "DPAS inputs are 16-bit");
+  static_assert(std::is_same_v<TC, float> || std::is_same_v<TC, T>,
+                "DPAS accumulates fp16/bf16 in fp32 or in the input type");
   short8 va;
   int8 vb;
-  float8 vc;
   __builtin_memcpy(&va, a, sizeof(va));
   __builtin_memcpy(&vb, b, sizeof(vb));
-  __builtin_memcpy(&vc, c, sizeof(vc));
-  vc = __spirv_SubgroupMatrixMultiplyAccumulateINTEL(
-      16, va, vb, vc, detail::dpas_operand_flags<T>());
-  __builtin_memcpy(c, &vc, sizeof(vc));
+  constexpr int32_t flags = detail::dpas_operand_flags<T>();
+  if constexpr (std::is_same_v<TC, float>) {
+    float8 vc;
+    __builtin_memcpy(&vc, c, sizeof(vc));
+    vc = __spirv_SubgroupMatrixMultiplyAccumulateINTEL(16, va, vb, vc, flags);
+    __builtin_memcpy(c, &vc, sizeof(vc));
+  } else if constexpr (std::is_same_v<T, half_t>) {
+    half8 vc;
+    __builtin_memcpy(&vc, c, sizeof(vc));
+    vc = __spirv_SubgroupMatrixMultiplyAccumulateINTEL(16, va, vb, vc, flags);
+    __builtin_memcpy(c, &vc, sizeof(vc));
+  } else {
+    short8 vc;
+    __builtin_memcpy(&vc, c, sizeof(vc));
+    vc = __spirv_SubgroupMatrixMultiplyAccumulateINTEL(
+        16, va, vb, vc,
+        flags | detail::kDpasMatrixCBf16 | detail::kDpasMatrixResultBf16);
+    __builtin_memcpy(c, &vc, sizeof(vc));
+  }
 }
 
 // Same, with element offsets into per-thread arrays. The GEMM emitter uses
 // this form: it passes each fragment's base pointer unchanged, because
 // layout lowering rewrites pointer offsets into fragment buffers.
-template <typename T>
-TL_DEVICE void dpas_m8n16k16(float *c, int c_offset, const T *a, int a_offset,
+template <typename T, typename TC>
+TL_DEVICE void dpas_m8n16k16(TC *c, int c_offset, const T *a, int a_offset,
                              const T *b, int b_offset) {
   dpas_m8n16k16(c + c_offset, a + a_offset, b + b_offset);
 }
