@@ -1007,7 +1007,7 @@ Differences from the plan above:
 
 Measured on one B60: vector add 64M fp32 at 396 GB/s (torch: 398). Small-kernel launch takes 9.1 µs (torch: 7.9). The FMA GEMM runs 2048³ fp16 at 1.9 TFLOPS (torch XMX: 77.5), which is the gap Phase 2 has to close.
 
-Not done yet: XPU support in `tilelang.profiler` / `utils.device` / autotuner / carver, `T.use_swizzle`, the `LowerThreadAllreduce` warp-shuffle path (it falls back to shared memory), and the bf16 vector math fast path.
+Not done yet: XPU support in the carver (profiler, `utils.device` and autotuner: 9.3), `T.use_swizzle`, the `LowerThreadAllreduce` warp-shuffle path (it falls back to shared memory), and the bf16 vector math fast path.
 
 ### 9.2 Phase 2 status (BMG, done 2026-12-05)
 
@@ -1020,7 +1020,11 @@ Not done yet: XPU support in `tilelang.profiler` / `utils.device` / autotuner / 
 
 Measured at 2048³ on one B60, same harness for both. fp16 (torch/oneDNN: 40 TFLOPS): 128x256x32 tile, 256 threads: 24.6 TFLOPS (62%); 128x128x32, 256 threads: 20.1; 64x64x32, 128 threads: 12.9. Before DPAS, the FMA GEMM ran at 1.9. int8 (torch `_int_mm`: 67.6 TOPS): 128x256x64, 256 threads: 25.2 TOPS (37%); its operands are loaded from shared memory one byte per lane, which Phase 3's 2D block loads replace.
 
-Left for Phase 3: 2D block loads and prefetch, shared-memory swizzles, transposed register operands, and tile tuning. Profiler and autotuner support comes first, as a separate step.
+Left for Phase 3: 2D block loads and prefetch, shared-memory swizzles, transposed register operands, and tile tuning.
+
+### 9.3 Profiling and autotuning (2026-12-05)
+
+`tilelang.utils.device` reports XPU (`IS_XPU`, `torch.xpu.Event`, synchronization), and its current device is `torch.device("xpu", i)`, so generated inputs land on the XPU. `Profiler.do_bench` accepts XPU devices with the `"event"` and `"wall"` backends; `"cupti"` and `"cudagraph"` stay CUDA-only and raise a clear error. The autotuner binds its compile and benchmark worker threads to the caller's XPU device, as it does for CUDA. Multi-GPU benchmarking stays CUDA-only and falls back to one device. The carver's architecture model for XPU (DPAS tile shapes, sub-group layout) is part of Phase 3's tile tuning.
 
 ---
 

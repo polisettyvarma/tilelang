@@ -26,7 +26,7 @@ def _synchronize_tensor_devices(*values: Any) -> None:
     def collect(value: Any) -> None:
         if isinstance(value, torch.Tensor):
             device = value.device
-            if device.type in ("cuda", "mps", "npu") and device not in devices:
+            if device.type in ("cuda", "mps", "npu", "xpu") and device not in devices:
                 devices.append(device)
         elif isinstance(value, (list, tuple)):
             for item in value:
@@ -272,8 +272,8 @@ class Profiler:
             dynamic_symbolic_constraints: Optional dict mapping dynamic symbolic variable
                 names to concrete int values. Use this when benchmarking kernels with
                 dynamic shapes, e.g., {"m": 2048, "n": 1024}
-            device: Optional device to benchmark on. MPS and NPU support "event" and
-                "wall"; CPU requires "wall". Asynchronous wall timing needs
+            device: Optional device to benchmark on. MPS, NPU, and XPU support "event"
+                and "wall"; CPU requires "wall". Asynchronous wall timing needs
                 an explicit device.
 
         Returns:
@@ -308,6 +308,9 @@ class Profiler:
 
         if device is not None and not isinstance(device, int) and torch.device(device).type == "npu":
             with torch.npu.device(device):
+                return run_bench()
+        if device is not None and not isinstance(device, int) and torch.device(device).type == "xpu":
+            with torch.xpu.device(device):
                 return run_bench()
         if device is None or (not isinstance(device, int) and torch.device(device).type != "cuda"):
             return run_bench()

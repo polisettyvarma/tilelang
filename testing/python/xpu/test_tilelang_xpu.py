@@ -355,6 +355,44 @@ def test_xpu_dpas_tile(dtype, tdtype):
 
 
 @tilelang.testing.requires_xpu
+@pytest.mark.parametrize("backend", ["event", "wall"])
+def test_xpu_profiler(backend):
+    M = N = K = 256
+    kernel = tilelang.compile(_gemm(M, N, K, 64, 64, 32, T.float16), target="xpu", out_idx=[2])
+    profiler = kernel.get_profiler()
+    # Generated inputs must be XPU tensors, or the launch rejects them.
+    profiler.assert_allclose(lambda a, b: a.float() @ b.float(), atol=1e-2, rtol=1e-2)
+    latency = profiler.do_bench(backend=backend, warmup=5, rep=10, device=torch.device("xpu", torch.xpu.current_device()))
+    assert 0 < latency < 1000
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_profiler_rejects_cuda_only_backends():
+    kernel = tilelang.compile(_vadd(1024), target="xpu", out_idx=[2])
+    with pytest.raises(ValueError, match='use "event" or "wall" for XPU'):
+        kernel.get_profiler().do_bench(backend="cudagraph", device=torch.device("xpu", 0))
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_autotune():
+    from tilelang.autotuner import autotune
+
+    M = N = K = 512
+
+    @autotune(configs=[{"BM": 64, "BN": 64}, {"BM": 128, "BN": 128}], warmup=3, rep=5)
+    @tilelang.jit(out_idx=[2], target="xpu")
+    def tuned(BM=64, BN=64):
+        return _gemm(M, N, K, BM, BN, 32, T.float16, threads=128)
+
+    result = tuned()  # the best JITKernel, with .config and .latency
+    assert result.config in ({"BM": 64, "BN": 64}, {"BM": 128, "BN": 128})
+    assert result.latency > 0
+    a = torch.randn(M, K, device="xpu", dtype=torch.float16)
+    b = torch.randn(K, N, device="xpu", dtype=torch.float16)
+    torch.testing.assert_close(result(a, b), a.float() @ b.float(), atol=1e-2, rtol=1e-2)
+
+
+@tilelang.testing.requires_xpu
 def test_xpu_uses_current_stream_and_device():
     N = 1 << 16
     kernel = tilelang.compile(_vadd(N), target="xpu", out_idx=[2])

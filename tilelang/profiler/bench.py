@@ -11,7 +11,7 @@ from typing import Literal
 
 import torch
 
-from tilelang.utils.device import IS_CUDA, IS_NPU, Event, device_synchronize
+from tilelang.utils.device import IS_CUDA, IS_NPU, IS_XPU, Event, device_synchronize
 
 from .torch_bench import (
     _CACHE_FLUSH_ID as _CACHE_FLUSH_ID,
@@ -26,7 +26,7 @@ from .wall import bench_with_wall
 
 logger = logging.getLogger(__name__)
 
-device = "cuda" if IS_CUDA else "npu" if IS_NPU else "mps:0"
+device = "cuda" if IS_CUDA else "npu" if IS_NPU else "xpu" if IS_XPU else "mps:0"
 
 
 def do_bench(
@@ -52,7 +52,7 @@ def do_bench(
 
     Wall timing measures host elapsed time without cache flushing. With no
     device or a CPU device, the callable is assumed to be synchronous. An
-    explicit CUDA/HIP, MPS, or NPU device enables synchronization before and after
+    explicit CUDA/HIP, MPS, NPU, or XPU device enables synchronization before and after
     each wall-clock sample, including launch and synchronization overhead.
 
     Args:
@@ -66,8 +66,8 @@ def do_bench(
         return_mode: Result aggregation method - "mean", "median", "min", or "max"
         device: Optional device to benchmark on. CUDA/HIP events, streams,
             cache buffers, and synchronization are scoped to that device.
-            Event timing also accepts MPS and NPU; wall timing accepts CPU, MPS, and NPU.
-            Integer device indices select CUDA/HIP; use an NPU device object for NPU selection.
+            Event timing also accepts MPS, NPU, and XPU; wall timing accepts CPU, MPS, NPU, and XPU.
+            Integer device indices select CUDA/HIP; use an NPU or XPU device object for those.
         cache_size: GPU L2 cache flush buffer size in MB (default: 256); ignored by "wall" and NPU timing
 
     Returns:
@@ -91,9 +91,11 @@ def do_bench(
                 device_context = torch.cuda.device(resolved_device)
             elif resolved_device.type == "npu":
                 device_context = torch.npu.device(resolved_device)
+            elif resolved_device.type == "xpu":
+                device_context = torch.xpu.device(resolved_device)
             elif resolved_device.type not in ("cpu", "mps"):
-                raise ValueError(f"Wall timing supports CPU, CUDA/HIP, MPS, or NPU devices, got {resolved_device}")
-            if resolved_device.type in ("cuda", "mps", "npu"):
+                raise ValueError(f"Wall timing supports CPU, CUDA/HIP, MPS, NPU, or XPU devices, got {resolved_device}")
+            if resolved_device.type in ("cuda", "mps", "npu", "xpu"):
                 synchronize = partial(device_synchronize, resolved_device)
 
         with device_context:
@@ -120,12 +122,17 @@ def do_bench(
 
     assert return_mode in ["min", "max", "mean", "median"], f"Invalid return_mode: {return_mode}"
 
-    if device is not None and not isinstance(device, int) and torch.device(device).type in ("mps", "npu"):
+    if device is not None and not isinstance(device, int) and torch.device(device).type in ("mps", "npu", "xpu"):
         device_idx = torch.device(device)
     else:
         device_idx = _normalize_cuda_device(device)
-    if isinstance(device_idx, int) or (isinstance(device_idx, torch.device) and device_idx.type == "npu"):
-        device_context = torch.cuda.device(device_idx) if isinstance(device_idx, int) else torch.npu.device(device_idx)
+    if isinstance(device_idx, int) or (isinstance(device_idx, torch.device) and device_idx.type in ("npu", "xpu")):
+        if isinstance(device_idx, int):
+            device_context = torch.cuda.device(device_idx)
+        elif device_idx.type == "npu":
+            device_context = torch.npu.device(device_idx)
+        else:
+            device_context = torch.xpu.device(device_idx)
         with device_context:
             return _do_bench_impl(
                 fn,
@@ -198,6 +205,8 @@ def _do_bench_impl(
             raise ValueError(f'{backend} timing requires CUDA/HIP; use "event" or "wall" for MPS')
         if cache_device_type == "npu":
             raise ValueError(f'{backend} timing requires CUDA/HIP; use "event", "msprof", or "wall" for NPU')
+        if cache_device_type == "xpu":
+            raise ValueError(f'{backend} timing requires CUDA/HIP; use "event" or "wall" for XPU')
 
     # Initial function call and synchronization
     fn()

@@ -23,12 +23,21 @@ except Exception as e:
     print(f"An unexpected error occurred while checking MPS availability: {e}")
 
 
+IS_XPU = False
+try:
+    IS_XPU = hasattr(torch, "xpu") and torch.xpu.is_available()
+except Exception as e:
+    print(f"An unexpected error occurred while checking XPU availability: {e}")
+
+
 if IS_CUDA:
     Event = torch.cuda.Event
 elif IS_NPU:
     Event = torch.npu.Event
 elif IS_MPS:
     Event = torch.mps.Event
+elif IS_XPU:
+    Event = torch.xpu.Event
 else:
     Event = None
 
@@ -41,6 +50,9 @@ def get_current_device():
         device = torch.npu.current_device()
     elif IS_MPS:
         device = "mps:0"
+    elif IS_XPU:
+        # A bare index would mean a CUDA device to torch, so name the type.
+        device = torch.device("xpu", torch.xpu.current_device())
 
     return device
 
@@ -84,7 +96,7 @@ def get_max_dynamic_shared_memory(device: int | torch.device | None = None) -> i
 
 
 def device_synchronize(device: int | torch.device | None = None) -> None:
-    """Synchronize CUDA/HIP, MPS, or NPU, preferring CUDA when no device is given."""
+    """Synchronize CUDA/HIP, MPS, NPU, or XPU, preferring CUDA when no device is given."""
     if device is None:
         if IS_CUDA:
             torch.cuda.synchronize()
@@ -92,6 +104,8 @@ def device_synchronize(device: int | torch.device | None = None) -> None:
             torch.npu.synchronize()
         elif IS_MPS:
             torch.mps.synchronize()
+        elif IS_XPU:
+            torch.xpu.synchronize()
         else:
             raise RuntimeError("No device is available")
         return
@@ -103,8 +117,10 @@ def device_synchronize(device: int | torch.device | None = None) -> None:
         torch.npu.synchronize(device)
     elif device_type == "mps":
         torch.mps.synchronize()
+    elif device_type == "xpu":
+        torch.xpu.synchronize(device)
     else:
-        raise ValueError(f"device_synchronize only supports CUDA/HIP, MPS, or NPU devices, got {device}")
+        raise ValueError(f"device_synchronize only supports CUDA/HIP, MPS, NPU, or XPU devices, got {device}")
 
 
 def get_available_cpu_count() -> int:
