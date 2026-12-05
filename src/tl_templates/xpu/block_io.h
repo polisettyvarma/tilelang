@@ -104,4 +104,18 @@ TL_DEVICE void block_prefetch_2d(const void *base, int width_bytes, int height,
                                        height, pitch_bytes, int2{x, y});
 }
 
+// Element (y, x) of a row-major surface with `pitch` elements per row, or
+// zero if row y is outside [0, height): the per-element fallback of a block
+// load, with the same zero fill. The load reads the row clamped into the
+// surface, so it is unconditional and IGC can still merge a row's loads; a
+// conditional load per element spilled 14 KB in attention. 32-bit
+// arithmetic: the caller checks that height * pitch fits.
+template <typename T>
+TL_DEVICE T load_guarded(const T *base, int pitch, int height, int y, int x) {
+  const int row = y < 0 ? 0 : (y < height ? y : height - 1);
+  const T value = base[row * pitch + x];
+  return static_cast<unsigned>(y) < static_cast<unsigned>(height) ? value
+                                                                  : T(0);
+}
+
 } // namespace tl

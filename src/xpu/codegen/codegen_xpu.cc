@@ -10,6 +10,7 @@
 #include <tvm/runtime/logging.h>
 #include <tvm/tirx/builtin.h>
 #include <tvm/tirx/op.h>
+#include <tvm/tirx/stmt_functor.h>
 
 #include <cmath>
 #include <cstdint>
@@ -463,6 +464,63 @@ void CodeGenTileLangXPU::VisitExpr_(const MinNode *op, std::ostream &os) {
 
 void CodeGenTileLangXPU::VisitExpr_(const MaxNode *op, std::ostream &os) {
   PrintMinMax(op->a, op->b, op->dtype, "max", os);
+}
+
+namespace {
+
+// Whether evaluating `expr` cannot fault and is cheap: variables,
+// constants, arithmetic, comparisons and bitwise built-ins, with division
+// only by nonzero constants. No loads, no other calls.
+bool IsCheapAndSafe(const PrimExpr &expr) {
+  bool ok = true;
+  PostOrderVisit(expr, [&](const ffi::ObjectRef &node) {
+    if (!ok) {
+      return;
+    }
+    if (node.as<BufferLoadNode>() || node.as<LetNode>() ||
+        node.as<ProducerLoadNode>()) {
+      ok = false;
+    } else if (const auto *call = node.as<CallNode>()) {
+      ok = call->op.same_as(builtin::shift_left()) ||
+           call->op.same_as(builtin::shift_right()) ||
+           call->op.same_as(builtin::bitwise_and()) ||
+           call->op.same_as(builtin::bitwise_or()) ||
+           call->op.same_as(builtin::bitwise_xor()) ||
+           call->op.same_as(builtin::bitwise_not());
+    } else if (const auto *div = node.as<DivNode>()) {
+      ok = is_const_int(div->b) && !is_zero(div->b);
+    } else if (const auto *mod = node.as<ModNode>()) {
+      ok = is_const_int(mod->b) && !is_zero(mod->b);
+    } else if (const auto *fdiv = node.as<FloorDivNode>()) {
+      ok = is_const_int(fdiv->b) && !is_zero(fdiv->b);
+    } else if (const auto *fmod = node.as<FloorModNode>()) {
+      ok = is_const_int(fmod->b) && !is_zero(fmod->b);
+    }
+  });
+  return ok;
+}
+
+} // namespace
+
+// Scalar && and || short-circuit: the right operand becomes conditional
+// control flow, which IGC does not turn back into predication. When both
+// operands are cheap and cannot fault, evaluate both (& and |): varlen
+// attention's per-element mask (row out of range || column out of range)
+// ran at 25 instead of 35 TFLOPS on BMG.
+void CodeGenTileLangXPU::VisitExpr_(const AndNode *op, std::ostream &os) {
+  if (op->dtype.is_scalar() && IsCheapAndSafe(op->a) && IsCheapAndSafe(op->b)) {
+    os << "(" << PrintExpr(op->a) << " & " << PrintExpr(op->b) << ")";
+    return;
+  }
+  CodeGenC::VisitExpr_(op, os);
+}
+
+void CodeGenTileLangXPU::VisitExpr_(const OrNode *op, std::ostream &os) {
+  if (op->dtype.is_scalar() && IsCheapAndSafe(op->a) && IsCheapAndSafe(op->b)) {
+    os << "(" << PrintExpr(op->a) << " | " << PrintExpr(op->b) << ")";
+    return;
+  }
+  CodeGenC::VisitExpr_(op, os);
 }
 
 void CodeGenTileLangXPU::VisitExpr_(const SelectNode *op, std::ostream &os) {

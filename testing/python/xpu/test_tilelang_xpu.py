@@ -433,16 +433,16 @@ def test_xpu_gemm_global_operands_pass():
     "case,a_global,b_global",
     [
         ("int8_trans_A", False, True),  # int8 A^T cannot use block loads: keeps its shared buffer
-        ("partial_M", False, True),  # 200 rows: A tiles are not provably in bounds
+        ("partial_N", True, False),  # 200 columns: B tiles leave the tensor along its columns
         ("fp32", False, False),  # FMA GEMM
     ],
 )
 def test_xpu_gemm_global_operands_pass_declines(case, a_global, b_global):
     kw = {"int8_trans_A": {"trans_A": True, "accum": T.int32}}.get(case, {})
-    M = 200 if case == "partial_M" else 256
+    N = 200 if case == "partial_N" else 256
     dtype = {"fp32": T.float32, "int8_trans_A": T.int8}.get(case, T.float16)
     BK = 64 if dtype == T.int8 else 32
-    src = _lower_source(_gemm(M, 256, 256, 64, 64, BK, dtype, **kw), GLOBAL_OPERANDS)
+    src = _lower_source(_gemm(256, N, 256, 64, 64, BK, dtype, **kw), GLOBAL_OPERANDS)
     assert ("block_load_2d<" in src) == a_global
     assert ("block_load_2d_vnni<" in src) == b_global
     assert "group_local_memory" in src
@@ -828,6 +828,75 @@ def test_xpu_output_only_kernel_allocates_on_xpu():
     out = kernel()
     assert out.device.type == "xpu"
     torch.testing.assert_close(out, torch.full((N,), 2.0, device="xpu"))
+
+
+def _offset_scores(S=256, D=64, BM=64, BN=32):
+    """Out = Q[start + rows] @ K^T with the row offset read from memory, as in
+    varlen attention: the last Q tile reaches past the tensor, and T.copy
+    reads those rows as zero."""
+
+    @T.prim_func
+    def main(
+        Q: T.Tensor((S, D), T.float16), K: T.Tensor((S, D), T.float16), Start: T.Tensor((1,), T.int32), Out: T.Tensor((S, S), T.float32)
+    ):
+        with T.Kernel(S // BM, threads=128) as bx:
+            Q_shared = T.alloc_shared((BM, D), T.float16)
+            K_shared = T.alloc_shared((BN, D), T.float16)
+            acc = T.alloc_fragment((BM, BN), T.float32)
+            start = Start[0]
+            T.copy(Q[start + bx * BM : start + bx * BM + BM, :], Q_shared)
+            for n in T.serial(S // BN):
+                T.copy(K[n * BN : (n + 1) * BN, :], K_shared)
+                T.gemm(Q_shared, K_shared, acc, transpose_B=True, clear_accum=True)
+                T.copy(acc, Out[bx * BM : (bx + 1) * BM, n * BN : (n + 1) * BN])
+
+    return main
+
+
+def test_xpu_gemm_global_operands_pass_unbounded_rows():
+    # Q's tile start is unknown, so its rows may leave the tensor: still
+    # rewritten (block loads read such rows as zero), and the per-element
+    # fallback guards them. K's tile is in bounds and unguarded.
+    src = _lower_source(_offset_scores(), GLOBAL_OPERANDS)
+    assert "group_local_memory" not in src
+    assert "tl::block_load_2d<2, 16, 16, 1>(A_local" in src
+    assert "tl::load_guarded(Q, 64, 256," in src
+    assert "tl::load_guarded(K" not in src
+    # Likewise a GEMM whose last row tile is partial (M = 200).
+    src = _lower_source(_gemm(200, 256, 256, 64, 64, 32, T.float16), GLOBAL_OPERANDS)
+    assert "tl::block_load_2d<" in src and "tl::load_guarded(A, 256, 200," in src
+
+
+def test_xpu_short_circuit_codegen():
+    # && and || evaluate both sides when both are cheap and cannot fault, so
+    # IGC predicates instead of branching; a load keeps the short circuit.
+    N = 1024
+
+    @T.prim_func
+    def main(A: T.Tensor((N,), T.float32), B: T.Tensor((N,), T.float32), C: T.Tensor((N,), T.float32), n: T.int32, m: T.int32):
+        with T.Kernel(N // 256, threads=256) as bx:
+            for i in T.Parallel(256):
+                B[bx * 256 + i] = T.if_then_else(bx * 256 + i >= n or bx * 256 + i < m, 0.0, A[bx * 256 + i])
+                C[bx * 256 + i] = T.if_then_else(bx * 256 + i < n and A[bx * 256 + i] > 0, 1.0, 0.0)
+
+    src = _lower_source(main)
+    assert re.search(r"\(n <= [^;]*\) \| \(", src)
+    assert re.search(r"< n\) && \(0\.0+e\+00f < A\[", src)
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("skew", [0, 1])
+def test_xpu_gemm_global_operands_pass_unbounded_rows_runs(skew):
+    # skew = 1 misaligns Q, so the per-element fallback runs.
+    S, D = 256, 64
+    kernel = tilelang.compile(_offset_scores(S, D), target="xpu", out_idx=[3], pass_configs=GLOBAL_OPERANDS)
+    q = (torch.randn(S * D + skew, dtype=torch.float16, device="xpu"))[skew:].view(S, D)
+    k = torch.randn(S, D, dtype=torch.float16, device="xpu")
+    for start in (0, 40):
+        rows = torch.zeros(S, D, dtype=torch.float32, device="xpu")
+        rows[: S - start] = q[start:].float()
+        out = kernel(q, k, torch.tensor([start], dtype=torch.int32, device="xpu"))
+        torch.testing.assert_close(out, rows @ k.float().t(), atol=1e-2, rtol=1e-2)
 
 
 def _convert(src_dtype, dst_dtype, N=1 << 16):

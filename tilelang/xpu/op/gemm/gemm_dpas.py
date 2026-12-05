@@ -74,6 +74,12 @@ class GemmXPUDpas(GemmBase):
             if not in_regs and not is_shared(buf) and buf.scope() != "global":
                 raise ValueError(f"xpu.dpas needs {name} in global memory, shared memory or registers, got {buf.scope()}")
         emitter = self._make_emitter(target, thread_bounds.extent, thread_var=thread_var)
+        # GemmGlobalOperands marks operands whose tile may reach past the
+        # tensor's rows (varlen attention): their per-element fallback must
+        # read those rows as zero, as block loads and T.copy do.
+        annotations = getattr(self.gemm_node, "annotations", None) or {}
+        emitter.zero_fill_rows_a = bool(annotations.get("xpu_unbounded_rows_a", False))
+        emitter.zero_fill_rows_b = bool(annotations.get("xpu_unbounded_rows_b", False))
         A_region, B_region, C_region = self.ARegion, self.BRegion, self.CRegion
         A_buf, B_buf, C_buf = A_region.buffer, B_region.buffer, C_region.buffer
         assert is_full_region(C_region), "Fragment output C must be a full region"

@@ -156,14 +156,40 @@ class DpasIntrinEmitter:
             return None
         return spanned[0] if spanned else ndim - 2
 
+    # Set by the GEMM lowering for operands the global-operand pass marked as
+    # possibly reaching past the tensor's rows.
+    zero_fill_rows_a = False
+    zero_fill_rows_b = False
+
     @classmethod
-    def _tile_index(cls, region: BufferRegion, row: PrimExpr, col: PrimExpr) -> tuple:
-        """Buffer indices of element (row, col) of the tile ``region`` selects."""
+    def _tile_element(cls, region: BufferRegion, row: PrimExpr, col: PrimExpr, zero_fill_rows: bool = False) -> PrimExpr:
+        """Element (row, col) of the tile ``region`` selects.
+
+        With ``zero_fill_rows`` (a global operand the global-operand pass
+        could not prove inside the tensor, such as varlen attention's last
+        tile of a sequence), a row outside the tensor reads as zero, as with
+        T.copy and 2D block loads.
+        """
+        buf = region.buffer
         index = [r.min for r in region.region]
         row_dim = cls._row_dim(region)
         index[row_dim] = index[row_dim] + row
         index[-1] = index[-1] + col
-        return tuple(index)
+        if not zero_fill_rows or buf.scope() != "global":
+            return buf[tuple(index)]
+        r, height = index[row_dim], buf.shape[row_dim]
+        in_bounds = tirx.And(r >= 0, r < height)
+        # tl::load_guarded checks the row and addresses the element in
+        # 32-bit arithmetic from the surface's base pointer. Indexing the
+        # buffer instead, an unbounded row (varlen's cu_seqlens offset) makes
+        # the index legalizer widen every address to 64 bits: 14 KB of spill
+        # in varlen attention's fallback, and a slower hot path beside it.
+        surface = cls._block_io_surface(region)
+        if surface is not None:
+            esize, _, rows, pitch, base = surface
+            if rows * (pitch // esize) < 1 << 31:
+                return tirx.call_extern(buf.dtype, "tl::load_guarded", base, pitch // esize, rows, r, index[-1])
+        return tirx.if_then_else(in_bounds, buf[tuple(index)], tirx.const(0, buf.dtype))
 
     @classmethod
     def _block_io_surface(cls, region: BufferRegion):
@@ -254,15 +280,14 @@ class DpasIntrinEmitter:
         warp_row_tiles, micro_k = self.warp_row_tiles, self.micro_size_k
         transposed = self.a_transposed
         region = self._legalize_to_buffer_region(A_shared)
-        buf = region.buffer
         row_dim = self._row_dim(region)
         base0, base1 = region.region[row_dim].min, region.region[-1].min
         thread_binding = self.get_thread_binding()
 
         def element(row, col):
             if transposed:
-                return buf[self._tile_index(region, col, row)]
-            return buf[self._tile_index(region, row, col)]
+                return self._tile_element(region, col, row, self.zero_fill_rows_a)
+            return self._tile_element(region, row, col, self.zero_fill_rows_a)
 
         mode = self._block_io_mode(region, transposed, "A") if block_io else None
         if mode is not None:
@@ -404,15 +429,14 @@ class DpasIntrinEmitter:
         warp_col_tiles, n_dim, micro_k = self.warp_col_tiles, self.N_DIM, self.micro_size_k
         transposed = self.b_transposed
         region = self._legalize_to_buffer_region(B_shared)
-        buf = region.buffer
         row_dim = self._row_dim(region)
         base0, base1 = region.region[row_dim].min, region.region[-1].min
         thread_binding = self.get_thread_binding()
 
         def element(row, col):
             if transposed:
-                return buf[self._tile_index(region, col, row)]
-            return buf[self._tile_index(region, row, col)]
+                return self._tile_element(region, col, row, self.zero_fill_rows_b)
+            return self._tile_element(region, row, col, self.zero_fill_rows_b)
 
         mode = self._block_io_mode(region, transposed, "B") if block_io else None
         if mode is not None:
