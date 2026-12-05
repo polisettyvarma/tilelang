@@ -1100,6 +1100,18 @@ At 4096³ with a 256x256 tile and 512 threads, against torch on the same layout:
 
 Transposed A trails plain A (62 vs 77 TFLOPS), because each transposed load reads 16 rows × 32 B, half of what a plain A load reads. That is a candidate for tile tuning.
 
+**Epilogue (C → global), measured; no block store.** Each lane of the DPAS accumulator owns one column of an 8x16 tile, so `T.copy(C_local, C)` writes 16 lanes × the element size per row. For fp32 that is a full 64 B line, and the write runs at memory bandwidth (about 485 GB/s). For fp16/bf16 output it is 32 B, half a line, and runs at half bandwidth. With K = 128 at 4096², the fp16 epilogue takes 151 µs of a 223 µs kernel, against torch's 104 µs for the whole GEMM. A microbenchmark of writing a 4096² fp16 matrix from the DPAS layout on the B60 compared the options:
+
+| Store strategy | GB/s |
+| --- | --- |
+| per-element stores (today) | 206 |
+| 2D block store, 16 wide × 8 rows (matches the DPAS tile) | 218 |
+| 2D block store, 32 wide (full lines) after sub-group shuffles | 104 |
+| stage the tile in SLM, then contiguous 16 B stores | **436** |
+| reference: plain contiguous fp16 writes | 465 |
+
+A 32-wide 16-bit block store gives lane l columns 2l and 2l+1 (probed), not the two DPAS tiles' columns l and l + 16, so full lines need data to move across lanes. Shuffles cost more than they save. The fix is SLM staging, which kernels can already express as `T.copy(C_local, C_shared)` followed by `T.copy(C_shared, C[...])`. In the K = 128 GEMM this cuts the fp16 epilogue from 151 to 99 µs. It needs BM × BN × 2 bytes of SLM, which is 128 KB, all of BMG's, for a 256x256 tile. Doing it automatically is a candidate for a later opt-in pass. The XPU codegen now rejects kernels whose shared memory exceeds the target's `max_shared_memory_per_block` with a clear error. Previously, the driver only reported a module build failure at load time.
+
 **Later in Phase 3:** SLM swizzles for kernels that keep shared operands, the carver's XPU arch model and tile tuning, and a flash-attention example.
 
 ## 10. Risks & Open Questions

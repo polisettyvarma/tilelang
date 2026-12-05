@@ -75,6 +75,10 @@ private:
   // Distinct template id per shared allocation, so each one gets its own
   // __sycl_allocateLocalMemory call site.
   int slm_alloc_count_{0};
+  // Shared local memory allocated by the kernel being emitted, in bytes, and
+  // its name for diagnostics.
+  int64_t slm_bytes_{0};
+  std::string kernel_name_;
 };
 
 } // namespace codegen

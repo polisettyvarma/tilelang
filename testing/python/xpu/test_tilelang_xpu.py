@@ -189,6 +189,20 @@ def test_xpu_shared_memory_codegen():
 # ---------------------------------------------------------------------------
 
 
+def test_xpu_shared_memory_limit():
+    # 256 x 256 fp32 is 256 KB of SLM; BMG has 128 KB per work-group. The
+    # driver would only report a module build failure at load time.
+    @T.prim_func
+    def main(A: T.Tensor((256, 256), T.float32), B: T.Tensor((256, 256), T.float32)):
+        with T.Kernel(1, threads=256):
+            S = T.alloc_shared((256, 256), T.float32)
+            T.copy(A, S)
+            T.copy(S, B)
+
+    with pytest.raises(Exception, match=r"needs 262144 bytes of shared local memory, but the XPU target \(bmg\) provides 131072"):
+        _lower_source(main)
+
+
 @tilelang.testing.requires_xpu
 def test_xpu_vector_add():
     N = 1 << 20
