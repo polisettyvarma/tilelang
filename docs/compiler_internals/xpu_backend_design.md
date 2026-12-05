@@ -1118,7 +1118,7 @@ int8 loses 1–3% (repeated A/B runs), and every fp16/bf16 layout gains 6–23%.
 **Prefetch targets and B staging, revisited.** Two earlier choices were tuned while the per-load branches were still in place, and both were re-measured without them:
 
 - **Prefetch target and split.** The prefetch used to move one K step past the GEMM's own region, which assumes a loop over K. In attention that address lies past the end of the row, so K and V were never prefetched. The lowering now takes the variable of the nearest enclosing serial loop (LowerTileOp passes it to tile ops as `mbar_phase_expr`) and prefetches the operand region at `loop_var + distance`. A tiled GEMM gets its next K tile, attention gets its next K and V tiles, and an operand that does not depend on the loop (attention's Q) is not prefetched. The sub-groups that share an operand tile each prefetch a slice of its rows. Under `FullRow`, every sub-group shares B, and all of them prefetching the whole tile made attention 15% slower.
-- **B staging.** With 16-bit VNNI loads, staging every B tile of the K step before the DPAS is best again (attention P·V: 30 against 23 TFLOPS per load group; GEMMs do not care). With 8-bit VNNI loads, one tile per group, which also makes each load one tile wide, is best (int8 A·B 167 against 159 TOPS). Transposed loads keep the rule of one load per group, widened until it feeds two DPAS: with 8 rows per sub-group, staging every K tile first drops attention from 26.7 to 17.6 TFLOPS.
+- **B staging.** With 16-bit VNNI loads, staging every B tile of the K step before the DPAS is best again (attention P·V: 30 against 23 TFLOPS per load group; GEMMs do not care), as long as the slab and the accumulator fit in 128 of the 256 registers. Beyond that (16 rows per sub-group in attention: a 64-register V slab beside a 128-register accumulator), one load per group. With 8-bit VNNI loads, one tile per group, which also makes each load one tile wide, is best (int8 A·B 167 against 159 TOPS). Transposed loads keep the rule of one load per group, widened until it feeds two DPAS: with 8 rows per sub-group, staging every K tile first drops attention from 26.7 to 17.6 TFLOPS.
 
 Together, at 4096³ (256x256 tile, 512 threads, same run):
 
@@ -1156,7 +1156,14 @@ A 32-wide 16-bit block store gives lane l columns 2l and 2l+1 (probed), not the 
 | plus B staged in load-sized groups | 22.9 | 43% |
 | plus one alignment check per GEMM | 24.5 | 47% |
 | plus B staging re-tuned | 30.3 | 57% |
-| plus prefetch of the next K/V tiles, split across sub-groups | **33.2** | **63%** |
+| plus prefetch of the next K/V tiles, split across sub-groups | 33.2 | 63% |
+| plus one alignment check per kernel (below) | **38.6** | **73%** |
+
+*Alignment check per kernel.* The per-GEMM alignment branch keeps a per-element fallback loop next to each block-load loop. IGC allocates registers for both, so even though the fallback never runs it costs the hot loop: removing the fallbacks by hand took the 8-row attention kernel from 5.9 KB of spill to none. Two changes address it:
+- **Smaller fallback.** The fallback stages one B tile at a time, which alone removes the spill (34.8 TFLOPS).
+- **Kernel versioning.** The XPU pass `UnswitchBlockIOAlignment` (`src/xpu/transform/unswitch_block_io_alignment.cc`) runs after barrier insertion. When the kernel has two or more checked GEMMs, and every checked pointer is built from kernel parameters and work-group indices, it moves all the checks to the top of the kernel body and keeps two copies of the body: one where every check is true, one where every check is false (`ConvertSSA` then renames the second copy's locals). The condition is uniform over the work-group, so each copy's barriers stay uniform. Tilelang's own `LoopUnswitching` does not apply, since it skips loops with calls outside the condition. Attention reaches 37.7 TFLOPS, the same as with no fallback at all. With a single GEMM, versioning measured 3–8% slower (int8 A·B, fp16 Aᵀ·Bᵀ at 4096³), so those kernels keep their per-GEMM check.
+
+Rounding a misaligned base down to 64 bytes and widening the surface to match, as Intel's Triton backend does for some loads, would avoid the fallback entirely. That does not work here: the surface width must not exceed the pitch, and our rows are contiguous (width = pitch). Triton applies it only where the pitch has headroom.
 
 The best tile is block_M = 128, block_N = 64, 256 threads, with 8 rows per sub-group (`FullRow`).
 
@@ -1167,7 +1174,7 @@ The best tile is block_M = 128, block_N = 64, 256 threads, with 8 rows per sub-g
 - **Row statistics.** Each `[block_M]` fragment (row max, sum, scale and so on) holds every row of the sub-group in every lane, so 16 rows per sub-group cost 16 registers per array. sycl-tla's BMG configuration for D = 128 uses 16 sub-groups of 16 rows (Q tile 256, K/V tile 32). Here that shape spills about 5 KB per thread even with the 256-register file. Without the softmax it does not spill, but it is only 12% faster (28.4 TFLOPS), so a compact layout for row statistics (one row per lane) is worth at most that.
 - **Prefetch.** At the time, the prefetch missed K and V entirely (now fixed, above).
 - **Q in registers.** Loading the Q tile into registers once, as sycl-tla does, made no difference with the per-load branches, and costs 30% without them (hand-edited source, 30.3 → 21.4 TFLOPS), most likely from register pressure.
-- **Sub-group shape** (re-measured after the alignment change). With 8 rows per sub-group, all 16 sub-groups read the whole K tile, and Q·Kᵀ alone runs at 17.0 TFLOPS; with 16 rows per sub-group (128 threads) it runs at 35.5. The full kernel at 16 rows spills (15 KB per thread). Half of that goes away without the `acc_o *= scores_scale` rescale, where the replicated `scores_scale` array is live beside the 128-register accumulator. That is the next item.
+- **Sub-group shape** (re-measured after the alignment change). With 8 rows per sub-group, all 16 sub-groups read the whole K tile, and Q·Kᵀ alone runs at 17.0 TFLOPS; with 16 rows per sub-group (128 threads) it runs at 35.5. The full kernel at 16 rows still spills (5–11 KB per thread with the changes above) and runs at 15–18 TFLOPS. Half of the spill goes away without the `acc_o *= scores_scale` rescale, where the replicated `scores_scale` array is live beside the 128-register accumulator. That is the next item.
 
 **Later in Phase 3:** the flash-attention items above, SLM swizzles for kernels that keep shared operands, and the carver's XPU arch model and tile tuning.
 

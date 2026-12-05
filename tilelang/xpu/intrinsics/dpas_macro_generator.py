@@ -172,8 +172,12 @@ class DpasIntrinEmitter:
         if ndim == 2:
             base = buf.data
         else:
-            zero = tirx.IntImm("int32", 0)
-            base = tirx.address_of(tirx.BufferLoad(buf, [r.min for r in region.region[:-2]] + [zero, zero]))
+            # A read-only access pointer (not address_of a load, which passes
+            # such as LoopUnswitching must treat as a possible write).
+            offset = 0
+            for r, stride in zip(region.region[:-2], compact[:-2]):
+                offset = offset + r.min * stride
+            base = buf.access_ptr("r", offset=offset, extent=rows * cols)
         return esize, width, rows, width, base
 
     @classmethod
@@ -305,8 +309,10 @@ class DpasIntrinEmitter:
 
     def block_io_bases(self, A_region, B_region) -> list:
         """Base pointers of the operands ldmatrix_a/b read with 2D block
-        loads (None for a register operand). They must be 64-byte aligned,
-        which only the running kernel can check."""
+        loads (None for a register operand). Block loads need a 64-byte
+        aligned base, which only the running kernel can check: the surface
+        cannot be widened to absorb a skew, since rows are contiguous and the
+        width must not exceed the pitch."""
         bases = []
         for which, obj, transposed in (("A", A_region, self.a_transposed), ("B", B_region, self.b_transposed)):
             if obj is None:
@@ -315,6 +321,10 @@ class DpasIntrinEmitter:
             if self._block_io_mode(region, transposed, which) is not None:
                 bases.append(self._block_io_surface(region)[4])
         return bases
+
+    # Registers (64-byte GRFs) for the accumulator and a staged B slab, of
+    # the 256 a thread has with the large register file.
+    STAGE_ALL_B_GRF_BUDGET = 128
 
     def b_group_tiles(self, B_region, block_io: bool = True) -> int:
         """How many B tiles to stage per group for ldmatrix_b / dpas.
@@ -325,8 +335,11 @@ class DpasIntrinEmitter:
           sub-group, staging every tile first keeps too much live (attention
           Q K^T, 8 rows per sub-group: 17.6 vs 26.7 TFLOPS), and one DPAS
           per load leaves the load latency exposed;
-        - 16-bit VNNI loads: every tile of the K step (attention P V: 30 vs
-          23 TFLOPS with one load per group; GEMMs do not care);
+        - 16-bit VNNI loads: every tile of the K step when the slab and the
+          accumulator fit in STAGE_ALL_B_GRF_BUDGET (attention P V with 8
+          rows per sub-group: 37.7 vs 30 TFLOPS), otherwise one load per
+          group (16 rows per sub-group: a 64-register slab beside a
+          128-register accumulator spills);
         - 8-bit VNNI loads: one tile per group, which also makes each load
           one tile wide (int8 A x B: 167 vs 159 TOPS).
         Per-element loads stage every tile.
@@ -338,8 +351,16 @@ class DpasIntrinEmitter:
             while self.warp_rows * group < 2 and self.warp_cols % (2 * group) == 0:
                 group *= 2
             return group
-        if mode == "plain" and region.buffer.dtype.bytes == 1:
-            return 1
+        if mode == "plain":
+            esize = region.buffer.dtype.bytes
+            if esize == 1:
+                return 1
+            grf_bytes = 64
+            accum_bytes = tvm.DataType(self.accum_dtype).bits // 8
+            accum_grf = self.warp_rows * self.warp_cols * self.M_DIM * self.SUB_GROUP_SIZE * accum_bytes // grf_bytes
+            slab_grf = self.warp_cols * self.micro_size_k * self.SUB_GROUP_SIZE * esize // grf_bytes
+            if accum_grf + slab_grf > self.STAGE_ALL_B_GRF_BUDGET:
+                return self._plain_b_tiles_per_load(esize, self.warp_cols)
         return self.warp_cols
 
     def ldmatrix_b(self, B_local_buf: Buffer, B_shared, ki: PrimExpr, j_start: int = 0, n_tiles: int | None = None, block_io: bool = True):

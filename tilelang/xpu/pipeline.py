@@ -106,6 +106,9 @@ def XPUPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
 
     mod = tilelang.transform.ThreadSync("shared")(mod)
     mod = tilelang.transform.ThreadSync("shared.dyn")(mod)
+    # After barrier insertion, so each version keeps its barriers.
+    mod = tilelang.xpu.transform.UnswitchBlockIOAlignment()(mod)
+    mod = tirx.transform.ConvertSSA()(mod)
     mod = tilelang.transform.MergeIfStmt()(mod)
     mod = tilelang.transform.MakePackedAPI()(mod)
     mod = tilelang.transform.Simplify()(mod)
