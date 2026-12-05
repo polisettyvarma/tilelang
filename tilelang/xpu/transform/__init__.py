@@ -1,0 +1,15 @@
+"""Intel XPU-specific transformation frontends."""
+
+from .. import _ffi_api
+
+
+def GemmGlobalOperands():
+    """Feed xpu.dpas GEMM operands straight from global memory.
+
+    Rewrites ``T.copy(global -> shared)`` followed by ``T.gemm`` on that
+    shared buffer into ``T.gemm`` on the global region when that is exact
+    (src/xpu/transform/gemm_global_operands.cc lists the conditions), so the
+    GEMM uses 2D block loads and prefetches instead of shared memory. Enabled
+    by ``tl.xpu_gemm_global_operands``.
+    """
+    return _ffi_api.GemmGlobalOperands()  # type: ignore

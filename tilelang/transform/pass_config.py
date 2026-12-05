@@ -290,6 +290,17 @@ class PassConfigKey(str, Enum):
     prefetching.
     """
 
+    TL_XPU_GEMM_GLOBAL_OPERANDS = "tl.xpu_gemm_global_operands"
+    """Let Intel XPU DPAS GEMMs read operands from global memory directly.
+
+    When set, ``T.copy(global -> shared)`` followed by ``T.gemm`` on that
+    shared buffer becomes ``T.gemm`` on the global region, which uses 2D
+    block loads and prefetches (about 3x faster on BMG), whenever the
+    rewrite is exact: the shared buffer has no other use, the tile is
+    provably in bounds, and the GEMM selects DPAS with an untransposed
+    operand. The shared buffer is then not allocated. Default: False.
+    """
+
     TL_CPU_PARALLEL = "tl.cpu_parallel"
     """Enable OpenMP parallelization of grid loops for CPU targets.
 

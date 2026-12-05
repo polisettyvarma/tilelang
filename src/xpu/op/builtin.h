@@ -16,6 +16,11 @@ namespace tl {
 // tilelang/xpu/op/gemm/gemm_dpas.py.
 static constexpr const char *kXPUPrefetchDistance = "tl.xpu_prefetch_distance";
 
+// Let XPUGemmGlobalOperands feed xpu.dpas operands straight from global memory
+// instead of through the shared buffers a T.copy fills. Off by default.
+static constexpr const char *kXPUGemmGlobalOperands =
+    "tl.xpu_gemm_global_operands";
+
 } // namespace tl
 } // namespace tvm
 

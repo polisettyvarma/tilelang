@@ -11,6 +11,7 @@ namespace tvm {
 namespace tl {
 
 TVM_REGISTER_PASS_CONFIG_OPTION(kXPUPrefetchDistance, Integer);
+TVM_REGISTER_PASS_CONFIG_OPTION(kXPUGemmGlobalOperands, Bool);
 
 } // namespace tl
 } // namespace tvm
