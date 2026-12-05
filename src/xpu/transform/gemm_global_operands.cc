@@ -23,8 +23,12 @@
  *  - nothing between the copy and those GEMMs touches the source tensor,
  *    except other copies reading it, and the source indices do not read
  *    memory;
- *  - the source region is provably inside the tensor (T.copy would guard a
- *    partial tile; the GEMM does not);
+ *  - the source region is provably inside the tensor, except along the
+ *    tile's row dimension: a T.copy reads a row outside the tensor as zero,
+ *    and so do 2D block loads and the GEMM's per-element fallback (as in
+ *    varlen attention, whose last tile of a sequence can run past the end).
+ *    A copy given another out-of-bounds value (T.annotate_safe_value) must
+ *    stay in bounds;
  *  - each GEMM selects xpu.dpas, and the source tensor qualifies for 2D
  *    block loads (row-major, static shape, 8- or 16-bit elements, rows of at
  *    least 64 bytes and a multiple of 16): the copy spans the last dimension
@@ -39,6 +43,7 @@
  * longer exist), so it is off unless tl.xpu_gemm_global_operands is set.
  */
 
+#include "op/builtin.h"
 #include "op/copy.h"
 #include "op/gemm.h"
 #include "op/operator.h"
@@ -174,10 +179,15 @@ bool QualifiesForBlockIO(const Buffer &buf, size_t row_dim) {
 }
 
 // Replaces operand `slot` of the GEMMs that read `shared` with `region`.
+// With `unbounded_rows`, the region may reach past the tensor's rows; the
+// GEMM is annotated (xpu_unbounded_rows_a / _b) so that its per-element
+// fallback reads those rows as zero, as T.copy and block loads do.
 class GemmOperandReplacer : public StmtExprMutator {
 public:
-  GemmOperandReplacer(const Buffer &shared, PrimExpr region)
-      : shared_(shared), region_(std::move(region)) {}
+  GemmOperandReplacer(const Buffer &shared, PrimExpr region,
+                      bool unbounded_rows)
+      : shared_(shared), region_(std::move(region)),
+        unbounded_rows_(unbounded_rows) {}
 
 private:
   Stmt VisitStmt_(const EvaluateNode *op) final {
@@ -189,7 +199,13 @@ private:
     for (int slot = 0; slot < 2; ++slot) {
       if (NormalizeToBufferRegion(new_call->args[slot])
               ->buffer.same_as(shared_)) {
-        new_call.CopyOnWrite()->args.Set(slot, region_);
+        CallNode *node = new_call.CopyOnWrite();
+        node->args.Set(slot, region_);
+        if (unbounded_rows_) {
+          node->annotations.Set(slot == 0 ? "xpu_unbounded_rows_a"
+                                          : "xpu_unbounded_rows_b",
+                                Bool(true));
+        }
       }
     }
     return Evaluate(new_call);
@@ -197,6 +213,7 @@ private:
 
   const Buffer &shared_;
   PrimExpr region_;
+  bool unbounded_rows_;
 };
 
 // The GEMM calls anywhere inside a statement.
@@ -221,6 +238,16 @@ public:
     }
     GemmGlobalOperandRewriter rewriter(target.value(),
                                        BufferUseCounter::Count(func->body));
+    PostOrderVisit(func->body, [&](const ObjectRef &node) {
+      if (const auto *block = node.as<SBlockNode>()) {
+        if (auto map = block->annotations.Get(attr::kSafeValueMap)) {
+          for (const auto &[var, value] :
+               Downcast<ffi::Map<Var, PrimExpr>>(map.value())) {
+            rewriter.custom_oob_.insert(var.get());
+          }
+        }
+      }
+    });
     Stmt body = rewriter(func->body);
     if (rewriter.removed_.empty()) {
       return func;
@@ -298,7 +325,8 @@ private:
     const PrimExpr &src_arg = copy.value()->args[0];
     const BufferRegion src = NormalizeToBufferRegion(src_arg);
     const BufferRegion dst = NormalizeToBufferRegion(copy.value()->args[1]);
-    if (!SourceQualifies(src, dst)) {
+    bool unbounded_rows = false;
+    if (!SourceQualifies(src, dst, &unbounded_rows)) {
       return false;
     }
     const Buffer &shared = dst->buffer;
@@ -354,7 +382,7 @@ private:
       }
     }
 
-    GemmOperandReplacer replacer(shared, src_arg);
+    GemmOperandReplacer replacer(shared, src_arg, unbounded_rows);
     for (size_t j = i + 1; j <= last; ++j) {
       (*seq)[j] = replacer((*seq)[j]);
     }
@@ -362,7 +390,10 @@ private:
     return true;
   }
 
-  bool SourceQualifies(const BufferRegion &src, const BufferRegion &dst) {
+  // Whether the copy `src` -> `dst` can be replaced by reading `src` in
+  // the GEMM; *unbounded_rows tells whether its rows may leave the tensor.
+  bool SourceQualifies(const BufferRegion &src, const BufferRegion &dst,
+                       bool *unbounded_rows) {
     const Buffer &sbuf = src->buffer;
     const Buffer &dbuf = dst->buffer;
     const size_t ndim = sbuf->shape.size();
@@ -390,11 +421,20 @@ private:
       const PrimExpr extent = d + 1 == ndim  ? dbuf->shape[1]
                               : d == row_dim ? dbuf->shape[0]
                                              : make_const(r->extent.dtype(), 1);
-      if (ReadsMemory(r->min) || !analyzer_.CanProveEqual(r->extent, extent) ||
-          !analyzer_.CanProve(r->min >= 0) ||
-          !analyzer_.CanProve(r->min + r->extent <= sbuf->shape[d])) {
+      if (ReadsMemory(r->min) || !analyzer_.CanProveEqual(r->extent, extent)) {
         return false;
       }
+      const bool in_bounds =
+          analyzer_.CanProve(r->min >= 0) &&
+          analyzer_.CanProve(r->min + r->extent <= sbuf->shape[d]);
+      if (in_bounds) {
+        continue;
+      }
+      // Rows outside the tensor read as zero either way (see above).
+      if (d != row_dim || custom_oob_.count(sbuf->data.get())) {
+        return false;
+      }
+      *unbounded_rows = true;
     }
     return true;
   }
@@ -456,6 +496,9 @@ private:
   std::unordered_map<const VarNode *, int> uses_;
   std::unordered_map<std::string, int64_t> thread_extents_;
   std::unordered_set<const VarNode *> removed_;
+  // Data variables of buffers whose copies read out of bounds as something
+  // other than zero.
+  std::unordered_set<const VarNode *> custom_oob_;
   arith::Analyzer analyzer_;
 };
 

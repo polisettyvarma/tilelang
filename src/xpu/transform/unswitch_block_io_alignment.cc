@@ -181,6 +181,20 @@ public:
       return StmtMutator::VisitStmt(stmt);
     }
     if (IsDeclaration(stmt)) {
+      // head_idx = by: a value built from uniform variables alone is uniform.
+      if (const auto *bind = stmt.as<BindNode>()) {
+        bool uniform = true;
+        PostOrderVisit(bind->value, [&](const ffi::ObjectRef &node) {
+          if (const auto *var = node.as<VarNode>()) {
+            uniform = uniform && uniform_.count(var);
+          } else if (node.as<BufferLoadNode>() || node.as<CallNode>()) {
+            uniform = false;
+          }
+        });
+        if (uniform) {
+          uniform_.insert(bind->var.get());
+        }
+      }
       return StmtMutator::VisitStmt(stmt);
     }
     // Allocations are statements of their own here: keep the leading ones

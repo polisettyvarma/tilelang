@@ -1074,7 +1074,7 @@ For fp16, block loads alone reach 48 TFLOPS, and prefetch adds the rest. This me
 
 - the shared buffer has no use besides that copy and the GEMM reads that follow it in the same statement sequence, either directly or nested in a later statement such as a loop (attention copies its Q tile once, before the loop over K/V tiles);
 - nothing in between touches the source tensor, except copies that read it; for a GEMM nested in a later statement, that whole statement must not touch it either, since a later iteration could write it before the next read;
-- the tile is provably in bounds, since `T.copy` guards a partial tile and the GEMM does not;
+- the tile is provably in bounds, except along its rows. `T.copy` reads a row outside the tensor as zero, and so do 2D block loads. The pass marks such a GEMM (`xpu_unbounded_rows_a`/`_b`), and its per-element fallback then reads those rows as zero too. This covers varlen attention's last tile of a sequence and a GEMM's partial last row tile. A copy with another out-of-bounds value (`T.annotate_safe_value`) must stay in bounds;
 - the GEMM selects DPAS, and a transposed operand can use transposed block loads (below);
 - the tensor qualifies for 2D block loads: row-major, static shape and contiguous. The copy spans the last dimension (the tile's columns) and at most one other (its rows). Every other dimension, such as batch or head, has extent 1, and its index moves the base pointer. The block load's pitch is the row dimension's stride, so in a `[batch, seq, heads, dim]` tensor a tile `Q[b, s0 : s0 + BM, h, :]` reads rows `heads × dim` elements apart.
 
@@ -1190,7 +1190,18 @@ Measured at B = 1, H = 32, S = 4096, D = 128, against SDPA in the same run, bloc
 
 SDPA runs at 53 / 44 TFLOPS for fp16 and 56 / 45 for bf16 (non-causal / causal). Causal with block_M = 64 and 128 threads still reaches only 46–59%.
 
-The varlen kernels keep their shared operands. Their tile offsets come from `cu_seqlens` (memory reads), and a tile can run past the end of a sequence, so the pass cannot prove the rewrite safe.
+*Varlen.* The varlen kernels first kept their shared operands, at 4.8 TFLOPS. Their tile offsets come from `cu_seqlens`, and a sequence's last tile runs past the end of the tensor, so the pass could not prove the tiles in bounds. Three changes bring them close to the fixed-length kernels:
+- **Rows outside the tensor.** The pass now accepts tiles that may run past the tensor's rows (above), which gives 25 TFLOPS. The unswitch pass also treats `head_idx = by`-style bindings of uniform values as uniform, so these kernels get one alignment check.
+- **Short circuits.** The per-element mask `row >= q_len || col >= kv_len` compiled to a branch for the second compare, which IGC does not turn back into predication. With the mask replaced by a clear, the kernel runs at 38.7 TFLOPS. Each half alone costs nothing, so the branch is what costs. The XPU codegen now evaluates both sides of a scalar `&&`/`||` (`&`, `|`) when both are cheap and cannot fault: variables, constants, arithmetic, comparisons and bitwise built-ins, and division only by a nonzero constant. A side containing a load keeps the short circuit. This brings MHA to 34.4 TFLOPS.
+- **The fallback's guard.** A per-element conditional load spilled 14 KB in the never-taken fallback copy, and the spill slowed GQA's hot path (25.8 against 32.2 TFLOPS with the fallback deleted). `tl::load_guarded` (`block_io.h`) instead always loads from the row clamped into the tensor, then selects zero. Its addressing is 32-bit from the block-load base, which keeps the index legalizer from widening addresses that use the unbounded `cu_seqlens` offset to 64 bits. The spill is gone. Only marked operands get the guard: unconditional guards cost fp16 and bf16 A·B 5%.
+
+Four sequences of 2048 (B = 4, H = 32, D = 128, fp16, block_M = 128, block_N = 64, 256 threads), against SDPA on the same batch:
+
+| Kernel | non-causal | causal |
+| --- | --- | --- |
+| mha varlen, shared operands | 4.8 (9%) | 4.9 (12%) |
+| mha varlen | 35.7 (69%) | 30.9 (77%) |
+| gqa varlen | 34.2 (65%) | 29.4 (73%) |
 
 **Backward attention (surveyed, not tuned).** `example_mha_bwd_bhsd`, `example_mha_bwd_bshd` and `example_gqa_bwd` (4 query heads per KV head) run unchanged on XPU: the forward kernel, the Delta preprocess, the main backward kernel with its fp32 `T.atomic_add` into dQ (the example's dQ layout annotation is self-consistent, so it works on any target), and the dQ postprocess. dQ, dK and dV match float32 SDPA gradients to within 7e-4 relative, causal and not, with and without global operands. Throughput is far behind. At B = 1, H = 32, S = 4096, D = 128, fp16, main backward kernel only, against SDPA's backward (17.8 ms non-causal, 19.3 ms causal):
 
