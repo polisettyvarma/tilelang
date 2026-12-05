@@ -3,9 +3,10 @@
  * \brief Intel XPU instruction selection for tl.gemm.
  *
  * "xpu.dpas" runs the GEMM on the XMX engines through 8x16x16 DPAS tiles
- * (tl::dpas_m8n16k16). It needs fp16 or bf16 operands in shared memory and an
- * fp32 fragment accumulator. Everything else uses scalar FMA on the vector
- * engines ("xpu.fma").
+ * (tl::dpas_m8n16k16, and tl::dpas_m8n16k32 for int8). It needs fp16/bf16
+ * operands with an fp32 fragment accumulator, or int8 with int32, each operand
+ * in shared memory or (untransposed) in registers. Everything
+ * else uses scalar FMA on the vector engines ("xpu.fma").
  */
 
 #include "op/gemm.h"
@@ -33,25 +34,37 @@ constexpr const char *kXPUDPAS = "xpu.dpas";
 constexpr int kDpasM = 8;
 constexpr int kDpasN = 16;
 constexpr int kDpasK = 16;
+constexpr int kDpasKInt8 = 32;
 
 int NumSubGroups(int block_size, Target target) {
   return block_size / TargetXPUGetSubGroupSize(target);
 }
 
 bool CanUseDpas(const GemmNode &op, int block_size, Target target) {
+  // fp16/bf16 accumulate in fp32 with K = 16 per instruction; int8 in int32
+  // with K = 32 (tl::dpas_m8n16k16 / tl::dpas_m8n16k32).
   const DataType in = op.a_->dtype;
-  if (in != op.b_->dtype ||
-      (in != DataType::Float(16) && in != DataType::BFloat(16))) {
+  if (in != op.b_->dtype || op.kPack_ != 1) {
     return false;
   }
-  if (op.c_->dtype != DataType::Float(32) || op.kPack_ != 1) {
+  int k_dim = 0;
+  if ((in == DataType::Float(16) || in == DataType::BFloat(16)) &&
+      op.c_->dtype == DataType::Float(32)) {
+    k_dim = kDpasK;
+  } else if (in == DataType::Int(8) && op.c_->dtype == DataType::Int(32)) {
+    k_dim = kDpasKInt8;
+  } else {
     return false;
   }
-  if (!IsSharedBuffer(op.a_) || !IsSharedBuffer(op.b_) ||
+  // Operands come from shared memory or, untransposed, from registers.
+  auto operand_ok = [](const Buffer &buf, bool transposed) {
+    return IsSharedBuffer(buf) || (IsFragmentBuffer(buf) && !transposed);
+  };
+  if (!operand_ok(op.a_, op.transA_) || !operand_ok(op.b_, op.transB_) ||
       !IsFragmentBuffer(op.c_)) {
     return false;
   }
-  if (op.m_ % kDpasM != 0 || op.n_ % kDpasN != 0 || op.k_ % kDpasK != 0) {
+  if (op.m_ % kDpasM != 0 || op.n_ % kDpasN != 0 || op.k_ % k_dim != 0) {
     return false;
   }
   const int sub_group = TargetXPUGetSubGroupSize(target);

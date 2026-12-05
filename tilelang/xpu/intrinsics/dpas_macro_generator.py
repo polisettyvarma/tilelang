@@ -1,17 +1,29 @@
 """DPAS (XMX) emitter for Intel Xe2 GPUs.
 
-One instruction, ``tl::dpas_m8n16k16`` (src/tl_templates/xpu/dpas.h),
-computes C[8x16] += A[8x16] * B[16x16] on one 16-lane sub-group with fp16 or
-bf16 inputs and fp32 accumulation. For lane ``l``:
+One instruction (src/tl_templates/xpu/dpas.h) computes C[8x16] += A[8xK] *
+B[Kx16] on one 16-lane sub-group:
 
-* ``a[m] = A[m][l]`` for m in 0..7 (the lane picks the K column),
-* ``b[k] = B[k][l]`` for k in 0..15 (the lane picks the N column),
+* ``tl::dpas_m8n16k16``: fp16/bf16 inputs, fp32 accumulation, K = 16;
+* ``tl::dpas_m8n16k32``: int8 inputs, int32 accumulation, K = 32.
+
+Each lane holds ``a_pack = K // 16`` consecutive K values of every A row.
+For lane ``l``:
+
+* ``a[m * a_pack + t] = A[m][l * a_pack + t]`` for m in 0..7,
+* ``b[k] = B[k][l]`` for k in 0..K-1 (the lane picks the N column),
 * ``c[m] = C[m][l]`` for m in 0..7 (the lane picks the N column).
 
 Sub-groups are numbered ``warp_m`` fastest: thread ``t`` is lane ``t % 16``
 of sub-group ``t // 16 = warp_n * block_row_warps + warp_m``. Each sub-group
 owns a ``warp_row_tiles x warp_col_tiles`` block of C, made of
 ``warp_rows x warp_cols`` DPAS tiles.
+
+A or B may also live in registers (a fragment). Their per-thread order is
+tile-major, then K tile, then the values of one DPAS operand; for 16-bit A,
+``A[i][k] -> ((i_tile * k_tiles + k // 16) * 8 + i % 8)`` on lane ``k % 16``.
+With one sub-group per row of C (``block_col_warps == 1``) that equals the
+C accumulator layout, so a C fragment converted to fp16/bf16 feeds the next
+GEMM as A without data movement (P @ V in attention).
 """
 
 from __future__ import annotations
@@ -31,8 +43,14 @@ class DpasIntrinEmitter:
 
     M_DIM = 8
     N_DIM = 16
-    K_DIM = 16
     SUB_GROUP_SIZE = 16
+
+    # input dtype -> (accumulator dtype, K per instruction, template function)
+    SUPPORTED = {
+        "float16": ("float32", 16, "tl::dpas_m8n16k16"),
+        "bfloat16": ("float32", 16, "tl::dpas_m8n16k16"),
+        "int8": ("int32", 32, "tl::dpas_m8n16k32"),
+    }
 
     def __init__(
         self,
@@ -48,12 +66,13 @@ class DpasIntrinEmitter:
         chunk: int,
         thread_var: Var | None = None,
     ):
-        assert str(a_dtype) in ("float16", "bfloat16") and str(a_dtype) == str(b_dtype), (
-            f"DPAS needs fp16/bf16 inputs, got {a_dtype}, {b_dtype}"
+        assert str(a_dtype) in self.SUPPORTED and str(a_dtype) == str(b_dtype), (
+            f"DPAS needs fp16/bf16/int8 inputs, got {a_dtype}, {b_dtype}"
         )
-        assert str(accum_dtype) == "float32", f"DPAS accumulates in float32, got {accum_dtype}"
+        accum, k_dim, intrin = self.SUPPORTED[str(a_dtype)]
+        assert str(accum_dtype) == accum, f"DPAS with {a_dtype} inputs accumulates in {accum}, got {accum_dtype}"
         assert warp_row_tiles % self.M_DIM == 0 and warp_col_tiles % self.N_DIM == 0
-        assert chunk % self.K_DIM == 0
+        assert chunk % k_dim == 0
 
         self.a_dtype = a_dtype
         self.b_dtype = b_dtype
@@ -67,12 +86,15 @@ class DpasIntrinEmitter:
         self.chunk = chunk
         self.thread_var = thread_var
 
-        self.micro_size_k = self.K_DIM
-        self.local_size_a = self.M_DIM
-        self.local_size_b = self.K_DIM
+        self.intrin = intrin
+        self.micro_size_k = k_dim
+        self.a_pack = k_dim // self.SUB_GROUP_SIZE
+        self.local_size_a = self.M_DIM * self.a_pack
+        self.local_size_b = k_dim
         self.local_size_out = self.M_DIM
         self.warp_rows = warp_row_tiles // self.M_DIM
         self.warp_cols = warp_col_tiles // self.N_DIM
+        self.k_tiles = chunk // k_dim
 
     # Thread binding -----------------------------------------------------
 
@@ -94,8 +116,8 @@ class DpasIntrinEmitter:
     # Shared -> registers ------------------------------------------------
 
     def ldmatrix_a(self, A_local_buf: Buffer, A_shared, ki: PrimExpr):
-        """A_local[i * 8 + m] = A[warp row tile i, row m][K column = lane]."""
-        warp_rows, local_size_a = self.warp_rows, self.local_size_a
+        """A_local[i * la + m * a_pack + t] = A[tile i, row m][lane * a_pack + t]."""
+        warp_rows, local_size_a, m_dim, a_pack = self.warp_rows, self.local_size_a, self.M_DIM, self.a_pack
         warp_row_tiles, micro_k = self.warp_row_tiles, self.micro_size_k
         transposed = self.a_transposed
         region = self._legalize_to_buffer_region(A_shared)
@@ -108,18 +130,20 @@ class DpasIntrinEmitter:
         def _ldmatrix_a(A_local_buf, thread_binding, ki):
             lane, warp_m, _ = self.extract_thread_binding(thread_binding)
             for i in T.unroll(warp_rows):
-                for m in T.unroll(local_size_a):
-                    row = warp_m * warp_row_tiles + i * local_size_a + m
-                    col = ki * micro_k + lane
-                    if transposed:
-                        A_local_buf[i * local_size_a + m] = buf[other + (base0 + col, base1 + row)]
-                    else:
-                        A_local_buf[i * local_size_a + m] = buf[other + (base0 + row, base1 + col)]
+                for m in T.unroll(m_dim):
+                    for t in T.unroll(a_pack):
+                        row = warp_m * warp_row_tiles + i * m_dim + m
+                        col = ki * micro_k + lane * a_pack + t
+                        idx = i * local_size_a + m * a_pack + t
+                        if transposed:
+                            A_local_buf[idx] = buf[other + (base0 + col, base1 + row)]
+                        else:
+                            A_local_buf[idx] = buf[other + (base0 + row, base1 + col)]
 
         return _ldmatrix_a(A_local_buf, thread_binding, ki)
 
     def ldmatrix_b(self, B_local_buf: Buffer, B_shared, ki: PrimExpr):
-        """B_local[j * 16 + k] = B[K row k][warp column tile j, column = lane]."""
+        """B_local[j * K + k] = B[K row k][warp column tile j, column = lane]."""
         warp_cols, local_size_b = self.warp_cols, self.local_size_b
         warp_col_tiles, n_dim, micro_k = self.warp_col_tiles, self.N_DIM, self.micro_size_k
         transposed = self.b_transposed
@@ -145,31 +169,81 @@ class DpasIntrinEmitter:
 
     # DPAS ---------------------------------------------------------------
 
-    def dpas(self, A_local_buf: Buffer, B_local_buf: Buffer, C_local_buf: Buffer):
-        """C tile (i, j) += A tile i * B tile j for every tile of this sub-group."""
-        warp_rows, warp_cols = self.warp_rows, self.warp_cols
+    def dpas(self, A_buf: Buffer, B_buf: Buffer, C_local_buf: Buffer, ki: PrimExpr = 0):
+        """C tile (i, j) += A tile i * B tile j for every tile of this sub-group.
+
+        A and B are either the per-K-step arrays filled by ldmatrix_a/b or
+        whole-K fragments (see the module docstring); ``ki`` selects the K
+        tile of a fragment.
+        """
+        warp_rows, warp_cols, k_tiles = self.warp_rows, self.warp_cols, self.k_tiles
         la, lb, lc = self.local_size_a, self.local_size_b, self.local_size_out
+        a_is_fragment, b_is_fragment = is_fragment(A_buf), is_fragment(B_buf)
+        intrin = self.intrin
+
+        def a_offset(i):
+            return (i * k_tiles + ki) * la if a_is_fragment else i * la
+
+        def b_offset(j):
+            return (j * k_tiles + ki) * lb if b_is_fragment else j * lb
 
         @T.macro
-        def _dpas(A_local_buf, B_local_buf, C_local_buf):
+        def _dpas(A_buf, B_buf, C_local_buf):
             for i in T.unroll(warp_rows):
                 for j in T.unroll(warp_cols):
                     # Base pointers plus offsets: layout lowering would remap
-                    # an offset folded into a pointer to the C fragment.
+                    # an offset folded into a pointer to a fragment.
                     T.call_extern(
                         "handle",
-                        "tl::dpas_m8n16k16",
+                        intrin,
                         C_local_buf.data,
                         (i * warp_cols + j) * lc,
-                        A_local_buf.data,
-                        i * la,
-                        B_local_buf.data,
-                        j * lb,
+                        A_buf.data,
+                        a_offset(i),
+                        B_buf.data,
+                        b_offset(j),
                     )
 
-        return _dpas(A_local_buf, B_local_buf, C_local_buf)
+        return _dpas(A_buf, B_buf, C_local_buf)
 
     # Layouts ------------------------------------------------------------
+
+    def make_dpas_load_layout(self, local_buf: Buffer, matrix: str) -> T.Fragment:
+        """Fragment layout of a register A (M x K) or B (K x N) operand.
+
+        Sub-groups that share the operand hold replicated copies: A is
+        replicated over ``warp_n``, B over ``warp_m``.
+        """
+        assert is_fragment(local_buf), f"{matrix} must be a fragment"
+        assert matrix in ("A", "B")
+        m_dim, n_dim, k_dim, sg = self.M_DIM, self.N_DIM, self.micro_size_k, self.SUB_GROUP_SIZE
+        k_tiles, block_row_warps, a_pack, la = self.k_tiles, self.block_row_warps, self.a_pack, self.local_size_a
+
+        if matrix == "A":
+            warp_row_tiles = self.warp_row_tiles
+            replicate = self.block_col_warps
+
+            def forward_thread(i, k, rep):
+                return (rep * block_row_warps + i // warp_row_tiles) * sg + (k % k_dim) // a_pack
+
+            def forward_index(i, k):
+                return (((i % warp_row_tiles) // m_dim) * k_tiles + k // k_dim) * la + (i % m_dim) * a_pack + k % a_pack
+
+        else:
+            warp_col_tiles = self.warp_col_tiles
+            replicate = self.block_row_warps
+
+            def forward_thread(k, j, rep):
+                return ((j // warp_col_tiles) * block_row_warps + rep) * sg + j % n_dim
+
+            def forward_index(k, j):
+                return (((j % warp_col_tiles) // n_dim) * k_tiles + k // k_dim) * k_dim + k % k_dim
+
+        if replicate == 1:
+            thread_fn = lambda a, b: forward_thread(a, b, 0)  # noqa: E731
+        else:
+            thread_fn = forward_thread
+        return T.Fragment(local_buf.shape, forward_thread_fn=thread_fn, replicate=replicate, forward_index_fn=forward_index)
 
     def make_dpas_store_layout(self, local_buf: Buffer) -> T.Fragment:
         """Fragment layout of the block's C accumulator."""
