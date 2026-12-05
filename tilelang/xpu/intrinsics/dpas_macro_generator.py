@@ -210,8 +210,12 @@ class DpasIntrinEmitter:
             word = byte if word is None else word | byte
         return tirx.Cast(dtype, word)
 
-    def ldmatrix_a(self, A_local_buf: Buffer, A_shared, ki: PrimExpr):
-        """Fill this K step's A staging array (see the module docstring)."""
+    def ldmatrix_a(self, A_local_buf: Buffer, A_shared, ki: PrimExpr, block_io: bool = True):
+        """Fill this K step's A staging array (see the module docstring).
+
+        With ``block_io`` a global operand that qualifies uses 2D block loads,
+        with no alignment check: the caller checks block_io_bases once.
+        """
         warp_rows, stage_a, m_dim, a_pack = self.warp_rows, self.stage_size_a, self.M_DIM, self.a_pack
         packed, stage_dtype = self.packed, self.stage_a_dtype
         warp_row_tiles, micro_k = self.warp_row_tiles, self.micro_size_k
@@ -227,7 +231,7 @@ class DpasIntrinEmitter:
                 return buf[other + (base0 + col, base1 + row)]
             return buf[other + (base0 + row, base1 + col)]
 
-        mode = self._block_io_mode(region, transposed, "A")
+        mode = self._block_io_mode(region, transposed, "A") if block_io else None
         if mode is not None:
             esize, width, height, pitch, base = self._block_io_surface(region)
         if mode == "plain":
@@ -257,42 +261,36 @@ class DpasIntrinEmitter:
         @T.macro
         def _block_a(A_local_buf, thread_binding, ki):
             _, warp_m, _ = self.extract_thread_binding(thread_binding)
-            if T.call_extern("bool", "tl::block_io_aligned", base):
-                for c in T.unroll(loads):
-                    T.call_extern(
-                        "handle",
-                        load,
-                        A_local_buf.data,
-                        c * rows_per_load,
-                        base,
-                        width,
-                        height,
-                        pitch,
-                        base1 + ki * micro_k,
-                        base0 + warp_m * warp_row_tiles + c * rows_per_load,
-                    )
-            else:
-                _scalar_a(A_local_buf, thread_binding, ki)
+            for c in T.unroll(loads):
+                T.call_extern(
+                    "handle",
+                    load,
+                    A_local_buf.data,
+                    c * rows_per_load,
+                    base,
+                    width,
+                    height,
+                    pitch,
+                    base1 + ki * micro_k,
+                    base0 + warp_m * warp_row_tiles + c * rows_per_load,
+                )
 
         @T.macro
         def _transposed_a(A_local_buf, thread_binding, ki):
             _, warp_m, _ = self.extract_thread_binding(thread_binding)
-            if T.call_extern("bool", "tl::block_io_aligned", base):
-                for c in T.unroll(loads):
-                    T.call_extern(
-                        "handle",
-                        load,
-                        A_local_buf.data,
-                        c * tiles_per_load * stage_a,
-                        base,
-                        width,
-                        height,
-                        pitch,
-                        (base1 + warp_m * warp_row_tiles + c * tiles_per_load * m_dim) // 2,
-                        base0 + ki * micro_k,
-                    )
-            else:
-                _scalar_a(A_local_buf, thread_binding, ki)
+            for c in T.unroll(loads):
+                T.call_extern(
+                    "handle",
+                    load,
+                    A_local_buf.data,
+                    c * tiles_per_load * stage_a,
+                    base,
+                    width,
+                    height,
+                    pitch,
+                    (base1 + warp_m * warp_row_tiles + c * tiles_per_load * m_dim) // 2,
+                    base0 + ki * micro_k,
+                )
 
         if mode == "plain":
             return _block_a(A_local_buf, thread_binding, ki)
@@ -305,7 +303,20 @@ class DpasIntrinEmitter:
         of 16-bit or 4 of 8-bit."""
         return self._largest_divisor(n_tiles, (4, 2, 1) if esize == 1 else (2, 1))
 
-    def b_group_tiles(self, B_region) -> int:
+    def block_io_bases(self, A_region, B_region) -> list:
+        """Base pointers of the operands ldmatrix_a/b read with 2D block
+        loads (None for a register operand). They must be 64-byte aligned,
+        which only the running kernel can check."""
+        bases = []
+        for which, obj, transposed in (("A", A_region, self.a_transposed), ("B", B_region, self.b_transposed)):
+            if obj is None:
+                continue
+            region = self._legalize_to_buffer_region(obj)
+            if self._block_io_mode(region, transposed, which) is not None:
+                bases.append(self._block_io_surface(region)[4])
+        return bases
+
+    def b_group_tiles(self, B_region, block_io: bool = True) -> int:
         """How many B tiles to stage per group for ldmatrix_b / dpas.
 
         With 2D block loads, one load's worth, widened until the group feeds
@@ -317,7 +328,7 @@ class DpasIntrinEmitter:
         16.7 to 22.9 TFLOPS.
         """
         region = self._legalize_to_buffer_region(B_region)
-        mode = self._block_io_mode(region, self.b_transposed, "B")
+        mode = self._block_io_mode(region, self.b_transposed, "B") if block_io else None
         if mode is None:
             return self.warp_cols
         group = 1 if mode == "transpose" else self._plain_b_tiles_per_load(region.buffer.dtype.bytes, self.warp_cols)
@@ -325,11 +336,11 @@ class DpasIntrinEmitter:
             group *= 2
         return group
 
-    def ldmatrix_b(self, B_local_buf: Buffer, B_shared, ki: PrimExpr, j_start: int = 0, n_tiles: int | None = None):
+    def ldmatrix_b(self, B_local_buf: Buffer, B_shared, ki: PrimExpr, j_start: int = 0, n_tiles: int | None = None, block_io: bool = True):
         """Fill this K step's B staging array (see the module docstring).
 
         Stages B tiles ``j_start .. j_start + n_tiles`` of the sub-group (all
-        by default) at the start of the array.
+        by default) at the start of the array. ``block_io`` as in ldmatrix_a.
         """
         warp_cols = self.warp_cols if n_tiles is None else n_tiles
         stage_b, packed, stage_dtype = self.stage_size_b, self.packed, self.stage_b_dtype
@@ -347,7 +358,7 @@ class DpasIntrinEmitter:
                 return buf[other + (base0 + col, base1 + row)]
             return buf[other + (base0 + row, base1 + col)]
 
-        mode = self._block_io_mode(region, transposed, "B")
+        mode = self._block_io_mode(region, transposed, "B") if block_io else None
         if mode is not None:
             esize, width, height, pitch, base = self._block_io_surface(region)
         if mode == "plain":
@@ -376,42 +387,36 @@ class DpasIntrinEmitter:
         @T.macro
         def _block_b(B_local_buf, thread_binding, ki):
             _, _, warp_n = self.extract_thread_binding(thread_binding)
-            if T.call_extern("bool", "tl::block_io_aligned", base):
-                for c in T.unroll(loads):
-                    T.call_extern(
-                        "handle",
-                        load,
-                        B_local_buf.data,
-                        c * tiles_per_load * stage_b,
-                        base,
-                        width,
-                        height,
-                        pitch,
-                        base1 + warp_n * warp_col_tiles + (j_start + c * tiles_per_load) * n_dim,
-                        base0 + ki * micro_k,
-                    )
-            else:
-                _scalar_b(B_local_buf, thread_binding, ki)
+            for c in T.unroll(loads):
+                T.call_extern(
+                    "handle",
+                    load,
+                    B_local_buf.data,
+                    c * tiles_per_load * stage_b,
+                    base,
+                    width,
+                    height,
+                    pitch,
+                    base1 + warp_n * warp_col_tiles + (j_start + c * tiles_per_load) * n_dim,
+                    base0 + ki * micro_k,
+                )
 
         @T.macro
         def _transposed_b(B_local_buf, thread_binding, ki):
             _, _, warp_n = self.extract_thread_binding(thread_binding)
-            if T.call_extern("bool", "tl::block_io_aligned", base):
-                for j in T.unroll(warp_cols):
-                    T.call_extern(
-                        "handle",
-                        load,
-                        B_local_buf.data,
-                        j * stage_b,
-                        base,
-                        width,
-                        height,
-                        pitch,
-                        (base1 + ki * micro_k) // words_per_k,
-                        base0 + warp_n * warp_col_tiles + (j_start + j) * n_dim,
-                    )
-            else:
-                _scalar_b(B_local_buf, thread_binding, ki)
+            for j in T.unroll(warp_cols):
+                T.call_extern(
+                    "handle",
+                    load,
+                    B_local_buf.data,
+                    j * stage_b,
+                    base,
+                    width,
+                    height,
+                    pitch,
+                    (base1 + ki * micro_k) // words_per_k,
+                    base0 + warp_n * warp_col_tiles + (j_start + j) * n_dim,
+                )
 
         if mode == "plain":
             return _block_b(B_local_buf, thread_binding, ki)
