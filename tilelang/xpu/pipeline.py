@@ -11,6 +11,8 @@ from tvm import IRModule, s_tir, tirx
 from tvm.target import Target
 
 import tilelang
+import tilelang.xpu.transform
+from tilelang.transform.pass_config import PassConfigKey
 from tilelang.backend.pass_pipeline.pipeline_utils import (
     LayoutVisual,
     allow_vectorize,
@@ -46,6 +48,11 @@ def XPUPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.transform.VerifyBufferInit()(mod)
 
     mod = tilelang.transform.IfStmtBinding()(mod)
+    # Opt-in: T.copy(global -> shared) + T.gemm becomes T.gemm on the global
+    # region (2D block loads). Runs before PipelinePlanning so the copies it
+    # removes are not multi-buffered.
+    if pass_ctx.config.get(PassConfigKey.TL_XPU_GEMM_GLOBAL_OPERANDS, False):
+        mod = tilelang.xpu.transform.GemmGlobalOperands()(mod)
     # A loop with continue/break cannot be software-pipelined: the exit would
     # be emitted in the epilogue after the loop and the backend rejects the
     # code, so strip its pipeline annotations first and lower it as a serial loop.

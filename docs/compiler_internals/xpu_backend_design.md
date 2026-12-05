@@ -1046,7 +1046,15 @@ Measured at 4096³ on one B60, warmed, median of five rounds, against torch in t
 
 For fp16, block loads alone reach 48 TFLOPS, and prefetch adds the rest. This meets the Phase 3 GEMM exit criterion (80–90% of oneDNN) on this path. A microbenchmark of back-to-back DPAS reaches 98.2 TFLOPS fp16 and 196.4 TOPS int8 on one B60.
 
-**Step 2, automatic rewrite (next, off by default).** A BMG pass will rewrite `T.copy(global → shared)` followed by `T.gemm` on that shared buffer into the global-operand form, behind a pass-config flag that is off by default. It changes what `alloc_shared` means on XPU (the buffer would no longer exist), so making it the default waits for maintainer review.
+**Step 2, automatic rewrite (done, off by default).** With `tl.xpu_gemm_global_operands` set, the XPU pass `GemmGlobalOperands` (`src/xpu/transform/gemm_global_operands.cc`) runs before `PipelinePlanning`. It turns `T.copy(global → shared)` followed by `T.gemm` on that shared buffer into `T.gemm` on the global region, and it deletes both the copy and the shared buffer. Unmodified GEMM kernels then reach the step 1 speeds: 4096³ fp16 goes from 24.4 to 75.4 TFLOPS with 128x256x32 and 256 threads, and from 26.4 to 77.2 with 256x256x32 and 512 threads. The pass rewrites an operand only when the result is guaranteed identical:
+
+- the shared buffer has no use besides that copy and the GEMM reads that follow it in the same statement sequence;
+- nothing in between touches the source tensor, except copies that read it;
+- the tile is provably in bounds, since `T.copy` guards a partial tile and the GEMM does not;
+- the GEMM selects DPAS with that operand untransposed;
+- the tensor qualifies for 2D block loads.
+
+Each operand is decided separately. For example, a transposed A keeps its shared buffer while B is rewritten. Because the rewrite removes `T.alloc_shared` buffers, it stays opt-in until maintainers review it.
 
 **Later in Phase 3:** SLM swizzles for kernels that keep shared operands, 2D block loads for transposed operands (transpose loads), the carver's XPU arch model and tile tuning, and a flash-attention example.
 

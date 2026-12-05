@@ -9,7 +9,7 @@
  * uses scalar FMA on the vector engines ("xpu.fma").
  */
 
-#include "op/gemm.h"
+#include "xpu/op/gemm.h"
 
 #include "op/utils.h"
 #include "support/check.h"

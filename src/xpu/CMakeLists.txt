@@ -13,6 +13,7 @@ file(GLOB TILE_LANG_XPU_ALWAYS_SRCS
   src/xpu/*.cc
   src/xpu/codegen/*.cc
   src/xpu/op/*.cc
+  src/xpu/transform/*.cc
   src/xpu/runtime/xpu_module.cc
 )
 list(APPEND TILE_LANG_SRCS ${TILE_LANG_XPU_ALWAYS_SRCS})

@@ -343,6 +343,92 @@ def test_xpu_gemm_global_operands(dtype, accum, tdtype, kw):
         torch.testing.assert_close(out, ref_a.float() @ ref_b.float(), atol=1e-2, rtol=1e-2)
 
 
+GLOBAL_OPERANDS = {"tl.xpu_gemm_global_operands": True}
+
+
+def test_xpu_gemm_global_operands_pass():
+    func = _gemm(256, 256, 256, 64, 64, 32, T.float16, stages=3)
+    # Off by default: operands go through shared memory.
+    src = _lower_source(func)
+    assert "group_local_memory" in src and "block_load_2d" not in src
+    # On: no shared memory, 2D block loads from A and B.
+    src = _lower_source(func, GLOBAL_OPERANDS)
+    assert "group_local_memory" not in src
+    assert "tl::block_load_2d<2, 16, 32, 1>(A_local" in src and "tl::block_load_2d_vnni<2, 16, 16, 1>(B_local" in src
+
+
+@pytest.mark.parametrize(
+    "case,a_global,b_global",
+    [
+        ("trans_A", False, True),  # a transposed operand keeps its shared buffer
+        ("trans_AB", False, False),
+        ("partial_M", False, True),  # 200 rows: A tiles are not provably in bounds
+        ("fp32", False, False),  # FMA GEMM
+    ],
+)
+def test_xpu_gemm_global_operands_pass_declines(case, a_global, b_global):
+    kw = {"trans_A": {"trans_A": True}, "trans_AB": {"trans_A": True, "trans_B": True}}.get(case, {})
+    M = 200 if case == "partial_M" else 256
+    dtype = T.float32 if case == "fp32" else T.float16
+    src = _lower_source(_gemm(M, 256, 256, 64, 64, 32, dtype, **kw), GLOBAL_OPERANDS)
+    assert ("block_load_2d<" in src) == a_global
+    assert ("block_load_2d_vnni<" in src) == b_global
+    assert "group_local_memory" in src
+
+
+def test_xpu_gemm_global_operands_pass_keeps_shared_with_other_uses():
+    M = N = K = 256
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, K), T.float16), B: T.Tensor((K, N), T.float16), C: T.Tensor((M, N), T.float32), D: T.Tensor((M, K), T.float16)
+    ):
+        with T.Kernel(N // 64, M // 64, threads=128) as (bx, by):
+            As = T.alloc_shared((64, 32), T.float16)
+            Bs = T.alloc_shared((32, 64), T.float16)
+            Cl = T.alloc_fragment((64, 64), T.float32)
+            T.clear(Cl)
+            for k in T.Pipelined(K // 32, num_stages=2):
+                T.copy(A[by * 64, k * 32], As)
+                T.copy(B[k * 32, bx * 64], Bs)
+                T.gemm(As, Bs, Cl)
+                T.copy(As, D[by * 64, k * 32])  # As has a reader besides the GEMM
+            T.copy(Cl, C[by * 64, bx * 64])
+
+    src = _lower_source(main, GLOBAL_OPERANDS)
+    assert "block_load_2d<" not in src and "block_load_2d_vnni<" in src
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize(
+    "dtype,accum,tdtype,BK",
+    [(T.float16, T.float32, torch.float16, 32), (T.bfloat16, T.float32, torch.bfloat16, 32), (T.int8, T.int32, torch.int8, 64)],
+)
+@pytest.mark.parametrize("kw", [{}, {"trans_A": True}, {"trans_B": True}, {"a_regs": True}, {"M": 200}])
+def test_xpu_gemm_global_operands_pass_runs(dtype, accum, tdtype, BK, kw):
+    kw = dict(kw)
+    M, N, K = kw.pop("M", 256), 256, 256
+    trans_A, trans_B = kw.get("trans_A", False), kw.get("trans_B", False)
+    kernel = tilelang.compile(
+        _gemm(M, N, K, 64, 64, BK, dtype, stages=3, accum=accum, **kw), target="xpu", out_idx=[2], pass_configs=GLOBAL_OPERANDS
+    )
+    shape_a = (K, M) if trans_A else (M, K)
+    shape_b = (N, K) if trans_B else (K, N)
+    if tdtype == torch.int8:
+        a = torch.randint(-128, 128, shape_a, dtype=tdtype, device="xpu")
+        b = torch.randint(-128, 128, shape_b, dtype=tdtype, device="xpu")
+    else:
+        a = torch.randn(shape_a, dtype=tdtype, device="xpu")
+        b = torch.randn(shape_b, dtype=tdtype, device="xpu")
+    ref_a = a.t() if trans_A else a
+    ref_b = b.t() if trans_B else b
+    out = kernel(a, b)
+    if tdtype == torch.int8:
+        assert torch.equal(out.cpu(), ref_a.cpu().int() @ ref_b.cpu().int())
+    else:
+        torch.testing.assert_close(out, ref_a.float() @ ref_b.float(), atol=1e-2, rtol=1e-2)
+
+
 def _attention_pv(S, D, BM, BN, dtype, threads=128):
     """O = (Q @ K^T) @ V without softmax: P = cast(S) feeds the second GEMM from registers."""
 
