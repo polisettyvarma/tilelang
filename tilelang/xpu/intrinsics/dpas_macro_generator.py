@@ -319,22 +319,28 @@ class DpasIntrinEmitter:
     def b_group_tiles(self, B_region, block_io: bool = True) -> int:
         """How many B tiles to stage per group for ldmatrix_b / dpas.
 
-        With 2D block loads, one load's worth, widened until the group feeds
-        at least two DPAS. Staging every tile of the K step first keeps them
-        all live (64 registers for a 16 x 128 fp16 slab) and issues all the
-        loads before any DPAS; one DPAS per load leaves the load latency
-        exposed. Per-element loads stage every tile. On BMG this takes fp16
-        A x B^T at 4096^3 from 73 to 80 TFLOPS and the attention example from
-        16.7 to 22.9 TFLOPS.
+        Measured on BMG (fp16 4096^3 GEMMs, the attention example, int8):
+        - transposed loads (one tile each): one load per group, widened
+          until the group feeds at least two DPAS. With one A tile per
+          sub-group, staging every tile first keeps too much live (attention
+          Q K^T, 8 rows per sub-group: 17.6 vs 26.7 TFLOPS), and one DPAS
+          per load leaves the load latency exposed;
+        - 16-bit VNNI loads: every tile of the K step (attention P V: 30 vs
+          23 TFLOPS with one load per group; GEMMs do not care);
+        - 8-bit VNNI loads: one tile per group, which also makes each load
+          one tile wide (int8 A x B: 167 vs 159 TOPS).
+        Per-element loads stage every tile.
         """
         region = self._legalize_to_buffer_region(B_region)
         mode = self._block_io_mode(region, self.b_transposed, "B") if block_io else None
-        if mode is None:
-            return self.warp_cols
-        group = 1 if mode == "transpose" else self._plain_b_tiles_per_load(region.buffer.dtype.bytes, self.warp_cols)
-        while self.warp_rows * group < 2 and self.warp_cols % (2 * group) == 0:
-            group *= 2
-        return group
+        if mode == "transpose":
+            group = 1
+            while self.warp_rows * group < 2 and self.warp_cols % (2 * group) == 0:
+                group *= 2
+            return group
+        if mode == "plain" and region.buffer.dtype.bytes == 1:
+            return 1
+        return self.warp_cols
 
     def ldmatrix_b(self, B_local_buf: Buffer, B_shared, ki: PrimExpr, j_start: int = 0, n_tiles: int | None = None, block_io: bool = True):
         """Fill this K step's B staging array (see the module docstring).
@@ -424,34 +430,49 @@ class DpasIntrinEmitter:
             return _transposed_b(B_local_buf, thread_binding, ki)
         return _scalar_b(B_local_buf, thread_binding, ki)
 
-    def prefetch(self, A_region, B_region, distance: int):
-        """Prefetch this sub-group's A rows and B columns `distance` K tiles ahead.
+    def prefetch(self, A_region, B_region, distance: int, loop_var: Var | None):
+        """Prefetch the A and B tiles that iteration ``loop_var + distance``
+        of the enclosing loop will read.
 
-        Assumes the enclosing loop walks K in steps of this GEMM's K extent,
-        as a standard tiled GEMM does; any other access pattern only wastes
-        the prefetch. Global operands that are read with 2D block loads are
-        prefetched, transposed or not.
+        Only operands read with 2D block loads whose region depends on
+        ``loop_var`` are prefetched: in a tiled GEMM that is the next K tile
+        of A and B, in attention the next K and V tiles but not Q. The
+        sub-groups that share an operand tile (those in the same warp row for
+        A, the same warp column for B; all of them for B under FullRow) each
+        prefetch a slice of it. Without an enclosing loop nothing is
+        prefetched.
         """
-        chunk = self.chunk
+        if loop_var is None or distance <= 0:
+            return
+        shift = {loop_var: loop_var + distance}
         calls = []
         for which, obj, transposed in (("A", A_region, self.a_transposed), ("B", B_region, self.b_transposed)):
             region = self._legalize_to_buffer_region(obj)
             if self._block_io_mode(region, transposed, which) is None:
                 continue
-            esize, width, height, pitch, base = self._block_io_surface(region)
-            base0, base1 = region.region[-2].min, region.region[-1].min
+            mins = [r.min for r in region.region]
+            next_mins = [tirx.stmt_functor.substitute(m, shift) for m in mins]
+            if all(tvm.ir.structural_equal(a, b) for a, b in zip(mins, next_mins)):
+                continue  # loop-invariant: already in cache after this iteration
+            nxt = BufferRegion(region.buffer, [Range.from_min_extent(m, r.extent) for m, r in zip(next_mins, region.region)])
+            esize, width, height, pitch, base = self._block_io_surface(nxt)
             # The sub-group's tile in memory (rows x cols of the stored
             # tensor), and whether K runs along its rows or its columns.
             tile = self.warp_row_tiles if which == "A" else self.warp_col_tiles
             k_on_cols = (which == "A") != transposed
-            rows, cols = (tile, chunk) if k_on_cols else (chunk, tile)
+            rows, cols = (tile, self.chunk) if k_on_cols else (self.chunk, tile)
             # One prefetch covers up to 32 rows x 64 bytes: 16-bit 16 x 2
             # blocks, 8-bit 32 x 2; one block when the width needs it.
             w_elems = 16 if esize == 2 else 32
             if cols % w_elems != 0:
                 continue
             count = 2 if cols % (2 * w_elems) == 0 else 1
-            h = self._largest_divisor(rows, (32, 16, 8, 4, 2, 1))
+            # Split the tile's rows among the sub-groups sharing it (as many
+            # as divide the rows evenly; the rest repeat a slice).
+            sharers = self.block_col_warps if which == "A" else self.block_row_warps
+            split = self._largest_divisor(sharers, tuple(d for d in range(sharers, 0, -1) if rows % d == 0))
+            rows_each = rows // split
+            h = self._largest_divisor(rows_each, (32, 16, 8, 4, 2, 1))
             calls.append(
                 (
                     which,
@@ -460,10 +481,12 @@ class DpasIntrinEmitter:
                     width,
                     height,
                     pitch,
-                    base0,
-                    base1,
+                    next_mins[-2],
+                    next_mins[-1],
                     k_on_cols,
-                    rows // h,
+                    split,
+                    rows_each,
+                    rows_each // h,
                     cols // (w_elems * count),
                     h,
                     w_elems,
@@ -475,7 +498,7 @@ class DpasIntrinEmitter:
 
         # One macro per operand, with the base pointer captured by the
         # closure: a macro loop variable bound to a Buffer would rename it.
-        def make(which, base, esize, width, height, pitch, base0, base1, k_on_cols, n_r, n_c, h, w_elems, count):
+        def make(which, base, esize, width, height, pitch, base0, base1, k_on_cols, split, rows_each, n_r, n_c, h, w_elems, count):
             fn = f"tl::block_prefetch_2d<{esize}, {w_elems}, {h}, {count}>"
             tile_cols = w_elems * count
 
@@ -483,16 +506,17 @@ class DpasIntrinEmitter:
             def _prefetch(thread_binding):
                 _, warp_m, warp_n = self.extract_thread_binding(thread_binding)
                 tile_start = warp_m * warp_row_tiles if which == "A" else warp_n * warp_col_tiles
+                slice_start = ((warp_n if which == "A" else warp_m) % split) * rows_each
                 # No alignment branch: tl::block_prefetch_2d aligns the base
                 # itself, and a branch here costs ~5% of fp16 throughput.
                 for r in T.unroll(n_r):
                     for c in T.unroll(n_c):
                         if k_on_cols:
-                            x = base1 + distance * chunk + c * tile_cols
-                            y = base0 + tile_start + r * h
+                            x = base1 + c * tile_cols
+                            y = base0 + tile_start + slice_start + r * h
                         else:
                             x = base1 + tile_start + c * tile_cols
-                            y = base0 + distance * chunk + r * h
+                            y = base0 + slice_start + r * h
                         T.call_extern("handle", fn, base, width, height, pitch, x, y)
 
             return _prefetch

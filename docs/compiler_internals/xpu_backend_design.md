@@ -1033,7 +1033,7 @@ Left for Phase 3: 2D block loads and prefetch (step 1 done, 9.4), shared-memory 
 **Step 1, global operands (done, opt-in).** `T.gemm` on BMG now accepts A and B as regions of global tensors, for example `T.gemm(A[by * BM : (by + 1) * BM, k * BK : (k + 1) * BK], B[...], C_local)` in place of `T.copy` into shared memory followed by `T.gemm`. The program's semantics are unchanged: only GEMMs written this way take the new path.
 
 - **Loads.** An untransposed, row-major, statically shaped 2D operand is read with 2D block loads straight into DPAS registers (`src/tl_templates/xpu/block_io.h`). A uses `Subgroup2DBlockLoadINTEL` with up to 32 rows per load. B uses `…LoadTransformINTEL`, which returns VNNI form, with up to 64 bytes of row per load. The block-I/O limits are checked at compile time: width and pitch at least 64 B, pitch a multiple of 16 B, 8- or 16-bit elements. 64-byte base alignment is checked at run time, once per GEMM, and selects between two complete K loops: block loads, or per-element loads for a misaligned view, which stays correct (see *Alignment check per GEMM* below). Transposed operands use `…LoadTransposeINTEL`, described below.
-- **Prefetch.** Each K step prefetches each sub-group's A rows and B columns `tl.xpu_prefetch_distance` K tiles ahead (default 1; 0 turns it off) with `Subgroup2DBlockPrefetchINTEL`. Distance 1 beats 2–4. The prefetch has no alignment branch, which cost about 5% of fp16 throughput. `tl::block_prefetch_2d` instead rounds the base down to 64 B: at worst it prefetches up to one cache line off.
+- **Prefetch.** Each GEMM prefetches, with `Subgroup2DBlockPrefetchINTEL`, the A and B tiles that the enclosing loop's iteration `tl.xpu_prefetch_distance` ahead will read (default 1; 0 turns it off). Distance 1 beats 2–4. See *Prefetch targets and B staging, revisited* below. The prefetch has no alignment branch, which cost about 5% of fp16 throughput. `tl::block_prefetch_2d` instead rounds the base down to 64 B: at worst it prefetches up to one cache line off.
 - **int8 staging is packed.** The per-step A and B arrays hold `int16` (two K values) and `int32` (four K values), which is the DPAS register form. With byte arrays, IGC places every byte in its own register slice and spent about 1,600 byte moves per K step converting the block loads to that layout and back. That held int8 at about 33 TOPS.
 
 Measured at 4096³ on one B60, warmed, median of five rounds, against torch in the same run (fp16 `a @ b` 93.9 TFLOPS, int8 `torch._int_mm` 171.5 TOPS):
@@ -1115,6 +1115,24 @@ These numbers include the B staging groups described under flash attention below
 
 int8 loses 1–3% (repeated A/B runs), and every fp16/bf16 layout gains 6–23%.
 
+**Prefetch targets and B staging, revisited.** Two earlier choices were tuned while the per-load branches were still in place, and both were re-measured without them:
+
+- **Prefetch target and split.** The prefetch used to move one K step past the GEMM's own region, which assumes a loop over K. In attention that address lies past the end of the row, so K and V were never prefetched. The lowering now takes the variable of the nearest enclosing serial loop (LowerTileOp passes it to tile ops as `mbar_phase_expr`) and prefetches the operand region at `loop_var + distance`. A tiled GEMM gets its next K tile, attention gets its next K and V tiles, and an operand that does not depend on the loop (attention's Q) is not prefetched. The sub-groups that share an operand tile each prefetch a slice of its rows. Under `FullRow`, every sub-group shares B, and all of them prefetching the whole tile made attention 15% slower.
+- **B staging.** With 16-bit VNNI loads, staging every B tile of the K step before the DPAS is best again (attention P·V: 30 against 23 TFLOPS per load group; GEMMs do not care). With 8-bit VNNI loads, one tile per group, which also makes each load one tile wide, is best (int8 A·B 167 against 159 TOPS). Transposed loads keep the rule of one load per group, widened until it feeds two DPAS: with 8 rows per sub-group, staging every K tile first drops attention from 26.7 to 17.6 TFLOPS.
+
+Together, at 4096³ (256x256 tile, 512 threads, same run):
+
+| GEMM | before | now | torch |
+| --- | --- | --- | --- |
+| fp16 A·B | 84.2 | 85.1 (91%) | 93.9 |
+| fp16 Aᵀ·B | 76.9 | 83.9 (91%) | 92.4 |
+| fp16 A·Bᵀ | 83.3 | 84.7 (91%) | 93.5 |
+| fp16 Aᵀ·Bᵀ | 65.5 | 76.7 (90%) | 85.1 |
+| bf16 A·B | 85.6 | 86.4 (96%) | 89.6 |
+| bf16 Aᵀ·Bᵀ | 65.1 | 76.6 (89%) | 86.5 |
+| int8 A·B (TOPS) | 158.4 | 173.6 (101%) | 171.8 |
+| int8 A·Bᵀ (TOPS) | 163.8 | 171.4 (104%) | 164.1 |
+
 Transposed A trails plain A (62 vs 77 TFLOPS), because each transposed load reads 16 rows × 32 B, half of what a plain A load reads. That is a candidate for tile tuning.
 
 **Epilogue (C → global), measured; no block store.** Each lane of the DPAS accumulator owns one column of an 8x16 tile, so `T.copy(C_local, C)` writes 16 lanes × the element size per row. For fp32 that is a full 64 B line, and the write runs at memory bandwidth (about 485 GB/s). For fp16/bf16 output it is 32 B, half a line, and runs at half bandwidth. With K = 128 at 4096², the fp16 epilogue takes 151 µs of a 223 µs kernel, against torch's 104 µs for the whole GEMM. A microbenchmark of writing a 4096² fp16 matrix from the DPAS layout on the B60 compared the options:
@@ -1137,16 +1155,19 @@ A 32-wide 16-bit block store gives lane l columns 2l and 2l+1 (probed), not the 
 | `tl.xpu_gemm_global_operands`, pass handles 4D tensors and the hoisted Q copy | 16.6 | 32% |
 | plus B staged in load-sized groups | 22.9 | 43% |
 | plus one alignment check per GEMM | 24.5 | 47% |
+| plus B staging re-tuned | 30.3 | 57% |
+| plus prefetch of the next K/V tiles, split across sub-groups | **33.2** | **63%** |
 
 The best tile is block_M = 128, block_N = 64, 256 threads, with 8 rows per sub-group (`FullRow`).
 
-*B staging groups.* The emitter used to stage all of a K step's B tiles before any DPAS. For P·V with D = 128 that is a 16 × 128 fp16 slab, 64 registers live at once, and every load issues before the first DPAS. B is now loaded and consumed one block load at a time: 2 tiles for 16-bit VNNI loads, 4 for int8, and 1 for transposed loads. A group is widened until it feeds at least two DPAS, because with one A tile per sub-group a single DPAS per load leaves the load latency exposed (attention Q·Kᵀ: 19.2 TFLOPS with one tile per group, 22.9 with two). Per-element loads still stage every tile.
+*B staging groups.* The emitter used to stage all of a K step's B tiles before any DPAS. B was then loaded and consumed one block load at a time, widened until a group feeds at least two DPAS (attention Q·Kᵀ: 19.2 TFLOPS with one tile per group, 22.9 with two). That measurement was taken with the per-load alignment branches; the rule now in place is described under *Prefetch targets and B staging, revisited* above.
 
 *Where the time goes* (measured at 22.9 TFLOPS, before the alignment change):
 - **The GEMMs, not the softmax.** With the softmax removed the kernel reaches 25.3 TFLOPS, so the softmax is about 10% of the time. Timed alone, Q·Kᵀ runs at 17.6 TFLOPS and P·V at 29.8.
 - **Row statistics.** Each `[block_M]` fragment (row max, sum, scale and so on) holds every row of the sub-group in every lane, so 16 rows per sub-group cost 16 registers per array. sycl-tla's BMG configuration for D = 128 uses 16 sub-groups of 16 rows (Q tile 256, K/V tile 32). Here that shape spills about 5 KB per thread even with the 256-register file. Without the softmax it does not spill, but it is only 12% faster (28.4 TFLOPS), so a compact layout for row statistics (one row per lane) is worth at most that.
-- **Prefetch.** The prefetch assumes the next tile is one K step further along. In attention the next K/V tile comes from the next iteration of the outer loop, so these prefetches miss. Pointing every sub-group's prefetch at the next K tile by hand made the kernel 15% slower; sycl-tla splits that prefetch across sub-groups instead.
-- **Q in registers.** Loading the Q tile into registers once, as sycl-tla does, made no difference (hand-edited source).
+- **Prefetch.** At the time, the prefetch missed K and V entirely (now fixed, above).
+- **Q in registers.** Loading the Q tile into registers once, as sycl-tla does, made no difference with the per-load branches, and costs 30% without them (hand-edited source, 30.3 → 21.4 TFLOPS), most likely from register pressure.
+- **Sub-group shape** (re-measured after the alignment change). With 8 rows per sub-group, all 16 sub-groups read the whole K tile, and Q·Kᵀ alone runs at 17.0 TFLOPS; with 16 rows per sub-group (128 threads) it runs at 35.5. The full kernel at 16 rows spills (15 KB per thread). Half of that goes away without the `acc_o *= scores_scale` rescale, where the replicated `scores_scale` array is live beside the 128-register accumulator. That is the next item.
 
 **Later in Phase 3:** the flash-attention items above, SLM swizzles for kernels that keep shared operands, and the carver's XPU arch model and tile tuning.
 
