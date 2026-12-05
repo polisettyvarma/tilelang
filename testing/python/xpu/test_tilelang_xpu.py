@@ -11,6 +11,7 @@ import torch
 
 import tilelang
 import tilelang.testing
+from tilelang import tvm as tvm
 from tilelang.backend import create_backend_context
 from tilelang.xpu import language as T
 from tvm.target import Target
@@ -111,9 +112,9 @@ def test_xpu_dialect_exports():
     assert hasattr(T, "Kernel") and hasattr(T, "copy") and hasattr(T, "gemm")
 
 
-def _lower_source(func):
+def _lower_source(func, pass_configs=None):
     target = Target({"kind": "xpu", "arch": "bmg"})
-    with target:
+    with target, tvm.transform.PassContext(config=pass_configs or {}):
         return tilelang.lower(func, target=target, enable_device_compile=False).kernel_source
 
 
@@ -238,6 +239,108 @@ def test_xpu_gemm_int8(kw):
     b = torch.randint(-128, 128, (N, K) if kw.get("trans_B") else (K, N), dtype=torch.int8, device="xpu")
     ref = (a.t() if kw.get("trans_A") else a).cpu().int() @ (b.t() if kw.get("trans_B") else b).cpu().int()
     assert torch.equal(kernel(a, b).cpu(), ref)
+
+
+def _gemm_global(M, N, K, BM, BN, BK, dtype, accum, threads=128, trans_A=False, trans_B=False):
+    """T.gemm straight on global tensor regions, without staging copies."""
+    a_shape = (K, M) if trans_A else (M, K)
+    b_shape = (N, K) if trans_B else (K, N)
+
+    @T.prim_func
+    def main(A: T.Tensor(a_shape, dtype), B: T.Tensor(b_shape, dtype), C: T.Tensor((M, N), accum)):
+        with T.Kernel(T.ceildiv(N, BN), T.ceildiv(M, BM), threads=threads) as (bx, by):
+            C_local = T.alloc_fragment((BM, BN), accum)
+            T.clear(C_local)
+            for k in T.serial(T.ceildiv(K, BK)):
+                rows, ks, cols = slice(by * BM, (by + 1) * BM), slice(k * BK, (k + 1) * BK), slice(bx * BN, (bx + 1) * BN)
+                T.gemm(
+                    A[(ks, rows) if trans_A else (rows, ks)],
+                    B[(cols, ks) if trans_B else (ks, cols)],
+                    C_local,
+                    transpose_A=trans_A,
+                    transpose_B=trans_B,
+                )
+            T.copy(C_local, C[by * BM, bx * BN])
+
+    return main
+
+
+@pytest.mark.parametrize(
+    "dtype,accum,a_load,b_load,prefetch",
+    [
+        (
+            T.float16,
+            T.float32,
+            "tl::block_load_2d<2, 16, 32, 1>",
+            "tl::block_load_2d_vnni<2, 16, 16, 1>",
+            "tl::block_prefetch_2d<2, 16, 32, 2>",
+        ),
+        (T.int8, T.int32, "tl::block_load_2d<1, 32, 32, 1>", "tl::block_load_2d_vnni<1, 16, 32, 1>", "tl::block_prefetch_2d<1, 32, 32, 2>"),
+    ],
+)
+def test_xpu_gemm_global_operands_codegen(dtype, accum, a_load, b_load, prefetch):
+    func = _gemm_global(256, 256, 256, 64, 64, 64, dtype, accum)
+    src = _lower_source(func)
+    assert "#include <tl_templates/xpu/block_io.h>" in src
+    assert a_load in src and b_load in src and prefetch in src
+    # Runtime fallback to per-element loads for a misaligned base.
+    assert "tl::block_io_aligned(A)" in src and "tl::block_io_aligned(B)" in src
+    if dtype == T.int8:
+        # int8 staging is packed into the DPAS register form.
+        assert "short A_local[" in src and "int B_local[" in src
+    # tl.xpu_prefetch_distance=0 turns prefetching off.
+    assert "block_prefetch_2d" not in _lower_source(func, {"tl.xpu_prefetch_distance": 0})
+
+
+def test_xpu_gemm_global_operands_transposed_codegen():
+    # Transposed global operands fall back to per-element loads.
+    src = _lower_source(_gemm_global(256, 256, 256, 64, 64, 32, T.float16, T.float32, trans_A=True, trans_B=True))
+    assert "tl::dpas_m8n16k16(" in src
+    assert "block_load_2d" not in src and "block_prefetch_2d" not in src
+
+
+def test_xpu_gemm_rejects_negative_prefetch_distance():
+    with pytest.raises(Exception, match="tl.xpu_prefetch_distance must be >= 0"):
+        _lower_source(_gemm_global(256, 256, 256, 64, 64, 32, T.float16, T.float32), {"tl.xpu_prefetch_distance": -1})
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize(
+    "dtype,accum,tdtype",
+    [(T.float16, T.float32, torch.float16), (T.bfloat16, T.float32, torch.bfloat16), (T.int8, T.int32, torch.int8)],
+)
+@pytest.mark.parametrize(
+    "kw", [{}, {"trans_A": True}, {"trans_B": True}, {"trans_A": True, "trans_B": True}, {"misaligned": True}, {"prefetch": 0}]
+)
+def test_xpu_gemm_global_operands(dtype, accum, tdtype, kw):
+    M, N, K = 256, 256, 256
+    trans_A, trans_B = kw.get("trans_A", False), kw.get("trans_B", False)
+    BK = 64 if tdtype == torch.int8 else 32
+    pass_configs = {"tl.xpu_prefetch_distance": kw["prefetch"]} if "prefetch" in kw else None
+    func = _gemm_global(M, N, K, 64, 64, BK, dtype, accum, trans_A=trans_A, trans_B=trans_B)
+    kernel = tilelang.compile(func, target="xpu", out_idx=[2], pass_configs=pass_configs)
+    shape_a = (K, M) if trans_A else (M, K)
+    shape_b = (N, K) if trans_B else (K, N)
+
+    def make(shape, extra=0):
+        n = shape[0] * shape[1] + extra
+        if tdtype == torch.int8:
+            return torch.randint(-128, 128, (n,), dtype=tdtype, device="xpu")
+        return torch.randn(n, dtype=tdtype, device="xpu")
+
+    if kw.get("misaligned"):
+        # Base pointer one element off the 64-byte alignment of block loads.
+        a = make(shape_a, 1)[1:].view(shape_a)
+    else:
+        a = make(shape_a).view(shape_a)
+    b = make(shape_b).view(shape_b)
+    ref_a = a.t() if trans_A else a
+    ref_b = b.t() if trans_B else b
+    out = kernel(a, b)
+    if tdtype == torch.int8:
+        assert torch.equal(out.cpu(), ref_a.cpu().int() @ ref_b.cpu().int())
+    else:
+        torch.testing.assert_close(out, ref_a.float() @ ref_b.float(), atol=1e-2, rtol=1e-2)
 
 
 def _attention_pv(S, D, BM, BN, dtype, threads=128):

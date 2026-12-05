@@ -78,11 +78,17 @@ TL_DEVICE void dpas_m8n16k16(float *c, int c_offset, const T *a, int a_offset,
 //   c[m]      = C[m][l]        m = 0..7            (8 x int32)
 // As for 16-bit inputs, the hardware's VNNI form of B (four consecutive k
 // per 32-bit word) is b[] reinterpreted as eight words.
-template <typename T>
-TL_DEVICE void dpas_m8n16k32(int *c, int c_offset, const T *a, int a_offset,
-                             const T *b, int b_offset) {
-  static_assert(sizeof(T) == 1 && std::is_signed_v<T>,
-                "int8 DPAS takes signed 8-bit inputs");
+//
+// A and B may also be passed packed, as eight int16 (two k per word) and
+// eight int32 (four k per word) values with the same bytes. Packed staging
+// arrays keep IGC from splitting every byte into its own register slice;
+// offsets are in elements of the pointer's own type.
+template <typename TA, typename TB>
+TL_DEVICE void dpas_m8n16k32(int *c, int c_offset, const TA *a, int a_offset,
+                             const TB *b, int b_offset) {
+  static_assert(std::is_integral_v<TA> && std::is_integral_v<TB> &&
+                    std::is_signed_v<TA> && std::is_signed_v<TB>,
+                "int8 DPAS takes signed int8 (or packed int16/int32) inputs");
   short8 va;
   int8 vb;
   int8 vc;

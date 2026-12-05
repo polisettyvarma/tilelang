@@ -5,8 +5,8 @@
  * "xpu.dpas" runs the GEMM on the XMX engines through 8x16x16 DPAS tiles
  * (tl::dpas_m8n16k16, and tl::dpas_m8n16k32 for int8). It needs fp16/bf16
  * operands with an fp32 fragment accumulator, or int8 with int32, each operand
- * in shared memory or (untransposed) in registers. Everything
- * else uses scalar FMA on the vector engines ("xpu.fma").
+ * in global memory, shared memory or (untransposed) registers. Everything else
+ * uses scalar FMA on the vector engines ("xpu.fma").
  */
 
 #include "op/gemm.h"
@@ -56,9 +56,11 @@ bool CanUseDpas(const GemmNode &op, int block_size, Target target) {
   } else {
     return false;
   }
-  // Operands come from shared memory or, untransposed, from registers.
+  // Operands come from global memory (T.gemm on tensor regions; 2D block
+  // loads where possible), shared memory or, untransposed, registers.
   auto operand_ok = [](const Buffer &buf, bool transposed) {
-    return IsSharedBuffer(buf) || (IsFragmentBuffer(buf) && !transposed);
+    return IsGlobalBuffer(buf) || IsSharedBuffer(buf) ||
+           (IsFragmentBuffer(buf) && !transposed);
   };
   if (!operand_ok(op.a_, op.transA_) || !operand_ok(op.b_, op.transB_) ||
       !IsFragmentBuffer(op.c_)) {

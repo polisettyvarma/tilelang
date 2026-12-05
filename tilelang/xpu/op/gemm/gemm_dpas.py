@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from tilelang import language as T
+from tilelang import tvm as tvm
+from tilelang.transform.pass_config import PassConfigKey
 from tilelang.tileop.gemm.gemm_base import GemmBase
 from tilelang.transform.simplify import _Simplify
 from tilelang.utils.language import is_fragment, is_full_region, is_shared
@@ -14,13 +16,19 @@ from tvm.target import Target
 # Must match kXPUDPAS in src/xpu/op/gemm.cc.
 GEMM_INST_XPU_DPAS = "xpu.dpas"
 
+# K tiles of look-ahead for 2D block prefetches of global operands. 1 is the
+# best measured on BMG (4096^3 fp16: 70 TFLOPS against 48 without, and 2-4
+# are slower than 1); see PassConfigKey.TL_XPU_PREFETCH_DISTANCE.
+DEFAULT_PREFETCH_DISTANCE = 1
+
 
 class GemmXPUDpas(GemmBase):
     """fp16/bf16 (fp32 accumulator) or int8 (int32 accumulator) GEMM.
 
-    A and B may each be in shared memory or, untransposed, in registers
-    (ss, rs, sr, rr). src/xpu/op/gemm.cc selects this only for those
-    combinations; anything else uses ``xpu.fma``.
+    A and B may each be in global memory (loaded with 2D block loads when
+    possible and prefetched ahead, see ``tl.xpu_prefetch_distance``), shared
+    memory, or, untransposed, in registers. src/xpu/op/gemm.cc selects this
+    only for those combinations; anything else uses ``xpu.fma``.
     """
 
     def _make_emitter(self, target: Target, thread_nums: int, thread_var=None) -> DpasIntrinEmitter:
@@ -61,8 +69,8 @@ class GemmXPUDpas(GemmBase):
         if (a_in_regs and self.trans_A) or (b_in_regs and self.trans_B):
             raise ValueError("xpu.dpas does not support transposed register operands")
         for name, buf, in_regs in (("A", self.A, a_in_regs), ("B", self.B, b_in_regs)):
-            if not in_regs and not is_shared(buf):
-                raise ValueError(f"xpu.dpas needs {name} in shared memory or registers, got {buf.scope()}")
+            if not in_regs and not is_shared(buf) and buf.scope() != "global":
+                raise ValueError(f"xpu.dpas needs {name} in global memory, shared memory or registers, got {buf.scope()}")
         emitter = self._make_emitter(target, thread_bounds.extent, thread_var=thread_var)
         A_region, B_region, C_region = self.ARegion, self.BRegion, self.CRegion
         A_buf, B_buf, C_buf = A_region.buffer, B_region.buffer, C_region.buffer
@@ -72,10 +80,11 @@ class GemmXPUDpas(GemmBase):
         if b_in_regs:
             assert is_full_region(B_region), "Fragment input B must be a full region"
 
-        a_dtype, b_dtype = self.a_dtype, self.b_dtype
-        # Staging arrays for shared operands; never allocated for register ones.
-        a_size = emitter.warp_rows * emitter.local_size_a
-        b_size = emitter.warp_cols * emitter.local_size_b
+        # Per-K-step staging arrays for memory operands (packed for int8);
+        # unused, and removed, for register operands.
+        a_dtype, b_dtype = emitter.stage_a_dtype, emitter.stage_b_dtype
+        a_size = emitter.warp_rows * emitter.stage_size_a
+        b_size = emitter.warp_cols * emitter.stage_size_b
         k_steps = emitter.k_tiles
         clear_accum = self.clear_accum
         # A register operand is indexed by the K step, so unroll the K loop to
@@ -83,12 +92,19 @@ class GemmXPUDpas(GemmBase):
         # private memory.
         k_loop = T.unroll if (a_in_regs or b_in_regs) else T.serial
 
+        config = tvm.transform.PassContext.current().config
+        prefetch_distance = int(config.get(PassConfigKey.TL_XPU_PREFETCH_DISTANCE, DEFAULT_PREFETCH_DISTANCE))
+        if prefetch_distance < 0:
+            raise ValueError(f"{PassConfigKey.TL_XPU_PREFETCH_DISTANCE.value} must be >= 0, got {prefetch_distance}")
+
         @T.prim_func
         def _gemm() -> None:
             A_local = T.alloc_local((a_size,), a_dtype)
             B_local = T.alloc_local((b_size,), b_dtype)
             if clear_accum:
                 T.clear(C_buf)
+            if prefetch_distance > 0:
+                emitter.prefetch(A_region, B_region, prefetch_distance)
             for ki in k_loop(k_steps):
                 if not a_in_regs:
                     emitter.ldmatrix_a(A_local, A_region, ki)
