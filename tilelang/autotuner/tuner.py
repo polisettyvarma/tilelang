@@ -35,7 +35,7 @@ from tilelang.autotuner.param import CompileArgs, ProfileArgs, AutotuneResult
 from tilelang.autotuner.report import TrialReporter
 from tilelang.autotuner.grouped_compile import compile_grouped_unit_tvm_ffi
 from tilelang.utils.language import get_prim_func_name
-from tilelang.utils.device import get_available_cpu_count, get_current_device
+from tilelang.utils.device import IS_XPU, get_available_cpu_count, get_current_device
 from tilelang.autotuner.capture import get_autotune_inputs
 from tilelang.engine.param import KernelParam
 from tilelang import __version__
@@ -497,26 +497,26 @@ class AutoTuner:
         futures: list[concurrent.futures.Future] = []
         future_to_unit: dict[concurrent.futures.Future, list[UnitItem]] = {}
 
-        def cuda_device_wrapper(func: Callable[..., Any], device: int):
+        def device_wrapper(func: Callable[..., Any], set_device: Callable[[int], None], device: int):
+            # Worker threads start on device 0; bind them to the caller's device.
             def inner(**config_arg):
-                torch.cuda.set_device(device)
+                set_device(device)
                 return func(**config_arg)
 
             return inner
 
-        def get_compile_func():
-            compile_impl = compile_func
+        def bind_to_current_device(func: Callable[..., Any]) -> Callable[..., Any]:
             if torch.cuda.is_available():
-                device = torch.cuda.current_device()
-                compile_impl = cuda_device_wrapper(compile_func, device)
-            return compile_impl
+                return device_wrapper(func, torch.cuda.set_device, torch.cuda.current_device())
+            if IS_XPU:
+                return device_wrapper(func, torch.xpu.set_device, torch.xpu.current_device())
+            return func
+
+        def get_compile_func():
+            return bind_to_current_device(compile_func)
 
         def get_elaborate_func():
-            elaborate_impl = elaborate_func
-            if torch.cuda.is_available():
-                device = torch.cuda.current_device()
-                elaborate_impl = cuda_device_wrapper(elaborate_func, device)
-            return elaborate_impl
+            return bind_to_current_device(elaborate_func)
 
         def compile_unit(unit_items: list[UnitItem], per_config_pass_configs=None):
             if grouped_compile_active:
@@ -574,14 +574,20 @@ class AutoTuner:
         timeout: int,
         worker_state: _BenchmarkWorkerState,
     ) -> None:
-        if target_kind == "cuda":
+        if target_kind in ("cuda", "xpu"):
+            set_device = torch.xpu.set_device if target_kind == "xpu" else torch.cuda.set_device
             try:
-                torch.cuda.set_device(worker_device)
+                set_device(worker_device)
             except Exception:
-                logger.warning("Failed to bind benchmark worker to cuda:%s", worker_device)
+                logger.warning("Failed to bind benchmark worker to %s:%s", target_kind, worker_device)
                 logger.debug("Error: %s", traceback.format_exc())
 
-        benchmark_device = worker_device if torch.cuda.is_available() and target_kind == "cuda" else None
+        if torch.cuda.is_available() and target_kind == "cuda":
+            benchmark_device = worker_device
+        elif target_kind == "xpu" and IS_XPU:
+            benchmark_device = torch.device("xpu", worker_device)
+        else:
+            benchmark_device = None
 
         def _call_benchmark_target(
             jit_kernel: tilelang.JITKernel,
@@ -598,6 +604,9 @@ class AutoTuner:
 
             if benchmark_device is None:
                 return invoke()
+            if isinstance(benchmark_device, torch.device) and benchmark_device.type == "xpu":
+                with torch.xpu.device(benchmark_device):
+                    return invoke()
             with torch.cuda.device(benchmark_device):
                 return invoke()
 
@@ -770,7 +779,12 @@ class AutoTuner:
         benchmark_devices: list[int] | None,
         target_kind: str,
     ) -> tuple[bool, list[int]]:
-        current_device = torch.cuda.current_device() if torch.cuda.is_available() else 0
+        if torch.cuda.is_available():
+            current_device = torch.cuda.current_device()
+        elif target_kind == "xpu" and IS_XPU:
+            current_device = torch.xpu.current_device()
+        else:
+            current_device = 0
         single_device = [current_device]
 
         if not benchmark_multi_gpu:
