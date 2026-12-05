@@ -144,6 +144,7 @@ void CodeGenTileLangXPU::EmitPreamble_(std::ostream &os) const {
   os << "#include <tl_templates/xpu/scan.h>\n";
   os << "#include <tl_templates/xpu/dpas.h>\n";
   os << "#include <tl_templates/xpu/block_io.h>\n";
+  os << "#include <tl_templates/xpu/threadblock_swizzle.h>\n";
   os << "\n";
 }
 
@@ -171,6 +172,7 @@ void CodeGenTileLangXPU::AddFunction(const GlobalVar &gvar, const PrimFunc &f) {
   }
 
   slm_bytes_ = 0;
+  block_idx_vars_[0] = block_idx_vars_[1] = std::nullopt;
   kernel_name_ = static_cast<std::string>(global_symbol.value());
 
   PrintFuncPrefix(stream);
@@ -223,6 +225,9 @@ void CodeGenTileLangXPU::BindThreadIndex(const IterVar &iv) {
     os << "__tl_item.get_local_id(" << SyclDim(tag[10]) << ")";
   } else if (tag.compare(0, 9, "blockIdx.") == 0 && tag.size() == 10) {
     os << "__tl_item.get_group(" << SyclDim(tag[9]) << ")";
+    if (tag[9] == 'x' || tag[9] == 'y') {
+      block_idx_vars_[tag[9] - 'x'] = iv->var;
+    }
   } else {
     TVM_FFI_THROW(InternalError)
         << "XPU codegen does not support thread tag " << tag;
@@ -806,8 +811,35 @@ void CodeGenTileLangXPU::VisitStmt_(const AttrStmtNode *op) {
     return;
   }
   if (op->attr_key == "threadblock_swizzle_pattern") {
-    TVM_FFI_THROW(ValueError)
-        << "T.use_swizzle is not supported by the XPU backend yet";
+    // T.use_swizzle: remap the work-group indices used below the attribute,
+    // as the CUDA codegen does by shadowing blockIdx.
+    const auto *call = op->value.as<CallNode>();
+    TVM_FFI_ICHECK(call && call->op.same_as(builtin::tvm_tuple()) &&
+                   call->args.size() == 2)
+        << "threadblock_swizzle_pattern expects tvm_tuple(device_func, "
+           "panel_size)";
+    const auto *func = call->args[0].as<StringImmNode>();
+    const auto *panel = call->args[1].as<IntImmNode>();
+    TVM_FFI_ICHECK(func && panel && panel->value > 0);
+    if (func->value != "rasterization2DRow" &&
+        func->value != "rasterization2DColumn") {
+      TVM_FFI_THROW(ValueError) << "T.use_swizzle order " << func->value
+                                << " is not supported by the XPU backend";
+    }
+    const std::string block = name_supply_->FreshName("__tl_block");
+    PrintIndent();
+    stream << "const tl::BlockIndex " << block << " = tl::" << func->value
+           << "<" << panel->value << ">(__tl_item);\n";
+    const char *fields[] = {".x", ".y"};
+    for (int i = 0; i < 2; ++i) {
+      if (block_idx_vars_[i].has_value()) {
+        const Var var = block_idx_vars_[i].value();
+        var_idmap_[var.get()] =
+            CastFromTo(block + fields[i], DataType::UInt(32), var.dtype());
+      }
+    }
+    PrintStmt(op->body);
+    return;
   }
   CodeGenC::VisitStmt_(op);
 }

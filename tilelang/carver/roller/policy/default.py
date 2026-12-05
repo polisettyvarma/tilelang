@@ -107,9 +107,7 @@ class DefaultPolicy:
             steps[i] = sorted(steps[i])
         visited_tiles = {}
         queue = PriorityQueue()
-
-        def prio(td: TileDict):
-            return (td.traffic + 1) * td.num_wave
+        prio = self.tile_priority
 
         def add_to_queue(tile):
             if tuple(tile) in visited_tiles:
@@ -132,6 +130,10 @@ class DefaultPolicy:
         visited_tiles = filter(lambda td: td.valid, visited_tiles.values())
         sorted_tiles = sorted(visited_tiles, key=lambda td: prio(td))
         return sorted_tiles
+
+    def tile_priority(self, td: TileDict):
+        """Orders candidate tiles in the search; smaller is better."""
+        return (td.traffic + 1) * td.num_wave
 
     def get_base_tile(self):
         """

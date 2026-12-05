@@ -203,6 +203,71 @@ def test_xpu_shared_memory_limit():
         _lower_source(main)
 
 
+def _swizzled_copy(M, N, BM, BN, panel, order):
+    @T.prim_func
+    def main(A: T.Tensor((M, N), T.float32), B: T.Tensor((M, N), T.float32)):
+        with T.Kernel(T.ceildiv(N, BN), T.ceildiv(M, BM), threads=128) as (bx, by):
+            T.use_swizzle(panel_size=panel, order=order)
+            for i, j in T.Parallel(BM, BN):
+                B[by * BM + i, bx * BN + j] = A[by * BM + i, bx * BN + j] + by * 1000 + bx
+
+    return main
+
+
+@pytest.mark.parametrize("order, func", [("row", "rasterization2DRow"), ("column", "rasterization2DColumn")])
+def test_xpu_swizzle_codegen(order, func):
+    src = _lower_source(_swizzled_copy(256, 256, 32, 32, 4, order))
+    assert f"const tl::BlockIndex __tl_block = tl::{func}<4>(__tl_item);" in src
+    # Work-group indices below the attribute come from the swizzle.
+    body = src[src.index("__tl_block =") :]
+    assert "__tl_block.x" in body and "__tl_block.y" in body and "get_group(" not in body
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("order", ["row", "column"])
+def test_xpu_swizzle(order):
+    # A 5 x 7 grid of tiles: the last panel of 4 is partial either way.
+    M, N, BM, BN = 160, 224, 32, 32
+    kernel = tilelang.compile(_swizzled_copy(M, N, BM, BN, 4, order), target="xpu")
+    a = torch.randn(M, N, device="xpu")
+    b = torch.empty_like(a)
+    kernel(a, b)
+    rows = torch.arange(M, device="xpu")[:, None] // BM
+    cols = torch.arange(N, device="xpu")[None, :] // BN
+    torch.testing.assert_close(b, a + rows * 1000 + cols)
+
+
+def _carver_hints(dtype, accum, M=4096, N=4096, K=4096, topk=4):
+    from tilelang.carver.arch import XPU, get_arch
+    from tilelang.carver.template import MatmulTemplate
+
+    arch = get_arch(Target({"kind": "xpu", "arch": "bmg"}))
+    assert isinstance(arch, XPU) and arch.warp_size == 16
+    template = MatmulTemplate(M=M, N=N, K=K, in_dtype=dtype, out_dtype=accum, accum_dtype=accum).with_arch(arch)
+    return [(h.block, (h.block[0] // h.warp[0]) * (h.block[1] // h.warp[1]) * 16, h.rstep[0]) for h in template.recommend_hints(topk=topk)]
+
+
+@pytest.mark.parametrize("dtype, accum, rstep", [("float16", "float32", 32), ("bfloat16", "float32", 32), ("int8", "int32", 64)])
+def test_xpu_carver_matmul_hints(dtype, accum, rstep):
+    # The measured best BMG tile at 4096^3: 256x256, 2048 accumulators per
+    # sub-group (512 threads), one 64-byte block load of K per step.
+    hints = _carver_hints(dtype, accum)
+    assert hints[:2] == [([256, 256], 512, rstep), ([256, 256], 1024, rstep)]
+    # No sub-group holds more than 2048 accumulators (4096 spills).
+    assert all(block[0] * block[1] // (threads // 16) <= 2048 for block, threads, _ in hints)
+
+
+def test_xpu_carver_rejects_unsupported_precision():
+    # float32 inputs have no DPAS form; the roller falls back to SIMT hints.
+    from tilelang.carver.arch import get_arch
+    from tilelang.carver.template import MatmulTemplate
+
+    arch = get_arch(Target({"kind": "xpu", "arch": "bmg"}))
+    template = MatmulTemplate(M=1024, N=1024, K=1024, in_dtype="float32", out_dtype="float32", accum_dtype="float32").with_arch(arch)
+    hints = template.recommend_hints(topk=1)
+    assert hints and not hints[0].use_tc
+
+
 @tilelang.testing.requires_xpu
 def test_xpu_vector_add():
     N = 1 << 20

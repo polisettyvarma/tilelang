@@ -9,9 +9,16 @@ from ..node import PrimFuncNode
 from .common import coalesced_factor, factorize, get_all_factors
 from .default import DefaultPolicy
 from ..rasterization import NoRasterization, Rasterization2DColumn
-from ...arch import is_cuda_arch, is_rdna_arch
+from ...arch import is_cuda_arch, is_rdna_arch, is_xpu_arch
 
 logger = logging.getLogger(__name__)
+
+# XPU: accumulator registers (32-bit) per sub-group the tiles aim for. 2048
+# fills half of the 256-GRF register file, leaving room for operands; a sub-
+# group with 4096 spills (BMG 4096^3 fp16: 4 vs 85 TFLOPS).
+_XPU_ACC_REGS_PER_SUB_GROUP = 2048
+# Hardware threads per Xe-core in 256-GRF mode; one sub-group each.
+_XPU_SUB_GROUP_SLOTS = 32
 
 
 class TensorCorePolicy(DefaultPolicy):
@@ -95,6 +102,10 @@ class TensorCorePolicy(DefaultPolicy):
             rdna_basic = self.arch.tuning.reduction_step_for_dtype_bits(reduce_input_dtype.bits)
             if rdna_basic is not None:
                 basic = rdna_basic
+        elif is_xpu_arch(self.arch):
+            # One 64-byte 2D block load per row: K=32 for 16-bit inputs, 64
+            # for int8 (BMG 4096^3 fp16: 84.8 vs 83.5 TFLOPS for K=64).
+            basic = 64 * 8 // reduce_input_dtype.bits
 
         result = {}
         for iter_info in node.raxis:
@@ -109,6 +120,10 @@ class TensorCorePolicy(DefaultPolicy):
         return result
 
     def _expand_reduce_axis(self, td: TileDict):
+        if is_xpu_arch(self.arch):
+            # The 2D block loads read the K step chosen in _assign_reduce_step;
+            # deeper steps only grow the per-sub-group operand registers.
+            return
         if is_rdna_arch(self.arch):
             # RDNA WMMA benefits from considering wide output tiles such as
             # 64x256 that only fit with smaller K tiles.  Start from the RDNA
@@ -225,6 +240,64 @@ class TensorCorePolicy(DefaultPolicy):
                 if any([y % x for x, y in zip(td.tile_map[node], node.get_space_dim())]):
                     return False
         return super().check_tile_shape_isvalid(td)
+
+    def _xpu_acc_regs(self, td: TileDict) -> int:
+        """32-bit accumulator registers a work-group holds for this tile."""
+        regs = 0
+        for node in self.ordered_nodes:
+            intrin_info = node.get_tag("intrin_info")
+            bits = tvm.DataType(intrin_info["out_dtype"]).bits if intrin_info else 32
+            regs = max(regs, int(np.prod(td.get_tile(node))) * bits // 32)
+        return regs
+
+    def _xpu_sub_groups(self, td: TileDict) -> int:
+        return max(1, self._xpu_acc_regs(td) // _XPU_ACC_REGS_PER_SUB_GROUP)
+
+    def compute_tile_dict(self, output_tile: list[int], rstep_map) -> TileDict:
+        td = super().compute_tile_dict(output_tile, rstep_map)
+        if not is_xpu_arch(self.arch) or not td.valid:
+            return td
+        # A work-group runs on one Xe-core; its sub-groups share the core's
+        # hardware threads.
+        sub_groups = self._xpu_sub_groups(td)
+        if sub_groups > _XPU_SUB_GROUP_SLOTS:
+            td.valid = False
+            return td
+        td.block_per_SM = max(1, min(self.arch.max_smem_usage // max(td.smem_cost, 1), _XPU_SUB_GROUP_SLOTS // sub_groups))
+        td.num_wave = int(np.ceil(td.grid_size / (td.block_per_SM * self.arch.compute_max_core)))
+        return td
+
+    def tile_priority(self, td: TileDict):
+        if not is_xpu_arch(self.arch):
+            return super().tile_priority(td)
+        # Rank by the whole grid's operand traffic, scaled up by the share of
+        # Xe-cores left idle when the grid does not divide evenly over them.
+        # Counting cores rather than work-group slots keeps a small grid
+        # spread out: at 128x4096x4096 fp16, 16 work-groups of 128x256 (36.3
+        # TFLOPS) beat 8 of 128x512 (30.6).
+        cores = self.arch.compute_max_core
+        utilization = td.grid_size / (-(-td.grid_size // cores) * cores)
+        return (td.traffic + 1) * td.grid_size / utilization
+
+    def recommend_block_size(self, td: TileDict) -> list[int]:
+        if not is_xpu_arch(self.arch):
+            return super().recommend_block_size(td)
+        # Aim each sub-group at _XPU_ACC_REGS_PER_SUB_GROUP accumulators, or
+        # half as many. Small grids, under four work-groups per Xe-core, favor
+        # the smaller per-sub-group share (BMG fp16 256x256 tiles, 1024 vs 512
+        # threads: 512x4096x4096 69.4 vs 59.8, 2048^3 69.8 vs 58.7; 4096^3
+        # 81.3 vs 84.8 TFLOPS).
+        sub_groups = self._xpu_sub_groups(td)
+        counts = [sub_groups, 2 * sub_groups]
+        if td.grid_size < 4 * self.arch.compute_max_core:
+            counts.reverse()
+        sizes = [n * self.arch.warp_size for n in counts]
+        return [n for n in sizes if n <= 1024]
+
+    def assign_block_size(self, td: TileDict, topk=1):
+        if is_xpu_arch(self.arch):
+            topk = max(topk, 2)
+        yield from super().assign_block_size(td, topk)
 
     def score_block_size(self, n):
         base_score = super().score_block_size(n)

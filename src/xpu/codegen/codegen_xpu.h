@@ -83,6 +83,8 @@ private:
   // its name for diagnostics.
   int64_t slm_bytes_{0};
   std::string kernel_name_;
+  // blockIdx.x and blockIdx.y of the kernel being emitted, for T.use_swizzle.
+  ffi::Optional<Var> block_idx_vars_[2];
 };
 
 } // namespace codegen

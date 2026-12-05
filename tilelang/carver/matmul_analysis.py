@@ -20,6 +20,7 @@ from tvm.tirx.stmt_functor import pre_order_visit
 from .arch import get_arch, is_tensorcore_supported_precision
 from .arch.cuda import check_sm_version
 from .arch.rdna import _get_rdna_tuning_config
+from .arch.xpu import is_xpu_dpas_supported_precision
 from tilelang.rocm.target import target_get_mcpu, target_is_rdna
 import logging
 
@@ -546,14 +547,17 @@ def get_tensorized_func_and_tags(
     def is_rdna_wmma_target(target: Target) -> bool:
         return target.kind.name == "hip" and target_is_rdna(target)
 
+    def is_xpu_dpas_target(target: Target) -> bool:
+        return target.kind.name == "xpu"
+
     def analysis_tensorcore_tags(sch: Schedule, block: SBlockRV, target: Target) -> bool | dict:
         tags: dict[str, list[int] | int] = {}
         block_stmt = sch.get(block)
 
-        # Tensorized schedules are supported by NVIDIA Tensor Cores and by RDNA
-        # WMMA on HIP/gfx11+ targets.  Other targets fall back to the default
-        # Roller policy.
-        if not is_cuda_tensorcore_target(target) and not is_rdna_wmma_target(target):
+        # Tensorized schedules are supported by NVIDIA Tensor Cores, by RDNA
+        # WMMA on HIP/gfx11+ targets and by DPAS on XPU.  Other targets fall
+        # back to the default Roller policy.
+        if not (is_cuda_tensorcore_target(target) or is_rdna_wmma_target(target) or is_xpu_dpas_target(target)):
             return False
         # analysis tensorcore axis
         # todo(lei): maybe we can remove this in the future
@@ -634,7 +638,7 @@ def get_tensorized_func_and_tags(
         return func, None
 
     block_stmt = sch.get(main_block)
-    if is_cuda_tensorcore_target(target) or is_rdna_wmma_target(target):
+    if is_cuda_tensorcore_target(target) or is_rdna_wmma_target(target) or is_xpu_dpas_target(target):
         in_dtype, out_dtype = get_in_out_dtypes(block_stmt)
         if is_cuda_tensorcore_target(target):
             if not is_tensorcore_supported_precision(in_dtype, out_dtype, arch=get_arch(target)):
@@ -642,6 +646,9 @@ def get_tensorized_func_and_tags(
                 return func, None
         elif is_rdna_wmma_target(target) and (str(in_dtype), str(out_dtype)) not in {("float16", "float32")}:
             logger.debug(f"The input and output dtype ({in_dtype}, {out_dtype})is not supported by RDNA WMMA")
+            return func, None
+        elif is_xpu_dpas_target(target) and not is_xpu_dpas_supported_precision(in_dtype, out_dtype):
+            logger.debug(f"The input and output dtype ({in_dtype}, {out_dtype})is not supported by XPU DPAS")
             return func, None
 
         # reindex and transform functions

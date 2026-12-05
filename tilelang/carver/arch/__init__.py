@@ -6,6 +6,7 @@ from .cpu import *
 from .cdna import *
 from .rdna import *
 from .metal import *
+from .xpu import *
 from tvm.target import Target
 import torch
 from tilelang.backend.target import determine_target
@@ -28,6 +29,8 @@ def get_arch(target: str | Target = "cuda") -> TileDevice:
         return CDNA(target)
     elif target.kind.name == "metal":
         return METAL(target)
+    elif target.kind.name == "xpu":
+        return XPU(target)
     else:
         raise ValueError(f"Unsupported target: {target.kind.name}")
 
@@ -41,6 +44,8 @@ def auto_infer_current_arch() -> TileDevice:
         return get_arch("cuda")
     elif torch.mps.is_available():
         return get_arch("metal")
+    elif hasattr(torch, "xpu") and torch.xpu.is_available():
+        return get_arch("xpu")
     else:
         return get_arch("llvm")
 
@@ -57,9 +62,11 @@ __all__ = [
     "is_cdna_arch",
     "is_rdna_arch",
     "is_metal_arch",
+    "is_xpu_arch",
     "CUDA",
     "CDNA",
     "RDNA",
     "METAL",
+    "XPU",
     "CPU",
 ]
