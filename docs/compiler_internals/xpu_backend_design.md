@@ -1192,6 +1192,19 @@ SDPA runs at 53 / 44 TFLOPS for fp16 and 56 / 45 for bf16 (non-causal / causal).
 
 The varlen kernels keep their shared operands. Their tile offsets come from `cu_seqlens` (memory reads), and a tile can run past the end of a sequence, so the pass cannot prove the rewrite safe.
 
+**Backward attention (surveyed, not tuned).** `example_mha_bwd_bhsd`, `example_mha_bwd_bshd` and `example_gqa_bwd` (4 query heads per KV head) run unchanged on XPU: the forward kernel, the Delta preprocess, the main backward kernel with its fp32 `T.atomic_add` into dQ (the example's dQ layout annotation is self-consistent, so it works on any target), and the dQ postprocess. dQ, dK and dV match float32 SDPA gradients to within 7e-4 relative, causal and not, with and without global operands. Throughput is far behind. At B = 1, H = 32, S = 4096, D = 128, fp16, main backward kernel only, against SDPA's backward (17.8 ms non-causal, 19.3 ms causal):
+
+| Backward kernel | non-causal | causal |
+| --- | --- | --- |
+| example config (64x32, 128 threads), operands through SLM | 446 ms | |
+| same, `tl.xpu_gemm_global_operands` | 77.9 ms (23%) | 36.6 ms (53%) |
+| 128x32, 256 threads, global operands | 61.2 ms (29%) | 35.1 ms (55%) |
+
+- **Operands through SLM** run at 1.5 TFLOPS. The kernel spills 6 KB per thread, and every operand load is per element. Global operands remove the spill except for 1.5 KB, and make every operand a 2D block load except `dsT_shared`. That is the transposed A of the dQ GEMM, which is produced in registers and must cross sub-groups.
+- **dQ** costs about 30% (77.9 → 52.6 ms without it). The atomics are about 5% of that. Loading `dsT_shared` as 16-byte vectors instead of elements changes nothing: IGC already merges the loads.
+- **Shape.** Every GEMM runs 8 rows per sub-group, with all sub-groups reading the same B tile (Q or dO). That is the shape that is weakest in forward attention too, and the remaining gap mostly comes from there. It overlaps with the row-statistics and tile-tuning items below.
+- **Layout inference** rejects block_M = 64 with 256 threads ("loop threads read elements that qkT holds on other threads"). With 4 rows per sub-group, the GEMM producing `qkT` and the one consuming `dsT_cast` split the work differently. The examples do not use that configuration.
+
 **Later in Phase 3:** the flash-attention items above, SLM swizzles for kernels that keep shared operands, and the carver's XPU arch model and tile tuning.
 
 ## 10. Risks & Open Questions
