@@ -23,7 +23,7 @@ DEFAULT_PREFETCH_DISTANCE = 1
 
 
 class GemmXPUDpas(GemmBase):
-    """fp16/bf16 (fp32 accumulator) or int8 (int32 accumulator) GEMM.
+    """fp16/bf16 (fp32 or same-type accumulator) or int8 (int32) GEMM.
 
     A and B may each be in global memory (loaded with 2D block loads when
     possible and prefetched ahead, see ``tl.xpu_prefetch_distance``), shared

@@ -133,6 +133,8 @@ def test_xpu_source_codegen():
     [
         (T.float16, T.float32, "tl::dpas_m8n16k16("),
         (T.bfloat16, T.float32, "tl::dpas_m8n16k16("),
+        (T.float16, T.float16, "tl::dpas_m8n16k16("),
+        (T.bfloat16, T.bfloat16, "tl::dpas_m8n16k16("),
         (T.int8, T.int32, "tl::dpas_m8n16k32("),
         (T.float32, T.float32, None),
     ],
@@ -427,6 +429,27 @@ def test_xpu_gemm_global_operands_pass_runs(dtype, accum, tdtype, BK, kw):
         assert torch.equal(out.cpu(), ref_a.cpu().int() @ ref_b.cpu().int())
     else:
         torch.testing.assert_close(out, ref_a.float() @ ref_b.float(), atol=1e-2, rtol=1e-2)
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("dtype,tdtype", [(T.float16, torch.float16), (T.bfloat16, torch.bfloat16)])
+@pytest.mark.parametrize("kw", [{}, {"a_regs": True}, {"global_operands": True}])
+def test_xpu_gemm_16bit_accumulator(dtype, tdtype, kw):
+    # C accumulates in the input type. Entries in {-1, 0, 1} keep every
+    # partial sum an integer of magnitude <= K = 128, exact in fp16 and bf16.
+    kw = dict(kw)
+    pass_configs = GLOBAL_OPERANDS if kw.pop("global_operands", False) else None
+    M, N, K = 256, 256, 128
+    kernel = tilelang.compile(_gemm(M, N, K, 64, 64, 32, dtype, accum=dtype, **kw), target="xpu", out_idx=[2], pass_configs=pass_configs)
+    src = kernel.get_kernel_source()
+    assert "tl::dpas_m8n16k16(" in src
+    if pass_configs:
+        assert "block_load_2d" in src
+    a = torch.randint(-1, 2, (M, K), device="xpu").to(tdtype)
+    b = torch.randint(-1, 2, (K, N), device="xpu").to(tdtype)
+    out = kernel(a, b)
+    assert out.dtype == tdtype
+    assert torch.equal(out.float().cpu(), a.float().cpu() @ b.float().cpu())
 
 
 def _attention_pv(S, D, BM, BN, dtype, threads=128):
