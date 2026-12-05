@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+
 from tilelang import language as T
 from tilelang import tvm as tvm
 from tilelang.transform.pass_config import PassConfigKey
@@ -85,10 +87,12 @@ class GemmXPUDpas(GemmBase):
         a_dtype, b_dtype = emitter.stage_a_dtype, emitter.stage_b_dtype
         # B is staged and consumed one group of tiles at a time (one block
         # load's worth): fewer live registers, and loads interleave with DPAS.
-        b_group = emitter.warp_cols if b_in_regs else emitter.b_group_tiles(B_region)
-        b_groups = emitter.warp_cols // b_group
+        # The per-element fallback stages all of B's tiles at once, so the
+        # array has room for them; the block-load loop uses the first group.
         a_size = emitter.warp_rows * emitter.stage_size_a
-        b_size = b_group * emitter.stage_size_b
+        b_size = emitter.warp_cols * emitter.stage_size_b
+        bases = emitter.block_io_bases(None if a_in_regs else A_region, None if b_in_regs else B_region)
+        aligned = functools.reduce(tirx.And, [tirx.call_extern("bool", "tl::block_io_aligned", base) for base in bases]) if bases else None
         k_steps = emitter.k_tiles
         clear_accum = self.clear_accum
         # A register operand is indexed by the K step, so unroll the K loop to
@@ -101,6 +105,17 @@ class GemmXPUDpas(GemmBase):
         if prefetch_distance < 0:
             raise ValueError(f"{PassConfigKey.TL_XPU_PREFETCH_DISTANCE.value} must be >= 0, got {prefetch_distance}")
 
+        @T.macro
+        def k_steps_loop(A_local, B_local, block_io):
+            group = emitter.warp_cols if b_in_regs else emitter.b_group_tiles(B_region, block_io=block_io)
+            for ki in k_loop(k_steps):
+                if not a_in_regs:
+                    emitter.ldmatrix_a(A_local, A_region, ki, block_io=block_io)
+                for g in T.unroll(emitter.warp_cols // group):
+                    if not b_in_regs:
+                        emitter.ldmatrix_b(B_local, B_region, ki, g * group, group, block_io=block_io)
+                    emitter.dpas(A_buf if a_in_regs else A_local, B_buf if b_in_regs else B_local, C_buf, ki, g * group, group)
+
         @T.prim_func
         def _gemm() -> None:
             A_local = T.alloc_local((a_size,), a_dtype)
@@ -109,12 +124,15 @@ class GemmXPUDpas(GemmBase):
                 T.clear(C_buf)
             if prefetch_distance > 0:
                 emitter.prefetch(A_region, B_region, prefetch_distance)
-            for ki in k_loop(k_steps):
-                if not a_in_regs:
-                    emitter.ldmatrix_a(A_local, A_region, ki)
-                for g in T.unroll(b_groups):
-                    if not b_in_regs:
-                        emitter.ldmatrix_b(B_local, B_region, ki, g * b_group, b_group)
-                    emitter.dpas(A_buf if a_in_regs else A_local, B_buf if b_in_regs else B_local, C_buf, ki, g * b_group, b_group)
+            # 2D block loads need 64-byte aligned bases, known only at run
+            # time. Check once and run one of two whole K loops: a check per
+            # load splits the loop into basic blocks, and IGC then waits for
+            # each load before its DPAS (fp16 4096^3: 77 vs 84 TFLOPS).
+            if aligned is None:
+                k_steps_loop(A_local, B_local, False)
+            elif aligned:
+                k_steps_loop(A_local, B_local, True)
+            else:
+                k_steps_loop(A_local, B_local, False)
 
         return _Simplify(_gemm, inline_let=True)
