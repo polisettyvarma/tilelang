@@ -18,6 +18,10 @@ of sub-group ``t // 16 = warp_n * block_row_warps + warp_m``. Each sub-group
 owns a ``warp_row_tiles x warp_col_tiles`` block of C, made of
 ``warp_rows x warp_cols`` DPAS tiles.
 
+For int8 the per-step staging arrays are packed (see ``stage_*``): A as
+``a16[i * 8 + m] = A[m][2l] | A[m][2l + 1] << 8`` and B as
+``b32[j * 8 + q] = B[4q][l] | ... | B[4q + 3][l] << 24``.
+
 A or B may also live in registers (a fragment). Their per-thread order is
 tile-major, then K tile, then the values of one DPAS operand; for 16-bit A,
 ``A[i][k] -> ((i_tile * k_tiles + k // 16) * 8 + i % 8)`` on lane ``k % 16``.
@@ -95,6 +99,15 @@ class DpasIntrinEmitter:
         self.warp_rows = warp_row_tiles // self.M_DIM
         self.warp_cols = warp_col_tiles // self.N_DIM
         self.k_tiles = chunk // k_dim
+        # Per-K-step staging arrays (filled by ldmatrix_a/b). int8 operands are
+        # staged packed, one int16 per two K values of A and one int32 per
+        # four of B (the DPAS register form), so the 2D block loads land in
+        # place; a byte array would make IGC shuffle every byte.
+        self.packed = str(a_dtype) == "int8"
+        self.stage_a_dtype = "int16" if self.packed else str(a_dtype)
+        self.stage_b_dtype = "int32" if self.packed else str(b_dtype)
+        self.stage_size_a = self.M_DIM
+        self.stage_size_b = k_dim // 4 if self.packed else k_dim
 
     # Thread binding -----------------------------------------------------
 
@@ -113,11 +126,53 @@ class DpasIntrinEmitter:
         warp_n = (thread_id // (sg * self.block_row_warps)) % self.block_col_warps
         return lane, warp_m, warp_n
 
-    # Shared -> registers ------------------------------------------------
+    # Operand loads ------------------------------------------------------
+    #
+    # A and B come from shared memory or, when T.gemm is given global tensor
+    # regions, straight from global memory. Untransposed global operands that
+    # satisfy the 2D block I/O limits use one block load per tile group
+    # (src/tl_templates/xpu/block_io.h); everything else, and a global base
+    # that turns out not to be 64-byte aligned at run time, uses per-element
+    # loads.
+
+    @staticmethod
+    def _block_io_params(region: BufferRegion, transposed: bool):
+        """(element bytes, width bytes, height, pitch bytes) for a 2D block load, or None."""
+        buf = region.buffer
+        if buf.scope() != "global" or transposed or len(buf.shape) != 2:
+            return None
+        if not all(isinstance(d, tirx.IntImm) for d in buf.shape):
+            return None
+        rows, cols = (int(d) for d in buf.shape)
+        # Row-major and contiguous: no strides, or exactly (cols, 1).
+        strides = list(buf.strides)
+        if strides and not (all(isinstance(st, tirx.IntImm) for st in strides) and [int(st) for st in strides] == [cols, 1]):
+            return None
+        esize = tvm.DataType(buf.dtype).bits // 8
+        width = cols * esize
+        if esize not in (1, 2) or width < 64 or width % 16 != 0 or width >= 1 << 24 or rows >= 1 << 24:
+            return None
+        return esize, width, rows, width
+
+    @staticmethod
+    def _largest_divisor(n: int, options: tuple[int, ...]) -> int:
+        return next(o for o in options if n % o == 0)
+
+    @staticmethod
+    def _pack_bytes(values, dtype: str) -> PrimExpr:
+        """Little-endian pack of int8 `values` into one `dtype` word."""
+        word = None
+        for t, v in enumerate(values):
+            byte = tirx.Cast("uint32", v) & tirx.const(0xFF, "uint32")
+            if t:
+                byte = byte << tirx.const(8 * t, "uint32")
+            word = byte if word is None else word | byte
+        return tirx.Cast(dtype, word)
 
     def ldmatrix_a(self, A_local_buf: Buffer, A_shared, ki: PrimExpr):
-        """A_local[i * la + m * a_pack + t] = A[tile i, row m][lane * a_pack + t]."""
-        warp_rows, local_size_a, m_dim, a_pack = self.warp_rows, self.local_size_a, self.M_DIM, self.a_pack
+        """Fill this K step's A staging array (see the module docstring)."""
+        warp_rows, stage_a, m_dim, a_pack = self.warp_rows, self.stage_size_a, self.M_DIM, self.a_pack
+        packed, stage_dtype = self.packed, self.stage_a_dtype
         warp_row_tiles, micro_k = self.warp_row_tiles, self.micro_size_k
         transposed = self.a_transposed
         region = self._legalize_to_buffer_region(A_shared)
@@ -126,25 +181,59 @@ class DpasIntrinEmitter:
         other = tuple(r.min for r in region.region[:-2])
         thread_binding = self.get_thread_binding()
 
+        def element(row, col):
+            if transposed:
+                return buf[other + (base0 + col, base1 + row)]
+            return buf[other + (base0 + row, base1 + col)]
+
+        block_io = self._block_io_params(region, transposed)
+        if block_io is not None:
+            esize, width, height, pitch = block_io
+            # Rows per load: lane l gets row r of the group at dst[r * a_pack].
+            rows_per_load = self._largest_divisor(warp_row_tiles, (32, 16, 8))
+            loads = warp_row_tiles // rows_per_load
+            load = f"tl::block_load_2d<{esize}, {16 * a_pack}, {rows_per_load}, 1>"
+
         @T.macro
-        def _ldmatrix_a(A_local_buf, thread_binding, ki):
+        def _scalar_a(A_local_buf, thread_binding, ki):
             lane, warp_m, _ = self.extract_thread_binding(thread_binding)
             for i in T.unroll(warp_rows):
                 for m in T.unroll(m_dim):
-                    for t in T.unroll(a_pack):
-                        row = warp_m * warp_row_tiles + i * m_dim + m
-                        col = ki * micro_k + lane * a_pack + t
-                        idx = i * local_size_a + m * a_pack + t
-                        if transposed:
-                            A_local_buf[idx] = buf[other + (base0 + col, base1 + row)]
-                        else:
-                            A_local_buf[idx] = buf[other + (base0 + row, base1 + col)]
+                    row = warp_m * warp_row_tiles + i * m_dim + m
+                    col = ki * micro_k + lane * a_pack
+                    if packed:
+                        A_local_buf[i * stage_a + m] = self._pack_bytes([element(row, col + t) for t in range(a_pack)], stage_dtype)
+                    else:
+                        A_local_buf[i * stage_a + m] = element(row, col)
 
-        return _ldmatrix_a(A_local_buf, thread_binding, ki)
+        @T.macro
+        def _block_a(A_local_buf, thread_binding, ki):
+            _, warp_m, _ = self.extract_thread_binding(thread_binding)
+            if T.call_extern("bool", "tl::block_io_aligned", buf.data):
+                for c in T.unroll(loads):
+                    T.call_extern(
+                        "handle",
+                        load,
+                        A_local_buf.data,
+                        c * rows_per_load,
+                        buf.data,
+                        width,
+                        height,
+                        pitch,
+                        base1 + ki * micro_k,
+                        base0 + warp_m * warp_row_tiles + c * rows_per_load,
+                    )
+            else:
+                _scalar_a(A_local_buf, thread_binding, ki)
+
+        if block_io is None:
+            return _scalar_a(A_local_buf, thread_binding, ki)
+        return _block_a(A_local_buf, thread_binding, ki)
 
     def ldmatrix_b(self, B_local_buf: Buffer, B_shared, ki: PrimExpr):
-        """B_local[j * K + k] = B[K row k][warp column tile j, column = lane]."""
-        warp_cols, local_size_b = self.warp_cols, self.local_size_b
+        """Fill this K step's B staging array (see the module docstring)."""
+        warp_cols, stage_b, packed, stage_dtype = self.warp_cols, self.stage_size_b, self.packed, self.stage_b_dtype
+        per_word = self.local_size_b // stage_b
         warp_col_tiles, n_dim, micro_k = self.warp_col_tiles, self.N_DIM, self.micro_size_k
         transposed = self.b_transposed
         region = self._legalize_to_buffer_region(B_shared)
@@ -153,19 +242,129 @@ class DpasIntrinEmitter:
         other = tuple(r.min for r in region.region[:-2])
         thread_binding = self.get_thread_binding()
 
+        def element(row, col):
+            if transposed:
+                return buf[other + (base0 + col, base1 + row)]
+            return buf[other + (base0 + row, base1 + col)]
+
+        block_io = self._block_io_params(region, transposed)
+        if block_io is not None:
+            esize, width, height, pitch = block_io
+            # Up to 64 bytes of row per load: 2 tiles of 16-bit, 4 of 8-bit.
+            tiles_per_load = self._largest_divisor(warp_cols, (4, 2, 1) if esize == 1 else (2, 1))
+            loads = warp_cols // tiles_per_load
+            load = f"tl::block_load_2d_vnni<{esize}, {n_dim}, {micro_k}, {tiles_per_load}>"
+
         @T.macro
-        def _ldmatrix_b(B_local_buf, thread_binding, ki):
+        def _scalar_b(B_local_buf, thread_binding, ki):
             lane, _, warp_n = self.extract_thread_binding(thread_binding)
             for j in T.unroll(warp_cols):
-                for k in T.unroll(local_size_b):
-                    row = ki * micro_k + k
+                for q in T.unroll(stage_b):
+                    row = ki * micro_k + q * per_word
                     col = warp_n * warp_col_tiles + j * n_dim + lane
-                    if transposed:
-                        B_local_buf[j * local_size_b + k] = buf[other + (base0 + col, base1 + row)]
+                    if packed:
+                        B_local_buf[j * stage_b + q] = self._pack_bytes([element(row + t, col) for t in range(per_word)], stage_dtype)
                     else:
-                        B_local_buf[j * local_size_b + k] = buf[other + (base0 + row, base1 + col)]
+                        B_local_buf[j * stage_b + q] = element(row, col)
 
-        return _ldmatrix_b(B_local_buf, thread_binding, ki)
+        @T.macro
+        def _block_b(B_local_buf, thread_binding, ki):
+            _, _, warp_n = self.extract_thread_binding(thread_binding)
+            if T.call_extern("bool", "tl::block_io_aligned", buf.data):
+                for c in T.unroll(loads):
+                    T.call_extern(
+                        "handle",
+                        load,
+                        B_local_buf.data,
+                        c * tiles_per_load * stage_b,
+                        buf.data,
+                        width,
+                        height,
+                        pitch,
+                        base1 + warp_n * warp_col_tiles + c * tiles_per_load * n_dim,
+                        base0 + ki * micro_k,
+                    )
+            else:
+                _scalar_b(B_local_buf, thread_binding, ki)
+
+        if block_io is None:
+            return _scalar_b(B_local_buf, thread_binding, ki)
+        return _block_b(B_local_buf, thread_binding, ki)
+
+    def prefetch(self, A_region, B_region, distance: int):
+        """Prefetch this sub-group's A rows and B columns `distance` K tiles ahead.
+
+        Assumes the enclosing loop walks K in steps of this GEMM's K extent,
+        as a standard tiled GEMM does; any other access pattern only wastes
+        the prefetch. Only untransposed global operands that qualify for 2D
+        block loads are prefetched.
+        """
+        chunk = self.chunk
+        calls = []
+        for which, obj, transposed in (("A", A_region, self.a_transposed), ("B", B_region, self.b_transposed)):
+            region = self._legalize_to_buffer_region(obj)
+            params = self._block_io_params(region, transposed)
+            if params is None:
+                continue
+            esize, width, height, pitch = params
+            base0, base1 = region.region[-2].min, region.region[-1].min
+            if which == "A":
+                rows, cols = self.warp_row_tiles, chunk
+            else:
+                rows, cols = chunk, self.warp_col_tiles
+            # One prefetch covers up to 32 rows x 64 bytes: 16-bit 16 x 2
+            # blocks, 8-bit 32 x 2; one block when the width needs it.
+            w_elems = 16 if esize == 2 else 32
+            if cols % w_elems != 0:
+                continue
+            count = 2 if cols % (2 * w_elems) == 0 else 1
+            tile_cols = w_elems * count
+            h = self._largest_divisor(rows, (32, 16, 8, 4, 2, 1))
+            calls.append(
+                (
+                    which,
+                    region.buffer,
+                    esize,
+                    width,
+                    height,
+                    pitch,
+                    base0,
+                    base1,
+                    rows // h,
+                    cols // tile_cols,
+                    h,
+                    w_elems,
+                    count,
+                    tile_cols,
+                )
+            )
+        thread_binding = self.get_thread_binding()
+        warp_row_tiles, warp_col_tiles = self.warp_row_tiles, self.warp_col_tiles
+
+        # One macro per operand, with the buffer captured by the closure: a
+        # macro loop variable bound to a Buffer would rename the buffer.
+        def make(which, buf, esize, width, height, pitch, base0, base1, n_r, n_c, h, w_elems, count, tile_cols):
+            fn = f"tl::block_prefetch_2d<{esize}, {w_elems}, {h}, {count}>"
+
+            @T.macro
+            def _prefetch(thread_binding):
+                _, warp_m, warp_n = self.extract_thread_binding(thread_binding)
+                # No alignment branch: tl::block_prefetch_2d aligns the base
+                # itself, and a branch here costs ~5% of fp16 throughput.
+                for r in T.unroll(n_r):
+                    for c in T.unroll(n_c):
+                        if which == "A":
+                            x = base1 + distance * chunk + c * tile_cols
+                            y = base0 + warp_m * warp_row_tiles + r * h
+                        else:
+                            x = base1 + warp_n * warp_col_tiles + c * tile_cols
+                            y = base0 + distance * chunk + r * h
+                        T.call_extern("handle", fn, buf.data, width, height, pitch, x, y)
+
+            return _prefetch
+
+        for call in calls:
+            make(*call)(thread_binding)
 
     # DPAS ---------------------------------------------------------------
 
@@ -178,14 +377,15 @@ class DpasIntrinEmitter:
         """
         warp_rows, warp_cols, k_tiles = self.warp_rows, self.warp_cols, self.k_tiles
         la, lb, lc = self.local_size_a, self.local_size_b, self.local_size_out
+        sa, sb = self.stage_size_a, self.stage_size_b
         a_is_fragment, b_is_fragment = is_fragment(A_buf), is_fragment(B_buf)
         intrin = self.intrin
 
         def a_offset(i):
-            return (i * k_tiles + ki) * la if a_is_fragment else i * la
+            return (i * k_tiles + ki) * la if a_is_fragment else i * sa
 
         def b_offset(j):
-            return (j * k_tiles + ki) * lb if b_is_fragment else j * lb
+            return (j * k_tiles + ki) * lb if b_is_fragment else j * sb
 
         @T.macro
         def _dpas(A_buf, B_buf, C_local_buf):

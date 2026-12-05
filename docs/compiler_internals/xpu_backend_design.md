@@ -990,8 +990,8 @@ gantt
 | --- | --- | --- |
 | **0. Spike** — **done** (Section 5.1) | ~~PyTorch XPU env~~, ~~DLPack device type and tvm-ffi stream exchange~~ (P8), ~~AOT free-function image loading~~ (P6/P7), ~~SYCL runtime ABI with torch's `intel-sycl-rt`~~ (P9). tvm-ffi versions: works with the current pins (P10), no bump needed. | go |
 | **1. MVP** — **done on BMG** (9.1) | `tilelang.xpu` package, `xpu` target, SIMT codegen, icpx → SPIR-V build callback, `XPUModuleNode` (Level Zero load, interop launch) in a lazily loaded `libtilelang_xpu_rt.so`, `tvm_ffi` execution; ops: copy, fill, transpose, reduce, atomic, cumsum, FMA GEMM | elementwise, reduction, softmax, FMA GEMM examples pass on B60; source-only codegen tests pass without hardware |
-| **2. DPAS** — **done on BMG** (9.2) | `xpu.dpas` GEMM (fp16/bf16 → fp32, int8 → int32), native zebin via ocloc with spill-driven GRF retry, kernel cache/export | `examples/gemm` correct; GEMM ≥ ~50% of oneDNN on B60 |
-| **3. Perf & breadth** | 2D block loads/prefetch in pipelines, SLM swizzles, carver arch + autotuner, flash-attention example | flash-attention correct; GEMM within ~80–90% of oneDNN |
+| **2. DPAS** — **functionally done on BMG; performance target not met** (9.2) | `xpu.dpas` GEMM (fp16/bf16 → fp32, int8 → int32), native zebin via ocloc with spill-driven GRF retry, kernel cache/export | `examples/gemm` correct; GEMM ≥ ~50% of oneDNN on B60 |
+| **3. Perf & breadth** — **in progress** (9.4) | 2D block loads/prefetch in pipelines, SLM swizzles, carver arch + autotuner, flash-attention example | flash-attention correct; GEMM within ~80–90% of oneDNN |
 
 ### 9.1 Phase 1 status (BMG, 2026-12-04)
 
@@ -1018,15 +1018,37 @@ Not done yet: XPU support in the carver (profiler, `utils.device` and autotuner:
 - **Cache and export.** The disk cache stores the zebin; a second process loads it without running icpx or ocloc. `export_library` output reloads through `tvm.runtime.load_module`.
 - **Lesson.** Loops that index per-thread arrays must be unrolled, or IGC places the arrays in private memory (reported as `private_size`, not `spill_size`). The GEMM K loop is unrolled whenever an operand is in registers.
 
-Measured at 2048³ on one B60, same harness for both. fp16 (torch/oneDNN: 40 TFLOPS): 128x256x32 tile, 256 threads: 24.6 TFLOPS (62%); 128x128x32, 256 threads: 20.1; 64x64x32, 128 threads: 12.9. Before DPAS, the FMA GEMM ran at 1.9. int8 (torch `_int_mm`: 67.6 TOPS): 128x256x64, 256 threads: 25.2 TOPS (37%); its operands are loaded from shared memory one byte per lane, which Phase 3's 2D block loads replace.
+Measured on one B60 at full clocks (the GPU needs about a second of load to reach them, so each run warms up first and reports the median of five rounds; an earlier cold measurement read torch at about half speed and overstated our share). fp16, 2048³: torch/oneDNN 78.8 TFLOPS; TileLang 23.5 (30%) with a 128x256x32 tile and 256 threads. 4096³: torch 93.9, TileLang 26.4 (28%) with 256x256x32 and 512 threads. int8, 2048³: torch `_int_mm` 128.4 TOPS; TileLang 26.2 (20%). 4096³: 172.1 vs 30.0 (17%). Before DPAS, the FMA GEMM ran at 1.9 TFLOPS. **The Phase 2 target (about 50% of oneDNN) is not met.** Every tile shape tops out at 23–26 TFLOPS, which points at the shared-memory operand path, not at tiling: each DPAS step re-reads its A and B tiles from SLM. Moving operand loads to 2D block loads from global memory (7.4) is the first Phase 3 item.
 
-Left for Phase 3: 2D block loads and prefetch, shared-memory swizzles, transposed register operands, and tile tuning.
+Left for Phase 3: 2D block loads and prefetch (step 1 done, 9.4), shared-memory swizzles, transposed register operands, and tile tuning.
 
 ### 9.3 Profiling and autotuning (2026-12-05)
 
 `tilelang.utils.device` reports XPU (`IS_XPU`, `torch.xpu.Event`, synchronization), and its current device is `torch.device("xpu", i)`, so generated inputs land on the XPU. `Profiler.do_bench` accepts XPU devices with the `"event"` and `"wall"` backends; `"cupti"` and `"cudagraph"` stay CUDA-only and raise a clear error. The autotuner binds its compile and benchmark worker threads to the caller's XPU device, as it does for CUDA. Multi-GPU benchmarking stays CUDA-only and falls back to one device. The carver's architecture model for XPU (DPAS tile shapes, sub-group layout) is part of Phase 3's tile tuning.
 
 ---
+
+### 9.4 Phase 3 status (BMG, 2026-12-05)
+
+**Step 1, global operands (done, opt-in).** `T.gemm` on BMG now accepts A and B as regions of global tensors, for example `T.gemm(A[by * BM : (by + 1) * BM, k * BK : (k + 1) * BK], B[...], C_local)` in place of `T.copy` into shared memory followed by `T.gemm`. The program's semantics are unchanged: only GEMMs written this way take the new path.
+
+- **Loads.** An untransposed, row-major, statically shaped 2D operand is read with 2D block loads straight into DPAS registers (`src/tl_templates/xpu/block_io.h`). A uses `Subgroup2DBlockLoadINTEL` with up to 32 rows per load. B uses `…LoadTransformINTEL`, which returns VNNI form, with up to 64 bytes of row per load. The block-I/O limits are checked at compile time: width and pitch at least 64 B, pitch a multiple of 16 B, 8- or 16-bit elements. 64-byte base alignment is checked at run time, with a fallback to per-element loads, so a misaligned view stays correct. Transposed operands use per-element loads.
+- **Prefetch.** Each K step prefetches each sub-group's A rows and B columns `tl.xpu_prefetch_distance` K tiles ahead (default 1; 0 turns it off) with `Subgroup2DBlockPrefetchINTEL`. Distance 1 beats 2–4. The prefetch has no alignment branch, which cost about 5% of fp16 throughput. `tl::block_prefetch_2d` instead rounds the base down to 64 B: at worst it prefetches up to one cache line off.
+- **int8 staging is packed.** The per-step A and B arrays hold `int16` (two K values) and `int32` (four K values), which is the DPAS register form. With byte arrays, IGC places every byte in its own register slice and spent about 1,600 byte moves per K step converting the block loads to that layout and back. That held int8 at about 33 TOPS.
+
+Measured at 4096³ on one B60, warmed, median of five rounds, against torch in the same run (fp16 `a @ b` 93.9 TFLOPS, int8 `torch._int_mm` 171.5 TOPS):
+
+| GEMM | tile (BM x BN x BK, threads) | operands from SLM (Phase 2) | global operands, block loads + prefetch |
+| --- | --- | --- | --- |
+| fp16 → fp32 | 256x256x32, 512 | 24.4 TFLOPS (26%) | **77.3 TFLOPS (82%)** |
+| fp16 → fp32 | 128x256x32, 256 | 24.4 (26%) | 75.1 (80%) |
+| int8 → int32 | 128x256x64, 256 | 32.5 TOPS (19%) | **164.2 TOPS (96%)** |
+
+For fp16, block loads alone reach 48 TFLOPS, and prefetch adds the rest. This meets the Phase 3 GEMM exit criterion (80–90% of oneDNN) on this path. A microbenchmark of back-to-back DPAS reaches 98.2 TFLOPS fp16 and 196.4 TOPS int8 on one B60.
+
+**Step 2, automatic rewrite (next, off by default).** A BMG pass will rewrite `T.copy(global → shared)` followed by `T.gemm` on that shared buffer into the global-operand form, behind a pass-config flag that is off by default. It changes what `alloc_shared` means on XPU (the buffer would no longer exist), so making it the default waits for maintainer review.
+
+**Later in Phase 3:** SLM swizzles for kernels that keep shared operands, 2D block loads for transposed operands (transpose loads), the carver's XPU arch model and tile tuning, and a flash-attention example.
 
 ## 10. Risks & Open Questions
 

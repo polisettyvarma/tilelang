@@ -280,6 +280,16 @@ class PassConfigKey(str, Enum):
     optimization in cases where manual synchronization is preferred or when
     synchronization is not needed. Default: False"""
 
+    TL_XPU_PREFETCH_DISTANCE = "tl.xpu_prefetch_distance"
+    """K tiles ahead that an Intel XPU DPAS GEMM prefetches its global operands.
+
+    Applies to ``T.gemm`` on global tensor regions that use 2D block loads: each
+    K step issues 2D block prefetches for the A rows and B columns ``distance``
+    K tiles ahead, assuming the enclosing loop advances K by the GEMM's K
+    extent. Default 1 (the best distance measured on BMG); 0 disables
+    prefetching.
+    """
+
     TL_CPU_PARALLEL = "tl.cpu_parallel"
     """Enable OpenMP parallelization of grid loops for CPU targets.
 
