@@ -27,8 +27,10 @@
  *    partial tile; the GEMM does not);
  *  - each GEMM selects xpu.dpas, and the source tensor qualifies for 2D
  *    block loads (row-major, static shape, 8- or 16-bit elements, rows of at
- *    least 64 bytes and a multiple of 16), with any leading dimensions
- *    (batch, head) indexed by the copy;
+ *    least 64 bytes and a multiple of 16): the copy spans the last dimension
+ *    and at most one other, the tile's rows, and indexes the rest (batch,
+ *    head), as in Q[b, s0 : s0 + BM, h, :] of a [batch, seq, heads, dim]
+ *    tensor;
  *  - a transposed operand is 16-bit, or an int8 B, and its region starts on a
  *    32-bit word along the contiguous dimension, so transposed block loads
  *    can read it (DpasIntrinEmitter._block_io_mode).
@@ -45,6 +47,7 @@
 
 #include <tvm/arith/analyzer.h>
 #include <tvm/ffi/reflection/registry.h>
+#include <tvm/tirx/op.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
@@ -131,11 +134,14 @@ bool ReadsMemory(const PrimExpr &expr) {
 }
 
 // Mirrors DpasIntrinEmitter._block_io_surface (dpas_macro_generator.py):
-// whether 2D block loads can read the matrices formed by the last two
-// dimensions of `buf` (row-major, static shape, contiguous).
-bool QualifiesForBlockIO(const Buffer &buf) {
+// whether 2D block loads can read the matrices whose rows run along
+// dimension `row_dim` of `buf` and whose columns are its last dimension
+// (row-major, static shape, contiguous). The pitch is the row dimension's
+// stride, so dimensions between the two, such as heads in
+// [batch, seq, heads, dim], are allowed.
+bool QualifiesForBlockIO(const Buffer &buf, size_t row_dim) {
   const size_t ndim = buf->shape.size();
-  if (ndim < 2 || buf->dtype.lanes() != 1) {
+  if (ndim < 2 || row_dim + 1 >= ndim || buf->dtype.lanes() != 1) {
     return false;
   }
   std::vector<int64_t> shape;
@@ -158,9 +164,13 @@ bool QualifiesForBlockIO(const Buffer &buf) {
   }
   const int64_t esize = buf->dtype.bytes();
   const int64_t width = shape[ndim - 1] * esize;
+  int64_t pitch = esize;
+  for (size_t d = row_dim + 1; d < ndim; ++d) {
+    pitch *= shape[d];
+  }
   constexpr int64_t kLimit = int64_t{1} << 24;
   return (esize == 1 || esize == 2) && width >= 64 && width % 16 == 0 &&
-         width < kLimit && shape[ndim - 2] < kLimit;
+         pitch % 16 == 0 && pitch < kLimit && shape[row_dim] < kLimit;
 }
 
 // Replaces operand `slot` of the GEMMs that read `shared` with `region`.
@@ -358,15 +368,28 @@ private:
     const size_t ndim = sbuf->shape.size();
     if (!IsGlobalBuffer(sbuf) || !IsSharedBuffer(dbuf) ||
         sbuf->dtype != dbuf->dtype || dbuf->shape.size() != 2 || !IsFull(dst) ||
-        !QualifiesForBlockIO(sbuf) || src->region.size() != ndim) {
+        ndim < 2 || src->region.size() != ndim) {
       return false;
     }
-    // Leading dimensions (batch, head, ...) pick one matrix; the last two
-    // are the tile.
+    // The tile's rows run along one dimension, its columns along the last;
+    // the others (batch, head, ...) are indexed (extent 1). The row
+    // dimension is the one other dimension the copy spans.
+    size_t row_dim = ndim - 2;
+    int spanned = 0;
+    for (size_t d = 0; d + 1 < ndim; ++d) {
+      if (!is_one(src->region[d]->extent)) {
+        row_dim = d;
+        ++spanned;
+      }
+    }
+    if (spanned > 1 || !QualifiesForBlockIO(sbuf, row_dim)) {
+      return false;
+    }
     for (size_t d = 0; d < ndim; ++d) {
       const Range &r = src->region[d];
-      const PrimExpr extent = d + 2 < ndim ? make_const(r->extent.dtype(), 1)
-                                           : dbuf->shape[d + 2 - ndim];
+      const PrimExpr extent = d + 1 == ndim  ? dbuf->shape[1]
+                              : d == row_dim ? dbuf->shape[0]
+                                             : make_const(r->extent.dtype(), 1);
       if (ReadsMemory(r->min) || !analyzer_.CanProveEqual(r->extent, extent) ||
           !analyzer_.CanProve(r->min >= 0) ||
           !analyzer_.CanProve(r->min + r->extent <= sbuf->shape[d])) {

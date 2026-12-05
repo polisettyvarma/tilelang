@@ -1076,7 +1076,7 @@ For fp16, block loads alone reach 48 TFLOPS, and prefetch adds the rest. This me
 - nothing in between touches the source tensor, except copies that read it; for a GEMM nested in a later statement, that whole statement must not touch it either, since a later iteration could write it before the next read;
 - the tile is provably in bounds, since `T.copy` guards a partial tile and the GEMM does not;
 - the GEMM selects DPAS, and a transposed operand can use transposed block loads (below);
-- the tensor qualifies for 2D block loads: row-major, static shape and contiguous. Leading dimensions such as batch and head must have extent 1 in the copy, and the block load then reads the matrix those indices select.
+- the tensor qualifies for 2D block loads: row-major, static shape and contiguous. The copy spans the last dimension (the tile's columns) and at most one other (its rows). Every other dimension, such as batch or head, has extent 1, and its index moves the base pointer. The block load's pitch is the row dimension's stride, so in a `[batch, seq, heads, dim]` tensor a tile `Q[b, s0 : s0 + BM, h, :]` reads rows `heads × dim` elements apart.
 
 Each operand is decided separately. For example, an int8 Aᵀ keeps its shared buffer while B is rewritten. Because the rewrite removes `T.alloc_shared` buffers, it stays opt-in until maintainers review it.
 
@@ -1175,6 +1175,22 @@ The best tile is block_M = 128, block_N = 64, 256 threads, with 8 rows per sub-g
 - **Prefetch.** At the time, the prefetch missed K and V entirely (now fixed, above).
 - **Q in registers.** Loading the Q tile into registers once, as sycl-tla does, made no difference with the per-load branches, and costs 30% without them (hand-edited source, 30.3 → 21.4 TFLOPS), most likely from register pressure.
 - **Sub-group shape** (re-measured after the alignment change). With 8 rows per sub-group, all 16 sub-groups read the whole K tile, and Q·Kᵀ alone runs at 17.0 TFLOPS; with 16 rows per sub-group (128 threads) it runs at 35.5. The full kernel at 16 rows still spills (5–11 KB per thread with the changes above) and runs at 15–18 TFLOPS. Half of the spill goes away without the `acc_o *= scores_scale` rescale, where the replicated `scores_scale` array is live beside the 128-register accumulator. That is the next item.
+
+**The other forward attention examples.** `example_mha_fwd_bhsd`, `example_mha_fwd_bshd`, `example_gqa_fwd_bshd` (4 query heads per KV head), `example_mha_fwd_varlen` and `example_gqa_fwd_varlen` all compile unchanged for XPU with `tl.xpu_gemm_global_operands`. They match the reference (SDPA; for varlen, the PyTorch reference in `varlen_utils.py`) in fp16 and bf16 (the dtype swapped in a scratch copy), causal and not. The first run found two problems:
+- **Strided rows.** bshd and GQA ran at 8–24% of SDPA: their tiles have strided rows, so the pass declined them. With the row dimension generalized (above), they reach the bhsd speed.
+- **bf16 conversion.** bf16 ran 13% behind fp16. The codegen converted the float scores to bf16 one element at a time, while fp16 used one `__builtin_convertvector`. float↔bf16 vectors of 2, 4, 8 or 16 lanes now use the vector forms of the SPV_INTEL_bfloat16_conversion instructions (`tl::bf16_from_float`, `tl::float_from_bf16` in `common.h`). They round the same way, bit for bit against torch, ties included. bf16 attention now runs at the fp16 speed.
+
+Measured at B = 1, H = 32, S = 4096, D = 128, against SDPA in the same run, block_M = 128, block_N = 64, 256 threads:
+
+| Kernel | fp16 | fp16 causal | bf16 | bf16 causal |
+| --- | --- | --- | --- | --- |
+| mha bhsd (bf16 was 33.5 / 29.9) | 38.8 (73%) | 33.5 (76%) | 38.6 (69%) | 33.7 (74%) |
+| mha bshd (was 11.3 / 10.6 / 10.7 / 10.0) | 39.3 (74%) | 32.4 (74%) | 38.9 (69%) | 32.8 (72%) |
+| gqa bshd (was 11.5 / 10.6 / 10.9 / 10.1) | 36.5 (68%) | 31.8 (72%) | 36.6 (65%) | 31.8 (70%) |
+
+SDPA runs at 53 / 44 TFLOPS for fp16 and 56 / 45 for bf16 (non-causal / causal). Causal with block_M = 64 and 128 threads still reaches only 46–59%.
+
+The varlen kernels keep their shared operands. Their tile offsets come from `cu_seqlens` (memory reads), and a tile can run past the end of a sequence, so the pass cannot prove the rewrite safe.
 
 **Later in Phase 3:** the flash-attention items above, SLM swizzles for kernels that keep shared operands, and the carver's XPU arch model and tile tuning.
 

@@ -135,6 +135,35 @@ typedef bfloat16_vec<4> bfloat16x4;
 typedef bfloat16_vec<8> bfloat16x8;
 typedef bfloat16_vec<16> bfloat16x16;
 
+// Whole-vector float <-> bfloat16 conversions (the vector forms of the
+// SPV_INTEL_bfloat16_conversion instructions; same rounding as the scalar
+// ones). Converting element by element instead cost flash attention's
+// P = bf16(softmax) cast 13% of the kernel on BMG.
+#define TL_BF16_VEC_CONVERT(N)                                                 \
+  extern SYCL_EXTERNAL ushort##N __spirv_ConvertFToBF16INTEL(                  \
+      float##N) noexcept;                                                      \
+  extern SYCL_EXTERNAL float##N __spirv_ConvertBF16ToFINTEL(                   \
+      ushort##N) noexcept;                                                     \
+  namespace tl {                                                               \
+  TL_DEVICE bfloat16x##N bf16_from_float(float##N v) {                         \
+    ushort##N bits = __spirv_ConvertFToBF16INTEL(v);                           \
+    bfloat16x##N r;                                                            \
+    static_assert(sizeof(r) == sizeof(bits));                                  \
+    __builtin_memcpy(&r, &bits, sizeof(r));                                    \
+    return r;                                                                  \
+  }                                                                            \
+  TL_DEVICE float##N float_from_bf16(const bfloat16x##N &v) {                  \
+    ushort##N bits;                                                            \
+    __builtin_memcpy(&bits, &v, sizeof(bits));                                 \
+    return __spirv_ConvertBF16ToFINTEL(bits);                                  \
+  }                                                                            \
+  }
+TL_BF16_VEC_CONVERT(2)
+TL_BF16_VEC_CONVERT(4)
+TL_BF16_VEC_CONVERT(8)
+TL_BF16_VEC_CONVERT(16)
+#undef TL_BF16_VEC_CONVERT
+
 namespace tl {
 
 // One 16-byte unit of shared local memory. The template id gives each

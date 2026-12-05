@@ -141,12 +141,39 @@ class DpasIntrinEmitter:
     # aligned at run time, uses per-element loads.
 
     @staticmethod
-    def _block_io_surface(region: BufferRegion):
+    def _row_dim(region: BufferRegion):
+        """The dimension of ``region`` that holds the tile's rows, or None.
+
+        The tile's columns are the buffer's last dimension and its rows the
+        one other dimension the region spans (the second-to-last when the
+        region spans only the last). Every other dimension (batch, head, ...)
+        must have extent 1: in a [batch, seq, heads, dim] tensor a tile
+        Q[b, s0 : s0 + BM, h, :] has its rows in dimension 1.
+        """
+        ndim = len(region.region)
+        spanned = [d for d, r in enumerate(region.region[:-1]) if not (isinstance(r.extent, tirx.IntImm) and int(r.extent) == 1)]
+        if len(spanned) > 1 or ndim < 2:
+            return None
+        return spanned[0] if spanned else ndim - 2
+
+    @classmethod
+    def _tile_index(cls, region: BufferRegion, row: PrimExpr, col: PrimExpr) -> tuple:
+        """Buffer indices of element (row, col) of the tile ``region`` selects."""
+        index = [r.min for r in region.region]
+        row_dim = cls._row_dim(region)
+        index[row_dim] = index[row_dim] + row
+        index[-1] = index[-1] + col
+        return tuple(index)
+
+    @classmethod
+    def _block_io_surface(cls, region: BufferRegion):
         """(element bytes, width bytes, height, pitch bytes, base pointer) of a global operand, or None.
 
-        The surface is the matrix formed by the buffer's last two dimensions.
-        Leading dimensions (batch, head, ...) must be indexed by the region,
-        with extent 1; the base pointer then addresses that slice.
+        The surface is the matrix whose rows are the region's row dimension
+        (_row_dim) and whose columns are the buffer's last dimension; its
+        pitch is the row dimension's stride, so dimensions between the two
+        (heads in [batch, seq, heads, dim]) just widen it. The indices of the
+        other dimensions are folded into the base pointer.
         """
         buf = region.buffer
         ndim = len(buf.shape)
@@ -154,10 +181,10 @@ class DpasIntrinEmitter:
             return None
         if not all(isinstance(d, tirx.IntImm) for d in buf.shape):
             return None
-        if not all(isinstance(r.extent, tirx.IntImm) and int(r.extent) == 1 for r in region.region[:-2]):
+        row_dim = cls._row_dim(region)
+        if row_dim is None:
             return None
         shape = [int(d) for d in buf.shape]
-        rows, cols = shape[-2:]
         # Row-major and contiguous: no strides, or exactly the compact ones.
         compact = [1] * ndim
         for d in range(ndim - 2, -1, -1):
@@ -166,8 +193,9 @@ class DpasIntrinEmitter:
         if strides and not (all(isinstance(st, tirx.IntImm) for st in strides) and [int(st) for st in strides] == compact):
             return None
         esize = tvm.DataType(buf.dtype).bits // 8
-        width = cols * esize
-        if esize not in (1, 2) or width < 64 or width % 16 != 0 or width >= 1 << 24 or rows >= 1 << 24:
+        rows, cols = shape[row_dim], shape[-1]
+        width, pitch = cols * esize, compact[row_dim] * esize
+        if esize not in (1, 2) or width < 64 or width % 16 != 0 or pitch % 16 != 0 or pitch >= 1 << 24 or rows >= 1 << 24:
             return None
         if ndim == 2:
             base = buf.data
@@ -175,10 +203,11 @@ class DpasIntrinEmitter:
             # A read-only access pointer (not address_of a load, which passes
             # such as LoopUnswitching must treat as a possible write).
             offset = 0
-            for r, stride in zip(region.region[:-2], compact[:-2]):
-                offset = offset + r.min * stride
-            base = buf.access_ptr("r", offset=offset, extent=rows * cols)
-        return esize, width, rows, width, base
+            for d in range(ndim - 1):
+                if d != row_dim:
+                    offset = offset + region.region[d].min * compact[d]
+            base = buf.access_ptr("r", offset=offset, extent=(rows - 1) * compact[row_dim] + cols)
+        return esize, width, rows, pitch, base
 
     @classmethod
     def _block_io_mode(cls, region: BufferRegion, transposed: bool, operand: str):
@@ -226,14 +255,14 @@ class DpasIntrinEmitter:
         transposed = self.a_transposed
         region = self._legalize_to_buffer_region(A_shared)
         buf = region.buffer
-        base0, base1 = region.region[-2].min, region.region[-1].min
-        other = tuple(r.min for r in region.region[:-2])
+        row_dim = self._row_dim(region)
+        base0, base1 = region.region[row_dim].min, region.region[-1].min
         thread_binding = self.get_thread_binding()
 
         def element(row, col):
             if transposed:
-                return buf[other + (base0 + col, base1 + row)]
-            return buf[other + (base0 + row, base1 + col)]
+                return buf[self._tile_index(region, col, row)]
+            return buf[self._tile_index(region, row, col)]
 
         mode = self._block_io_mode(region, transposed, "A") if block_io else None
         if mode is not None:
@@ -376,14 +405,14 @@ class DpasIntrinEmitter:
         transposed = self.b_transposed
         region = self._legalize_to_buffer_region(B_shared)
         buf = region.buffer
-        base0, base1 = region.region[-2].min, region.region[-1].min
-        other = tuple(r.min for r in region.region[:-2])
+        row_dim = self._row_dim(region)
+        base0, base1 = region.region[row_dim].min, region.region[-1].min
         thread_binding = self.get_thread_binding()
 
         def element(row, col):
             if transposed:
-                return buf[other + (base0 + col, base1 + row)]
-            return buf[other + (base0 + row, base1 + col)]
+                return buf[self._tile_index(region, col, row)]
+            return buf[self._tile_index(region, row, col)]
 
         mode = self._block_io_mode(region, transposed, "B") if block_io else None
         if mode is not None:
@@ -502,7 +531,7 @@ class DpasIntrinEmitter:
                     width,
                     height,
                     pitch,
-                    next_mins[-2],
+                    next_mins[self._row_dim(nxt)],
                     next_mins[-1],
                     k_on_cols,
                     split,
