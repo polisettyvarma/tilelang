@@ -1218,6 +1218,28 @@ Four sequences of 2048 (B = 4, H = 32, D = 128, fp16, block_M = 128, block_N = 6
 - **Shape.** Every GEMM runs 8 rows per sub-group, with all sub-groups reading the same B tile (Q or dO). That is the shape that is weakest in forward attention too, and the remaining gap mostly comes from there. It overlaps with the row-statistics and tile-tuning items below.
 - **Layout inference** rejects block_M = 64 with 256 threads ("loop threads read elements that qkT holds on other threads"). With 4 rows per sub-group, the GEMM producing `qkT` and the one consuming `dsT_cast` split the work differently. The examples do not use that configuration.
 
+*Where the backward time goes (2026-12-06).* These are the main kernel's numbers after the register-file change: 61.3 ms non-causal (29% of SDPA's 17.75 ms), 33.5 ms causal (58% of 19.3 ms), with 128x32 tiles, 256 threads and global operands. Each piece was removed from a scratch copy in turn and the kernel timed alone. Timed in one process, configurations drift by up to 15% with run order. Savings:
+
+| Removed | Saves |
+| --- | --- |
+| dQ path (SLM write of dS, dQ GEMM, atomics) | 18.8 ms |
+| ... its fp32 atomics only | 8.4 ms |
+| ... its loads of the K tile only | 6.2 ms |
+| ... its SLM traffic and barrier | ≤ 1.6 ms |
+| dO·Vᵀ GEMM (dsT) | 18.3 ms |
+| K·Qᵀ GEMM (qkT) | 11.5 ms |
+| dV GEMM | 3.6 ms |
+| dK GEMM | 2.4 ms |
+| the transposed Q/dO loads of both score GEMMs | 6.3 ms |
+| the K/V loads of both score GEMMs | 7.3 ms |
+| all prefetches | 0.2 ms |
+
+- **Score GEMMs.** In the forward kernel, the same Q·Kᵀ shape (8 rows per sub-group, 32 columns, K = 128) costs about 3 ms. Here the two score GEMMs cost 30 ms. Each sub-group also holds the dK and dV accumulators (64 registers each), so the kernel needs 256 registers, which leaves 4 hardware threads per XVE instead of 8 to hide latency. Each score GEMM is a chain of 8 K steps of 2 DPAS, one A load and two transposed B loads, feeding straight into the next stage. The dK and dV GEMMs issue the same 16 DPAS but in 2 K steps of 8, and cost a fifth as much. Unrolling the K loops made the kernel slower (all: 70.6 ms; those with transposed loads: 75.6 ms).
+- **dQ.** Plain stores instead of atomics are slower (64.8 ms). The example's `make_dq_layout` lays dQ out for CUDA's 8x8 MMA fragments, so the 16 lanes of a sub-group spread each store or atomic over 4 cache lines. Unrolling the dQ K loop saves 3.6%. The same unroll costs shared-operand forward attention 4% (12.9 → 12.4 TFLOPS), so it is not applied. 256x32 tiles with 512 threads halve the atomics per dQ element and run the same (61.6 ms).
+- **Barriers.** The three work-group barriers per K step cost little: removing the two that guard `lse`/`delta` saves 3%, and the dQ one 2%.
+
+No backend change tried here gave more than 4%. The likely remedy, untested, is a different kernel: separate dQ and dK/dV passes, so neither carries both accumulator sets, and a dQ layout matching XPU's DPAS fragments (lane = column). Without its dQ part the kernel already takes 42.5 ms. The example's structure comes from the CUDA version.
+
 *Row statistics.* Each `[block_M]` fragment (row max, sum, scale) holds the same values in all 16 lanes of a sub-group. Two codegen changes let IGC keep them compactly, and with them 16 rows per sub-group stops spilling:
 - **Uniform reductions.** `tl::AllReduce` over exactly one sub-group now uses `sycl::reduce_over_group` for sum, max and min of 32- and 64-bit values, instead of a shuffle butterfly (`reduce.h`). IGC knows the group instruction's result is uniform and stores it as a scalar, 16 per register, instead of one copy per lane. Everything computed from such values stays uniform. With 8 rows per sub-group, the last 128 bytes of spill go, and attention goes from 38.7 to 41.3 TFLOPS. With 16 rows, the spill stayed.
 - **Element-wise stores into register arrays.** At 16 rows, the spill came entirely from the rescale `acc_o *= scores_scale`: without it, nothing spilled. Writing its `float4` results as four scalar stores removed the spill: 256x32 with 256 threads went from 20.7 to 42.5 TFLOPS. Through a vector pointer, IGC has to keep the 128-element accumulator in a memory-like layout. The XPU codegen now stores vectors into 32-bit register arrays element by element. 16-bit arrays keep vector stores: for the fp16 P operand, element-wise stores cost 10%. Vector loads made no difference either way.
