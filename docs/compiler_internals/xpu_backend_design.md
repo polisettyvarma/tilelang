@@ -1292,7 +1292,13 @@ Attention at B = 1, H = 32, S = 4096, fp16, global operands, against SDPA. The b
 
 - **The pattern:** block_N = 32 with 8 rows per sub-group at D = 128, and 16 rows per sub-group at D = 64.
 - **Slow tiles:** 16 rows per sub-group with block_N ≥ 64 at D = 128 runs at 21–27 TFLOPS: the accumulators alone fill the register file. The bshd example's default, 128x128 with 128 threads, runs at 18.5. The bhsd default, 128x128/256, runs at 40.6 (77%).
-- **Causal block_M = 64:** still 58–63% of SDPA at 64x64/128. These tiles lose 38% to causal masking, against 6–13% for the larger tiles.
+- **Causal block_M = 64:** still 58–63% of SDPA at 64x64/128. These tiles lose 38% going causal, against 6–13% for the larger tiles. *Why (2026-12-06):* measured at 64x64/128 with global operands, B1 H32 S4096 D128. The loss is not masking or the shorter loop. The causal mask over the full key range runs at the non-causal 41 TFLOPS, and a trip count IGC cannot fold costs nothing. It is cache reuse between work-groups. Each sub-group reads the whole K and V tile itself, 8 times per work-group at 8 rows per sub-group. Non-causal work-groups of a head walk K/V in step and share those lines in cache. Causal work-groups finish at different times and drift apart. A non-causal kernel whose work-groups start at different key blocks (`(k + 7 * bx) mod n`) drops from 40.9 to 28.9 TFLOPS, against 25.4 causal, and 128x32/256 drops to 35.0, matching its 35.2 causal. What does not fix it, in scratch kernels:
+  - heaviest row blocks first: +15%;
+  - pairing row blocks bx and n − 1 − bx so every work-group does equal work: 29.1;
+  - longest-first across heads: 11.8, because 32 heads' K/V (64 MB) do not fit in L2;
+  - K/V staged through SLM: 14.4.
+
+  Taller tiles read K/V fewer times per FLOP: 256x32/512 runs at 106% of SDPA causal. Small causal tiles therefore depend on the shared path, whose cooperative copies read K/V once per work-group. That path is limited by its synchronous copies.
 - **Choosing a tile:** the roller does not model attention. Its `FlashAttentionTemplate` chains two full GEMMs. The tile, and `tl.xpu_grf_mode`, are left to each kernel's configs and the autotuner.
 
 **Shared operands.** Global operands are opt-in (`tl.xpu_gemm_global_operands`). By default, a kernel stages A and B in SLM, and the GEMM used to read them element by element. Each message moved one 16-bit value per lane, so an fp16 A tile took 8 messages and a B tile 16. At 4096³ with B^T, 256x256x32 and 512 threads, that path ran at 18 TFLOPS. With the A loads removed from the generated source it ran at 46, and with no operand loads at all at 65.
