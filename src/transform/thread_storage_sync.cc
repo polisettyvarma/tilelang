@@ -1748,13 +1748,25 @@ private:
       return;
     syncs_inserted_.insert(obj);
   }
-  bool PointerAccessIsDisjoint(const AccessEntry &lhs, const AccessEntry &rhs) {
+  // Whether the single touched intervals of `lhs` and `rhs` provably do not
+  // overlap for any two threads. With `loop`, `rhs` is the access of the next
+  // iteration (see FindConflict).
+  bool PointerAccessIsDisjoint(const AccessEntry &lhs, const AccessEntry &rhs,
+                               const ForNode *loop) {
     if (lhs.touched.size() != 1 || rhs.touched.size() != 1) {
       return false;
     }
     ConstrSet prev_cset{lhs.cset};
     ConstrSet curr_cset{rhs.cset};
     arith::Analyzer analyzer;
+    Map<Var, PrimExpr> loop_shift_sub;
+    if (loop != nullptr) {
+      PrimExpr step =
+          loop->step.value_or(make_const(loop->loop_var.dtype(), 1));
+      loop_shift_sub.Set(loop->loop_var, loop->loop_var + step);
+      analyzer.Bind(loop->loop_var,
+                    Range::FromMinExtent(loop->min, loop->extent - step));
+    }
 
     struct ThreadVarInfo {
       const char *name_prev;
@@ -1766,8 +1778,10 @@ private:
     };
     PrimExpr lhs_min = analyzer.Simplify(lhs.touched[0].min());
     PrimExpr lhs_max = analyzer.Simplify(lhs.touched[0].max());
-    PrimExpr rhs_min = analyzer.Simplify(rhs.touched[0].min());
-    PrimExpr rhs_max = analyzer.Simplify(rhs.touched[0].max());
+    PrimExpr rhs_min =
+        analyzer.Simplify(Substitute(rhs.touched[0].min(), loop_shift_sub));
+    PrimExpr rhs_max =
+        analyzer.Simplify(Substitute(rhs.touched[0].max(), loop_shift_sub));
     // A touched interval relaxed to (half-)unbounded carries TVM's symbolic
     // infinity sentinels, which are handle-typed vars: comparing them against
     // integer offsets throws a dtype mismatch inside tvm::less. An unbounded
@@ -1811,7 +1825,9 @@ private:
                           arith::ProofStrength::kSymbolicBound)) {
       return true;
     }
-    return false;
+    // Which side lies lower can depend on the iteration, as with the stages
+    // k % 2 and (k + 1) % 2 of a pipelined loop.
+    return analyzer.CanProve(tirx::Or(lhs_max < rhs_min, rhs_max < lhs_min));
   }
   void print_access_tentry(const AccessEntry &access,
                            bool print_constr = false) {
@@ -1939,21 +1955,30 @@ private:
       return false;
     }
 
-    if (prev.buffer_indices.size() != curr.buffer_indices.size()) {
-      // They are not the same indices, should be conflict.
-      return true;
-    }
-
     if (prev.is_pointer_access || curr.is_pointer_access) {
       // For accesses created via tvm_access_ptr we may still be able to prove
-      // disjointness using their byte ranges. If both sides expose a touched
-      // interval and we can show they don't overlap, skip the conflict.
-      if (prev.is_pointer_access && curr.is_pointer_access &&
-          PointerAccessIsDisjoint(prev, curr)) {
+      // disjointness using their touched intervals, as long as both count the
+      // same element size. A plain buffer access is compared with a pointer
+      // access only for a store after pointer reads in the same iteration
+      // (write-after-read), as when a pipelined loop stores the next stage
+      // while its pointer reads use the current one. Removing other barriers
+      // this way exposed an Intel GPU compiler miscompile in attention
+      // kernels that spill (nondeterministic NaN), so those pairs stay
+      // conservative.
+      const bool mixed = prev.is_pointer_access != curr.is_pointer_access;
+      const bool mixed_war = loop == nullptr && prev.is_pointer_access &&
+                             prev.type == kRead && curr.type == kWrite;
+      if (prev.dtype.bytes() == curr.dtype.bytes() && (!mixed || mixed_war) &&
+          PointerAccessIsDisjoint(prev, curr, loop)) {
         return false;
       }
       // Otherwise fall back to the conservative answer: treat them as
       // overlapping.
+      return true;
+    }
+
+    if (prev.buffer_indices.size() != curr.buffer_indices.size()) {
+      // They are not the same indices, should be conflict.
       return true;
     }
 

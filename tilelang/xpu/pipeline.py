@@ -2,7 +2,8 @@
 
 A SIMT pipeline modeled on ROCm. XPU has no asynchronous global->shared copy
 (TargetHasAsyncCopy is false), so T.Pipelined keeps synchronous
-multi-buffering.
+multi-buffering, with each next-stage copy staged through registers
+(StagePipelinedCopies) so its global loads overlap the iteration's compute.
 """
 
 from __future__ import annotations
@@ -60,6 +61,9 @@ def XPUPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.transform.PipelinePlanning()(mod)
     mod = tilelang.transform.InjectSoftwarePipeline()(mod)
     mod = tilelang.transform.Simplify()(mod)
+    # The copies stay synchronous; stage them through registers so their
+    # global loads overlap the iteration's compute.
+    mod = tilelang.xpu.transform.StagePipelinedCopies()(mod)
 
     mod = tilelang.transform.LayoutInference()(mod)
     mod = tilelang.transform.ReducerPlanAndMaterialize()(mod)

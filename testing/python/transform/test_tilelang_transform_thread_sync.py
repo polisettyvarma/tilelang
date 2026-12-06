@@ -2103,3 +2103,37 @@ def test_full_sync_after_possibly_empty_thread_loop():
 
 if __name__ == "__main__":
     tilelang.testing.main()
+
+
+def _loop_syncs(func):
+    """Shared barriers inside the (single) serial loop of `func`."""
+    loops = collect_nodes(func, tirx.For)
+    assert len(loops) == 1
+    return _storage_syncs(loops[0].body)
+
+
+def test_store_into_other_stage_after_pointer_reads_needs_no_barrier():
+    """A two-stage loop reads stage k % 2 through pointers (SLM reads of a
+    GEMM) and then stores stage (k + 1) % 2 with plain stores (the next
+    tile). The store cannot touch what the reads use in the same iteration,
+    so the loop needs only the barrier before the reads, which orders the
+    previous iteration's stores."""
+
+    @T.prim_func(private=True)
+    def func():
+        X = T.alloc_buffer((256,), dtype="float32", scope="shared")
+        bx = T.launch_thread("blockIdx.x", 1)
+        tx = T.launch_thread("threadIdx.x", 128)
+        ty = T.launch_thread("threadIdx.y", 1)
+        tz = T.launch_thread("threadIdx.z", 1)
+        for k in T.serial(8):
+            T.evaluate(T.call_extern("handle", "fake_read", T.tvm_access_ptr(T.type_annotation("float32"), X.data, k % 2 * 128, 128, 1)))
+            X[(k + 1) % 2 * 128 + tx] = T.float32(0)
+
+    mod = tilelang.transform.ThreadSync("shared")(tvm.IRModule({"main": func}))
+    syncs = _loop_syncs(mod["main"])
+    assert len(syncs) == 1
+    # The barrier precedes the reads: the store at the end runs unfenced.
+    loop = collect_nodes(mod["main"], tirx.For)[0]
+    first = loop.body.seq[0] if isinstance(loop.body, tirx.SeqStmt) else loop.body
+    assert collect_calls(first, op="tirx.tvm_storage_sync")

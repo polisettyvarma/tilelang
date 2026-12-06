@@ -56,6 +56,7 @@ public:
                      const std::string &value) final;
   void VisitStmt_(const AttrStmtNode *op) final;
   void VisitStmt_(const ForNode *op) final;
+  void VisitStmt_(const BufferStoreNode *op) final;
 
   using CodeGenC::PrintType;
 
@@ -83,6 +84,12 @@ private:
   // its name for diagnostics.
   int64_t slm_bytes_{0};
   std::string kernel_name_;
+  // Whether the kernel's work-group barriers must fence global memory too
+  // (GlobalOrderingAnalyzer in codegen_xpu.cc).
+  bool barrier_fences_global_{true};
+  // Inside a bfloat16 vector copy printed as 16-bit integer vectors
+  // (VisitStmt_(const BufferStoreNode *)).
+  bool bf16_copy_as_bits_{false};
   // blockIdx.x and blockIdx.y of the kernel being emitted, for T.use_swizzle.
   ffi::Optional<Var> block_idx_vars_[2];
 };

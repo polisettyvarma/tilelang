@@ -15,6 +15,18 @@ def GemmGlobalOperands():
     return _ffi_api.GemmGlobalOperands()  # type: ignore
 
 
+def StagePipelinedCopies():
+    """Load a pipelined loop's next stage into registers where its
+    ``T.copy(global -> shared)`` was, and store it to shared memory at the end
+    of the iteration, so the global loads overlap the loop's compute.
+
+    Returns
+    -------
+    fpass : tvm.transform.Pass
+    """
+    return _ffi_api.StagePipelinedCopies()  # type: ignore
+
+
 def UnswitchBlockIOAlignment():
     """Version a kernel once on the 64-byte alignment of its 2D block-load
     bases, instead of branching in each GEMM.

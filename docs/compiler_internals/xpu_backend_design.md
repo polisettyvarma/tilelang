@@ -1350,6 +1350,31 @@ Flash attention on the shared path (the bhsd example, B1 H32 S4096 D128, fast ma
 
 The copies into these layouts have bank conflicts: 16 lanes store to tiles 256 or 512 bytes apart. Removing them did not help. An XOR of A^T rows with the tile index cost 5–9 TFLOPS, and padding the B tile stride by 16 bytes gave +4, −1 and −7 on three tiles. What remains is the synchronous copy into SLM and its barriers. The global-operand path avoids both, at 83 TFLOPS.
 
+**Copy/compute overlap (2026-12-06).** After `InjectSoftwarePipeline`, a pipelined loop copies the next stage with `T.copy(global -> shared[(k + 1) % 2])` and then runs the GEMM on stage `k % 2`. There is no asynchronous copy, so each thread stores to SLM as soon as its loads return, and the GEMM waits for them. A hand-edited kernel that loaded into registers before the GEMM and stored them after it, with one barrier per iteration, ran at 58–61 TFLOPS instead of 39–45. Three changes reach that automatically:
+- **Register staging** (`src/xpu/transform/stage_pipelined_copies.cc`, right after `InjectSoftwarePipeline`). A copy from a global tensor into one stage of a shared buffer becomes a copy into a fragment where it was, plus a fragment-to-shared copy at the end of the iteration. Only the shared store moves. The pass requires every later statement in the body to use other stages of that buffer, which it checks on the accesses themselves. Block read/write summaries don't work for that: they relax to all stages at 3 stages. It stages at most 256 bytes per thread per loop.
+- **One barrier per iteration** (`src/transform/thread_storage_sync.cc`). ThreadSync took every pair of a pointer access and a plain access for a conflict. The GEMM's SLM reads go through `tvm_access_ptr` and the copy's stores are plain, so it added a barrier before the stores. It now compares the touched intervals for a store that follows pointer reads in the same iteration. The proof accepts either ordering of the two intervals, because which one lies lower depends on the parity of k. Loop-carried pointer pairs are now compared with the next iteration: before, they were compared with the same one, which could prove a real RAW disjoint.
+- **SLM-only barriers** (`codegen_xpu.cc`). `sycl::group_barrier` also fences global memory, so it waits for the work-item's outstanding global loads. Each barrier now fences local memory only (`fence_space::local_space`) if no global tensor is both written and read, or written twice, and the tensors cannot alias. That covers GEMMs and attention. Atomics and unknown pointer uses keep the full fence. The hand-staged kernel went from 41.5 to 53.0 TFLOPS with this alone. The unstaged kernel moved by less than 2.
+
+Measured at 4096³, warmed, in one process. Unstaged is the same build with the pass disabled. HEAD before this work was within 2 TFLOPS of the unstaged column (41.7, 49.3, 38.9, 45.3 on the first four rows).
+
+| case | tile, threads, stages | unstaged | staged | torch |
+| --- | --- | --- | --- | --- |
+| fp16, B^T | 256x256x32, 512, 2 | 43.9 | 64.9 | 92.5 |
+| fp16, B^T | 128x128x32, 256, 2 | 50.2 | 52.8 | 92.8 |
+| fp16, B | 256x128x32, 256, 2 | 39.1 | 59.1 | 92.7 |
+| bf16, B^T | 256x128x32, 256, 2 | 45.9 | 68.1 | 93.7 |
+| int8, B^T (TOPS) | 256x128x64, 256, 2 | 95.2 | 120.6 | 164.6 |
+| int8, B (TOPS) | 256x128x64, 256, 2 | 75.0 | 119.1 | 164.6 |
+| fp16, A^T | 256x256x32, 512, 2 | 30.0 | 45.2 | 92.8 |
+| fp16, A^T | 128x256x32, 256, 2 | 29.3 | 52.0 | 92.7 |
+| fp16, B^T | 256x128x32, 256, 3 | 28.4 | 48.9 | 93.1 |
+
+bf16 first ran at 30.7 staged. `bfloat16xN` is an aggregate, and IGC put register arrays copied through it in 1.5 KB of private memory. A bf16 vector moved unchanged between buffers is now printed as a `ushortN` copy.
+
+Shared-path flash attention (bhsd, B1 H32 S4096 D128, fast math) gains 7–20% at 2 stages: 128x64/256 non-causal goes from 14.6 to 17.5 TFLOPS, 256x32/512 from 24.8 to 28.5, and causal 128x64/256 from 12.4 to 13.6. One stage is still faster at 128x64 (20.4) and 64x64, so example defaults are unchanged.
+
+*An IGC problem in spilling attention kernels.* A first version also proved loop-carried and read-after-write pairs disjoint. That removed the barrier at the top of the K/V loop in shared-path causal attention at 128x32/256 and 256x32/512, which spill 1.3–2.7 KB even with 256 registers. Without it, results were NaN or varied from run to run. Yet every SLM access between the surrounding barriers is disjoint. The same source is correct with `-cl-opt-disable`, and a work-item fence in place of the barrier still gave wrong results in 24 of 30 runs. None of IGC's scheduling, sinking, remat, spill-order or SWSB switches tried helped. ThreadSync therefore keeps those pairs conservative, and those kernels get the same barriers as before. Causal 128x32/256 and 256x32/512 at 2 stages give NaN at HEAD as well.
+
 **Later in Phase 3:** the flash-attention items above (causal block_M = 64, backward).
 
 ## 10. Risks & Open Questions

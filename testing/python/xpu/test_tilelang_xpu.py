@@ -219,7 +219,71 @@ def test_xpu_grf_mode_rejects_large_work_groups():
 def test_xpu_shared_memory_codegen():
     src = _lower_source(_gemm(128, 128, 64, 64, 64, 32, T.float16))
     assert "group_local_memory_for_overwrite<tl::slm_word<" in src
+    # The kernel reads A and B and only writes C, so its barriers need not
+    # order global memory: they fence shared local memory alone.
+    assert "__tl_item.barrier(sycl::access::fence_space::local_space);" in src
+    assert "sycl::group_barrier(__tl_item.get_group());" not in src
+
+
+def test_xpu_barrier_fences_global_memory_read_back():
+    # Threads hand data to each other through a global tensor across
+    # T.sync_threads(): that barrier must order global memory too.
+    N = 128
+
+    @T.prim_func
+    def main(X: T.Tensor((N,), T.float32), Y: T.Tensor((N,), T.float32)):
+        with T.Kernel(1, threads=N):
+            tx = T.get_thread_binding()
+            X[tx] = X[tx] * 2
+            T.sync_threads()
+            Y[tx] = X[N - 1 - tx]
+
+    src = _lower_source(main)
     assert "sycl::group_barrier(__tl_item.get_group());" in src
+    assert "local_space" not in src
+
+
+def _pipelined_loop_body(src):
+    start = src.index("for (int k = 0;")
+    depth, i = 0, src.index("{", start)
+    for j in range(i, len(src)):
+        depth += {"{": 1, "}": -1}.get(src[j], 0)
+        if depth == 0:
+            return src[i:j]
+    raise AssertionError("unterminated loop")
+
+
+@pytest.mark.parametrize("stages", [2, 3])
+def test_xpu_pipelined_copies_stage_through_registers(stages):
+    # The next stage's global loads go to registers before the GEMM and to
+    # shared memory after it, and one barrier per iteration remains.
+    src = _lower_source(_gemm(256, 256, 288, 64, 64, 32, T.float16, stages=stages))
+    body = _pipelined_loop_body(src)
+    assert "As_stage" in body and "Bs_stage" in body
+    assert body.index("As_stage") < body.index("tl::dpas_m8n16k16") < body.rindex("As_stage")
+    assert body.count("barrier(") == 1
+
+
+def test_xpu_bf16_vector_copies_print_as_bits():
+    # bfloat16xN is an aggregate; register arrays copied through it ended up
+    # in private memory, so plain bf16 copies move 16-bit integer vectors.
+    body = _pipelined_loop_body(_lower_source(_gemm(256, 256, 256, 64, 64, 32, T.bfloat16)))
+    assert "*(ushort8*)(As_stage" in body and "bfloat16x8" not in body
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("stages", [2, 3])
+@pytest.mark.parametrize("trans_B", [False, True])
+def test_xpu_pipelined_copies_staged_gemm(stages, trans_B):
+    # 9 K tiles: an odd count, so the stage parity changes over the loop.
+    M, N, K = 256, 192, 288
+    kernel = tilelang.compile(_gemm(M, N, K, 64, 64, 32, T.float16, stages=stages, trans_B=trans_B), target="xpu")
+    assert "_stage" in kernel.get_kernel_source()
+    a = torch.randn(M, K, device="xpu", dtype=torch.float16)
+    b = torch.randn(N, K, device="xpu", dtype=torch.float16)
+    c = torch.empty(M, N, device="xpu", dtype=torch.float32)
+    kernel(a, b if trans_B else b.t().contiguous(), c)
+    torch.testing.assert_close(c, a.float() @ b.float().t(), atol=1e-2, rtol=1e-2)
 
 
 @pytest.mark.parametrize(

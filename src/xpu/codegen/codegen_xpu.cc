@@ -18,6 +18,7 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -125,6 +126,127 @@ bool IsSupportedLanes(int lanes) {
   return lanes == 2 || lanes == 3 || lanes == 4 || lanes == 8 || lanes == 16;
 }
 
+// Whether a work-group barrier in `body` must also order global memory.
+// Barriers TileLang inserts protect shared memory, but an explicit
+// T.sync_threads() may hand data between threads through a global tensor.
+// That needs one thread to write the tensor and another to read it or write
+// it again, so the barriers can fence local memory alone when every global
+// tensor is only read or is written by a single store and never read,
+// and the tensors cannot alias. A barrier that fences global memory waits for
+// the work-item's outstanding global loads, so a pipelined loop's loads for
+// the next iteration could not stay in flight across it.
+class GlobalOrderingAnalyzer : public StmtExprVisitor {
+public:
+  static bool
+  NeedsGlobalFence(const PrimFunc &f,
+                   const std::unordered_set<const VarNode *> &non_restrict) {
+    GlobalOrderingAnalyzer analyzer;
+    for (const Var &v : f->params) {
+      if (v.dtype().is_handle()) {
+        analyzer.globals_.insert(v.get());
+      }
+    }
+    analyzer(f->body);
+    const bool no_alias =
+        f->HasNonzeroAttr(tirx::attr::kNoAlias) && non_restrict.empty();
+    bool any_read = false;
+    bool any_write = false;
+    for (const VarNode *v : analyzer.globals_) {
+      const int reads = analyzer.reads_[v];
+      const int writes = analyzer.writes_[v];
+      if (analyzer.unknown_.count(v) || writes > 1 ||
+          (reads > 0 && writes > 0)) {
+        return true;
+      }
+      any_read = any_read || reads > 0;
+      any_write = any_write || writes > 0;
+    }
+    return !no_alias && any_read && any_write;
+  }
+
+private:
+  bool IsGlobal(const VarNode *v) const { return globals_.count(v) > 0; }
+
+  void VisitExpr_(const VarNode *op) final {
+    // A pointer used other than through a buffer access or a known call.
+    if (IsGlobal(op)) {
+      unknown_.insert(op);
+    }
+  }
+  void VisitExpr_(const BufferLoadNode *op) final {
+    if (IsGlobal(op->buffer->data.get())) {
+      ++reads_[op->buffer->data.get()];
+    }
+    StmtExprVisitor::VisitExpr_(op);
+  }
+  void VisitStmt_(const BufferStoreNode *op) final {
+    if (IsGlobal(op->buffer->data.get())) {
+      ++writes_[op->buffer->data.get()];
+    }
+    StmtExprVisitor::VisitStmt_(op);
+  }
+  void VisitExpr_(const CallNode *op) final {
+    if (op->op.same_as(builtin::call_extern()) && !op->args.empty()) {
+      if (const auto *name = op->args[0].as<StringImmNode>()) {
+        static const std::unordered_set<std::string> kReadOnly = {
+            "tl::block_load_2d",           "tl::block_load_2d_vnni",
+            "tl::block_load_2d_transpose", "tl::block_prefetch_2d",
+            "tl::block_io_aligned",        "tl::load_guarded"};
+        if (kReadOnly.count(name->value)) {
+          // The pointer arguments are only read.
+          PostOrderVisit(
+              ffi::GetRef<Call>(op), [&](const ffi::ObjectRef &node) {
+                const VarNode *v = nullptr;
+                if (const auto *var = node.as<VarNode>()) {
+                  v = var;
+                } else if (const auto *load = node.as<BufferLoadNode>()) {
+                  v = load->buffer->data.get();
+                }
+                if (v != nullptr && IsGlobal(v)) {
+                  ++reads_[v];
+                }
+              });
+          return;
+        }
+      }
+    }
+    if (op->op.same_as(builtin::tvm_access_ptr()) && op->args.size() == 5) {
+      const auto *var = op->args[1].as<VarNode>();
+      const auto *mask = op->args[4].as<IntImmNode>();
+      if (var != nullptr && IsGlobal(var) && mask != nullptr) {
+        if (mask->value & 1) {
+          ++reads_[var];
+        }
+        if (mask->value & 2) {
+          ++writes_[var];
+        }
+        for (int i = 2; i < 4; ++i) {
+          VisitExpr(op->args[i]);
+        }
+        return;
+      }
+    }
+    // Any other call (atomics, address_of passed to a helper) may read and
+    // write what it is given.
+    PostOrderVisit(ffi::GetRef<Call>(op), [&](const ffi::ObjectRef &node) {
+      const VarNode *v = nullptr;
+      if (const auto *var = node.as<VarNode>()) {
+        v = var;
+      } else if (const auto *load = node.as<BufferLoadNode>()) {
+        v = load->buffer->data.get();
+      }
+      if (v != nullptr && IsGlobal(v)) {
+        unknown_.insert(v);
+      }
+    });
+  }
+
+  std::unordered_set<const VarNode *> globals_;
+  std::unordered_map<const VarNode *, int> reads_;
+  std::unordered_map<const VarNode *, int> writes_;
+  std::unordered_set<const VarNode *> unknown_;
+};
+
 } // namespace
 
 CodeGenTileLangXPU::CodeGenTileLangXPU(Target target)
@@ -172,6 +294,8 @@ void CodeGenTileLangXPU::AddFunction(const GlobalVar &gvar, const PrimFunc &f) {
   }
 
   slm_bytes_ = 0;
+  barrier_fences_global_ =
+      GlobalOrderingAnalyzer::NeedsGlobalFence(f, non_restrict);
   block_idx_vars_[0] = block_idx_vars_[1] = std::nullopt;
   kernel_name_ = static_cast<std::string>(global_symbol.value());
 
@@ -249,7 +373,11 @@ void CodeGenTileLangXPU::PrintStorageSync(const CallNode *op) {
     stream << "sycl::group_barrier(__tl_item.get_sub_group());\n";
   } else if (sync == "shared" || sync == "shared.dyn") {
     PrintIndent();
-    stream << "sycl::group_barrier(__tl_item.get_group());\n";
+    if (barrier_fences_global_) {
+      stream << "sycl::group_barrier(__tl_item.get_group());\n";
+    } else {
+      stream << "__tl_item.barrier(sycl::access::fence_space::local_space);\n";
+    }
   } else if (sync == "global") {
     TVM_FFI_THROW(InternalError)
         << "XPU backend does not support grid-wide synchronization";
@@ -335,7 +463,29 @@ std::string CodeGenTileLangXPU::GetBufferRef(DataType t,
   if (scope == "local.var") {
     return GetVarID(buffer_var);
   }
+  if (bf16_copy_as_bits_ && t.is_bfloat16() && t.lanes() > 1) {
+    t = DataType::UInt(16, t.lanes());
+  }
   return CodeGenC::GetBufferRef(t, buffer, index);
+}
+
+// A bfloat16 vector moved unchanged from one buffer to another is printed as
+// a 16-bit integer vector copy. bfloat16xN is an aggregate (common.h), and
+// IGC kept register arrays copied through it in private memory: the
+// register-staged copies of a pipelined bf16 GEMM
+// (xpu/transform/stage_pipelined_copies.cc) took 1.5 KB and ran at 31
+// against 46 TFLOPS unstaged.
+void CodeGenTileLangXPU::VisitStmt_(const BufferStoreNode *op) {
+  const auto *load = op->value.as<BufferLoadNode>();
+  const DataType t = op->value.dtype();
+  if (load == nullptr || !t.is_bfloat16() || t.lanes() == 1 ||
+      load->buffer->dtype != op->buffer->dtype) {
+    CodeGenC::VisitStmt_(op);
+    return;
+  }
+  bf16_copy_as_bits_ = true;
+  CodeGenC::VisitStmt_(op);
+  bf16_copy_as_bits_ = false;
 }
 
 void CodeGenTileLangXPU::VisitExpr_(const RampNode *op, std::ostream &os) {
