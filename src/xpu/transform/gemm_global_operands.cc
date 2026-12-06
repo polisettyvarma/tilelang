@@ -39,6 +39,9 @@
  *    32-bit word along the contiguous dimension, so transposed block loads
  *    can read it (DpasIntrinEmitter._block_io_mode).
  *
+ * A pipelined loop (T.Pipelined) whose copies the pass removes loses its
+ * num_stages: see VisitStmt_(const ForNode *).
+ *
  * The rewrite changes what T.alloc_shared means on XPU (the buffer may no
  * longer exist), so it is off unless tl.xpu_gemm_global_operands is set.
  */
@@ -274,9 +277,29 @@ private:
     return StmtExprMutator::VisitStmt_(op);
   }
 
+  // A pipelined loop whose copies this pass removes runs as a plain loop.
+  // XPU has no asynchronous copies, so extra stages would only reorder the
+  // loop's remaining synchronous work, and the GEMMs' prefetches already
+  // look one iteration ahead. Kept, they cost the attention backward's
+  // single-accumulator dK and dV kernels 2-3x (more live registers, private
+  // memory) and change nothing in forward attention or GEMMs.
   Stmt VisitStmt_(const ForNode *op) final {
     analyzer_.Bind(op->loop_var, Range::FromMinExtent(op->min, op->extent));
-    return StmtExprMutator::VisitStmt_(op);
+    const size_t removed_before = removed_.size();
+    Stmt stmt = StmtExprMutator::VisitStmt_(op);
+    if (removed_.size() == removed_before) {
+      return stmt;
+    }
+    For loop = Downcast<For>(stmt);
+    bool pipelined = false;
+    for (const char *key :
+         {"num_stages", "tl_pipeline_order", "tl_pipeline_stage"}) {
+      if (loop->annotations.count(key)) {
+        loop.CopyOnWrite()->annotations.erase(key);
+        pipelined = true;
+      }
+    }
+    return pipelined ? Stmt(loop) : stmt;
   }
 
   Stmt VisitStmt_(const SBlockNode *op) final {

@@ -642,6 +642,39 @@ def test_xpu_gemm_global_operands_pass_declines(case, a_global, b_global):
     assert "group_local_memory" in src
 
 
+def test_xpu_gemm_global_operands_pass_unpipelines_loop():
+    # Once the GEMM reads global memory, the loop's other copies (a bias row
+    # here) are not multi-buffered: num_stages is dropped.
+    M = N = K = 256
+    BM, BN, BK = 64, 64, 32
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, K), T.float16),
+        B: T.Tensor((K, N), T.float16),
+        Bias: T.Tensor((K // BK, N), T.float32),
+        C: T.Tensor((M, N), T.float32),
+    ):
+        with T.Kernel(N // BN, M // BM, threads=128) as (bx, by):
+            As = T.alloc_shared((BM, BK), T.float16)
+            Bs = T.alloc_shared((BK, BN), T.float16)
+            bias = T.alloc_shared((BN,), T.float32)
+            Cl = T.alloc_fragment((BM, BN), T.float32)
+            T.clear(Cl)
+            for k in T.Pipelined(K // BK, num_stages=2):
+                T.copy(A[by * BM, k * BK], As)
+                T.copy(B[k * BK, bx * BN], Bs)
+                T.copy(Bias[k, bx * BN : (bx + 1) * BN], bias)
+                T.gemm(As, Bs, Cl)
+                for i, j in T.Parallel(BM, BN):
+                    Cl[i, j] += bias[j]
+            T.copy(Cl, C[by * BM, bx * BN])
+
+    assert "(k & 1)" in _lower_source(main)
+    src = _lower_source(main, GLOBAL_OPERANDS)
+    assert "block_load_2d<" in src and "& 1)" not in src
+
+
 def test_xpu_gemm_global_operands_pass_keeps_shared_with_other_uses():
     M = N = K = 256
 

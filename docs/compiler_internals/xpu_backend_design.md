@@ -1238,7 +1238,24 @@ Four sequences of 2048 (B = 4, H = 32, D = 128, fp16, block_M = 128, block_N = 6
 - **dQ.** Plain stores instead of atomics are slower (64.8 ms). The example's `make_dq_layout` lays dQ out for CUDA's 8x8 MMA fragments, so the 16 lanes of a sub-group spread each store or atomic over 4 cache lines. Unrolling the dQ K loop saves 3.6%. The same unroll costs shared-operand forward attention 4% (12.9 → 12.4 TFLOPS), so it is not applied. 256x32 tiles with 512 threads halve the atomics per dQ element and run the same (61.6 ms).
 - **Barriers.** The three work-group barriers per K step cost little: removing the two that guard `lse`/`delta` saves 3%, and the dQ one 2%.
 
-No backend change tried here gave more than 4%. The likely remedy, untested, is a different kernel: separate dQ and dK/dV passes, so neither carries both accumulator sets, and a dQ layout matching XPU's DPAS fragments (lane = column). Without its dQ part the kernel already takes 42.5 ms. The example's structure comes from the CUDA version.
+No backend change tried here gave more than 4%.
+
+*Split kernels (2026-12-06).* Scratch kernels, B1 H32 S4096 D128 with global operands, each timed in its own process:
+
+| kernel | GEMMs | tile, threads | non-causal | causal |
+| --- | --- | --- | --- | --- |
+| example, fused | 5 | 128x32, 256 | 61.2 ms | 32.0 ms |
+| dK and dV, no dQ | 4 | 128x32, 256 | 37–38 ms | 20.6 ms |
+| dV only | 2 | 256x32, 512 | 8.4 ms | 4.6 ms |
+| dK only | 3 | 256x32, 512 | 15.0 ms | 8.2 ms |
+| dQ only, written once in fp16 | 3 | 256x64, 512 | 9.9 ms | 5.7 ms |
+| SDPA backward | | | 17.2 ms | 18.7 ms |
+
+- **Three kernels:** dV, dK and dQ separately take 33 ms (52% of SDPA), or 18.5 ms causal (101%). That is 1.8x faster than the fused kernel, although QKᵀ is computed three times and dOVᵀ twice.
+- **Why it helps:** each kernel carries one accumulator, and the dQ kernel replaces the atomics. One dK and dV kernel still needs 256 registers and gains little over the fused kernel.
+- **Stages:** the single-accumulator kernels first ran 2–3x slower with `num_stages=2` (dV 24 ms against 9). The copies are gone once the operands are global, so the pipeline only reorders the remaining synchronous work: the lse and Δ copies, and the GEMMs around them. That keeps more registers live, and IGC moved 1 KB to private memory. `GemmGlobalOperands` now drops `num_stages` from a loop whose copies it removes. Forward attention and GEMMs run at the same speed with 1, 2 or 3 stages.
+
+The examples are unchanged, so the split exists only as scratch kernels.
 
 *Row statistics.* Each `[block_M]` fragment (row max, sum, scale) holds the same values in all 16 lanes of a sub-group. Two codegen changes let IGC keep them compactly, and with them 16 rows per sub-group stops spilling:
 - **Uniform reductions.** `tl::AllReduce` over exactly one sub-group now uses `sycl::reduce_over_group` for sum, max and min of 32- and 64-bit values, instead of a shuffle butterfly (`reduce.h`). IGC knows the group instruction's result is uniform and stores it as a scalar, 16 per register, instead of one copy per lane. Everything computed from such values stays uniform. With 8 rows per sub-group, the last 128 bytes of spill go, and attention goes from 38.7 to 41.3 TFLOPS. With 16 rows, the spill stayed.

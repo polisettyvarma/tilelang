@@ -308,7 +308,9 @@ class PassConfigKey(str, Enum):
     block loads and prefetches (about 3x faster on BMG), whenever the
     rewrite is exact: the shared buffer has no other use, the tile is
     provably in bounds, and the GEMM selects DPAS with an untransposed
-    operand. The shared buffer is then not allocated. Default: False.
+    operand. The shared buffer is then not allocated, and a ``T.Pipelined``
+    loop whose copies were removed runs unpipelined (XPU has no asynchronous
+    copies; the GEMMs prefetch their next tiles instead). Default: False.
     """
 
     TL_CPU_PARALLEL = "tl.cpu_parallel"
