@@ -152,8 +152,9 @@ struct Gemm {
   static bool ReuseExistingSharedLayout(String, const tvm::tl::Gemm &,
                                         const Buffer &, const Layout &,
                                         const Target &) {
-    // Both paths read shared operands element by element through the buffer
-    // layout, so any existing layout works.
+    // Any existing layout works: FMA reads shared operands element by
+    // element through it, and so does DPAS for any layout but the one it
+    // proposes (DpasIntrinEmitter.make_slm_layout).
     return true;
   }
 };

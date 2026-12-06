@@ -137,8 +137,9 @@ class DpasIntrinEmitter:
     # (src/tl_templates/xpu/block_io.h): plain loads for A, VNNI loads for B
     # and, for a transposed operand, transposed 32-bit loads, which read a
     # row-major A^T or B^T straight into the DPAS layout (16-bit A and B, int8
-    # B). Everything else, and a global base that turns out not to be 64-byte
-    # aligned at run time, uses per-element loads.
+    # B). Shared operands in the GEMM's own layout use one SLM read per tile
+    # (see "Shared operands" below). Everything else, and a global base that
+    # turns out not to be 64-byte aligned at run time, uses per-element loads.
 
     @staticmethod
     def _row_dim(region: BufferRegion):
@@ -269,6 +270,75 @@ class DpasIntrinEmitter:
             word = byte if word is None else word | byte
         return tirx.Cast(dtype, word)
 
+    # Shared operands ----------------------------------------------------
+    #
+    # Read element by element, a shared operand costs one SLM message per
+    # 16-bit value per lane: 8 per A tile, 16 per B tile (fp16 4096^3 runs at
+    # 18 TFLOPS with B^T, 26 with B, against 65 with no operand loads).
+    # make_slm_layout stores every DPAS tile as one contiguous block of SLM,
+    # read with one message:
+    #
+    # * A, [M, K]: K panels, [K / kd][M][kd]. An 8 x kd tile is 8 rows of
+    #   32 bytes, and a sub-group block read gives lane l word l of each row,
+    #   the DPAS register (tl::slm_block_read).
+    # * A^T, [K, M]: 16 x 8 tiles, K-major, [K / kd][M / 8][kd][8]. Lane l
+    #   reads row k = l, 8 contiguous M values (tl::slm_lane_read). 16-bit
+    #   only: int8 would need two rows per lane.
+    # * B, [K, N]: kd x 16 tiles, K-major, [K / kd][N / 16][kd][16]. A block
+    #   read gives lane l column l, packed into VNNI words in registers
+    #   (tl::slm_block_read_vnni).
+    # * B^T, [N, K]: 16 x kd tiles, N-major, [K / kd][N / 16][16][kd]. Lane
+    #   l reads row n = l, 32 contiguous bytes of K, already the VNNI words
+    #   (tl::slm_lane_read).
+    #
+    # Each layout keeps the tile's rows in the buffer's own order, so copies
+    # from global memory stay 16-byte vectors.
+    #
+    # The GEMM proposes these layouts during layout inference and the lowering
+    # sets slm_block_a / slm_block_b when the buffer actually got one: an
+    # existing layout (an annotation, or another GEMM using the buffer as the
+    # other operand) is kept and read element by element.
+    slm_block_a = False
+    slm_block_b = False
+
+    def make_slm_layout(self, buf: Buffer, matrix: str):
+        """The block-read layout of shared operand ``buf`` (see above), or None
+        when its shape does not split into whole DPAS tiles. The matrix is
+        the last two dimensions; leading ones (pipeline stages) are kept."""
+        assert matrix in ("A", "B")
+        if len(buf.shape) < 2 or not all(isinstance(d, tirx.IntImm) for d in buf.shape):
+            return None
+        kd, m_dim, n_dim = self.micro_size_k, self.M_DIM, self.N_DIM
+        transposed = self.a_transposed if matrix == "A" else self.b_transposed
+        if matrix == "A" and transposed and self.packed:
+            return None
+        rows, cols = (int(d) for d in buf.shape[-2:])
+        k_extent, other = (rows, cols) if (matrix == "A") == transposed else (cols, rows)
+        if k_extent % kd or other % (m_dim if matrix == "A" else n_dim):
+            return None
+        # Map (row, column) of the buffer's matrix to [K panel, tile, ...].
+        if matrix == "A" and not transposed:
+
+            def forward(i, k):
+                return [k // kd, i, k % kd]
+
+        elif matrix == "A":
+
+            def forward(k, i):
+                return [k // kd, i // m_dim, k % kd, i % m_dim]
+
+        elif not transposed:
+
+            def forward(k, n):
+                return [k // kd, n // n_dim, k % kd, n % n_dim]
+
+        else:
+
+            def forward(n, k):
+                return [k // kd, n // n_dim, n % n_dim, k % kd]
+
+        return T.Layout(buf.shape, lambda *idx: [*idx[:-2], *forward(idx[-2], idx[-1])])
+
     def ldmatrix_a(self, A_local_buf: Buffer, A_shared, ki: PrimExpr, block_io: bool = True):
         """Fill this K step's A staging array (see the module docstring).
 
@@ -350,6 +420,18 @@ class DpasIntrinEmitter:
                     base0 + ki * micro_k,
                 )
 
+        # Lane l of A^T reads its row: 8 values of 16 bits.
+        slm_a = f"tl::slm_lane_read<{2 * m_dim}>" if transposed else f"tl::slm_block_read<uint16_t, {m_dim}>"
+
+        @T.macro
+        def _slm_a(A_local_buf, thread_binding, ki):
+            _, warp_m, _ = self.extract_thread_binding(thread_binding)
+            for i in T.unroll(warp_rows):
+                tile = element(warp_m * warp_row_tiles + i * m_dim, ki * micro_k)
+                T.call_extern("handle", slm_a, A_local_buf.data, i * stage_a, T.access_ptr(tile, "r", extent=m_dim * micro_k))
+
+        if self.slm_block_a:
+            return _slm_a(A_local_buf, thread_binding, ki)
         if mode == "plain":
             return _block_a(A_local_buf, thread_binding, ki)
         if mode == "transpose":
@@ -498,6 +580,19 @@ class DpasIntrinEmitter:
                     base0 + warp_n * warp_col_tiles + (j_start + j) * n_dim,
                 )
 
+        # One B tile per lane: micro_k values, 32 bytes for 16-bit and int8.
+        b_esize = tvm.DataType(self.b_dtype).bits // 8
+        slm_b = f"tl::slm_lane_read<{micro_k * b_esize}>" if transposed else f"tl::slm_block_read_vnni<{b_esize}, {micro_k}>"
+
+        @T.macro
+        def _slm_b(B_local_buf, thread_binding, ki):
+            _, _, warp_n = self.extract_thread_binding(thread_binding)
+            for j in T.unroll(warp_cols):
+                tile = element(ki * micro_k, warp_n * warp_col_tiles + (j_start + j) * n_dim)
+                T.call_extern("handle", slm_b, B_local_buf.data, j * stage_b, T.access_ptr(tile, "r", extent=micro_k * n_dim))
+
+        if self.slm_block_b:
+            return _slm_b(B_local_buf, thread_binding, ki)
         if mode == "plain":
             return _block_b(B_local_buf, thread_binding, ki)
         if mode == "transpose":

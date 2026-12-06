@@ -311,7 +311,7 @@ Stages 1, 2 and 7 are **shared and identical** on all three. Stages 3–6, 9b an
 | 3 | **Warp partition** (default `Square` policy over 128×128) | 2×2 → each warp **64×64** (`src/cuda/op/gemm.cc:225`, per-warp tile 16×8) | 2×1 → each wave **64×128** (per-wave tile 16×16) | 4×2 → each sub-group **32×64** (XPU's own partition with an 8×16 unit) |
 | 3 | MMA calls per warp per K=16 step | 4×8 = 32 `mma.sync` | 4×8 = 32 MFMA | 4×4 = 16 DPAS |
 | 4 | **C_local fragment layout** | mma accumulator layout (each lane holds 2×2 of each 16×8 tile) | MFMA accumulator layout (each lane holds 4 rows of one column per 16×16 tile) | DPAS layout: lane *l* holds column *l*, element *i* = row *i* (`float8` per 8×16 tile) |
-| 4 | **A/B shared layout** | **swizzled** (`make_swizzled_layout`) so `ldmatrix` is bank-conflict-free | MFMA-friendly layout with swizzle/padding | MVP: plain row-major; B may be stored **VNNI-interleaved** (pairs along K), so each lane's `int8` B operand is one SLM read. Later: no SLM for A/B at all (2D block loads straight into registers, 7.4) |
+| 4 | **A/B shared layout** | **swizzled** (`make_swizzled_layout`) so `ldmatrix` is bank-conflict-free | MFMA-friendly layout with swizzle/padding | Tile-contiguous layouts chosen by the GEMM, one SLM read per DPAS tile (9.4, *Shared operands*). Or no SLM for A/B at all: 2D block loads straight into registers (7.4) |
 | 5 | **Pipelining** (`num_stages=3`) | **async**: `TargetCudaHasAsyncCopy` → `cp.async` + commit/wait groups; 3 SLM buffers; loads for k+2 in flight during gemm of k | **stripped**: on every ROCm target except gfx950, `PipelinePlanning` removes `num_stages` and the loop runs **sequentially** (`src/transform/pipeline_planning.cc:1150`) | **synchronous multi-buffering**: `TargetHasAsyncCopy=false`, so stages and buffers are kept but copies are ordinary loads/stores (as on Metal/WebGPU). Phase 3: 2D block **prefetch** k+2 ahead, the Triton/sycl-tla replacement for `cp.async` |
 | 6 | **copy global → shared** | 16 B `cp.async` per thread (8 halves); A tile 4096 halves → 4 issues/thread | 16 B vectorized global load → `ds_write` (LDS) | 16 B vectorized load (`sycl::vec<half,8>`) → SLM store; later `__spirv_Subgroup2DBlockLoadINTEL` |
 | 6 | **shared → registers** | `ldmatrix.x4` | `ds_read` (`ds_read_b64_tr_b16` on gfx950) | sub-group SLM reads into `short8` (A) / `int8` (B, VNNI) |
@@ -1020,7 +1020,7 @@ Not done yet: XPU support in the carver (profiler, `utils.device` and autotuner:
 
 Measured on one B60 at full clocks (the GPU needs about a second of load to reach them, so each run warms up first and reports the median of five rounds; an earlier cold measurement read torch at about half speed and overstated our share). fp16, 2048³: torch/oneDNN 78.8 TFLOPS; TileLang 23.5 (30%) with a 128x256x32 tile and 256 threads. 4096³: torch 93.9, TileLang 26.4 (28%) with 256x256x32 and 512 threads. int8, 2048³: torch `_int_mm` 128.4 TOPS; TileLang 26.2 (20%). 4096³: 172.1 vs 30.0 (17%). Before DPAS, the FMA GEMM ran at 1.9 TFLOPS. **The Phase 2 target (about 50% of oneDNN) is not met.** Every tile shape tops out at 23–26 TFLOPS, which points at the shared-memory operand path, not at tiling: each DPAS step re-reads its A and B tiles from SLM. Moving operand loads to 2D block loads from global memory (7.4) is the first Phase 3 item.
 
-Left for Phase 3: 2D block loads and prefetch (step 1 done, 9.4), shared-memory swizzles, transposed register operands, and tile tuning.
+Left for Phase 3: 2D block loads and prefetch (step 1 done, 9.4), shared-memory layouts (done, 9.4), transposed register operands, and tile tuning.
 
 ### 9.3 Profiling and autotuning (2026-12-05)
 
@@ -1295,7 +1295,39 @@ Attention at B = 1, H = 32, S = 4096, fp16, global operands, against SDPA. The b
 - **Causal block_M = 64:** still 58–63% of SDPA at 64x64/128. These tiles lose 38% to causal masking, against 6–13% for the larger tiles.
 - **Choosing a tile:** the roller does not model attention. Its `FlashAttentionTemplate` chains two full GEMMs. The tile, and `tl.xpu_grf_mode`, are left to each kernel's configs and the autotuner.
 
-**Later in Phase 3:** the flash-attention items above (causal block_M = 64, backward), and SLM swizzles for kernels that keep shared operands.
+**Shared operands.** Global operands are opt-in (`tl.xpu_gemm_global_operands`). By default, a kernel stages A and B in SLM, and the GEMM used to read them element by element. Each message moved one 16-bit value per lane, so an fp16 A tile took 8 messages and a B tile 16. At 4096³ with B^T, 256x256x32 and 512 threads, that path ran at 18 TFLOPS. With the A loads removed from the generated source it ran at 46, and with no operand loads at all at 65.
+
+The GEMM now gives each shared operand a layout during layout inference in which every DPAS tile is one contiguous block of SLM. Each tile is then read with one message (`DpasIntrinEmitter.make_slm_layout`, `tl::slm_*` in `tl_templates/xpu/block_io.h`):
+
+| operand | layout | read |
+| --- | --- | --- |
+| A [M, K] | K panels one DPAS step wide, [K/kd][M][kd] | sub-group block read, which lands in the A register layout |
+| A^T [K, M], 16-bit only | 16x8 tiles, K-major | each lane reads its row, 16 bytes |
+| B [K, N] | kdx16 tiles, K-major | block reads, packed into VNNI words in registers |
+| B^T [N, K] | 16xkd tiles, N-major | each lane reads its row, 32 bytes, already VNNI |
+
+kd is the DPAS K: 16 for 16-bit types, 32 for int8. Each layout keeps the tile's rows in the buffer's order, so copies from global memory stay 16-byte vectors. The first layouts tried stored B as VNNI pairs, which made those copies scalar, and lost to the element-wise path on B. The reads pass `T.access_ptr(..., "r")`. A plain `address_of` let ThreadSync take every read for a possible write and put a work-group barrier before each one, which held the first version at 25 TFLOPS. A buffer that already has a layout keeps it and is read element by element (`ReuseExistingSharedLayout` in `src/xpu/op/gemm.cc`). That covers a user annotation, or a buffer that another GEMM reads as the other operand. int8 A^T is also read element by element, since each lane would need two rows.
+
+Measured at 4096³ with 2 stages, warmed, both versions and torch in one process:
+
+| case | tile, threads | before | after | torch |
+| --- | --- | --- | --- | --- |
+| fp16, B^T | 256x256x32, 512 | 18.3 | 41.4 | 93.4 |
+| fp16, B^T | 128x128x32, 256 | 29.6 | 49.4 | 92.8 |
+| fp16, B | 256x128x32, 256 | 25.8 | 39.0 | 92.8 |
+| bf16, B^T | 256x128x32, 256 | 20.3 | 45.3 | 93.9 |
+| int8, B^T (TOPS) | 256x128x64, 256 | 42.7 | 92.8 | 164.6 |
+| int8, B (TOPS) | 256x128x64, 256 | 32.3 | 76.3 | 164.6 |
+| fp16, A^T | 256x256x32, 512 | 29.4 | 28.1 | 93.1 |
+| fp16, A^T | 128x256x32, 256 | 23.7 | 27.4 | 92.9 |
+
+A^T gains in five of six tiles measured. It loses 1.3 TFLOPS at 256x256: the lane read gives each lane its 8 values as 4 words, and IGC moves them into the DPAS row layout. A K-panel layout with block reads avoids those moves, but its copies become 2-byte stores, and it ran at 10–22.
+
+Flash attention on the shared path (the bhsd example, B1 H32 S4096 D128, fast math) improves from 12.8 to 20.3 TFLOPS at the example's 128x64 with 256 threads, and from 17.2 to 21.4 at 256x32/512. Causal 64x64/128 goes from 3.9 to 16.1. SDPA runs at 52.7, and 43.8 causal.
+
+The copies into these layouts have bank conflicts: 16 lanes store to tiles 256 or 512 bytes apart. Removing them did not help. An XOR of A^T rows with the tile index cost 5–9 TFLOPS, and padding the B tile stride by 16 bytes gave +4, −1 and −7 on three tiles. What remains is the synchronous copy into SLM and its barriers. The global-operand path avoids both, at 83 TFLOPS.
+
+**Later in Phase 3:** the flash-attention items above (causal block_M = 64, backward).
 
 ## 10. Risks & Open Questions
 

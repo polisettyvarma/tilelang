@@ -222,9 +222,131 @@ def test_xpu_shared_memory_codegen():
     assert "sycl::group_barrier(__tl_item.get_group());" in src
 
 
+@pytest.mark.parametrize(
+    "dtype, accum, BK, trans_A, trans_B, a_read, b_read",
+    [
+        (T.float16, T.float32, 32, False, False, "slm_block_read<uint16_t, 8>", "slm_block_read_vnni<2, 16>"),
+        (T.float16, T.float32, 32, False, True, "slm_block_read<uint16_t, 8>", "slm_lane_read<32>"),
+        (T.bfloat16, T.float32, 32, True, False, "slm_lane_read<16>", "slm_block_read_vnni<2, 16>"),
+        (T.float16, T.float32, 32, True, True, "slm_lane_read<16>", "slm_lane_read<32>"),
+        (T.int8, T.int32, 64, False, False, "slm_block_read<uint16_t, 8>", "slm_block_read_vnni<1, 32>"),
+        (T.int8, T.int32, 64, False, True, "slm_block_read<uint16_t, 8>", "slm_lane_read<32>"),
+        # int8 A^T would need two rows per lane: read element by element.
+        (T.int8, T.int32, 64, True, True, None, "slm_lane_read<32>"),
+    ],
+)
+def test_xpu_gemm_shared_operand_reads(dtype, accum, BK, trans_A, trans_B, a_read, b_read):
+    # Shared operands get tile-contiguous layouts and one SLM read per DPAS
+    # tile. The reads are read-only accesses: no barrier before each one.
+    src = _lower_source(_gemm(128, 128, 128, 64, 64, BK, dtype, accum=accum, trans_A=trans_A, trans_B=trans_B))
+    reads = [line.strip() for line in src.splitlines() if "tl::slm_" in line and "slm_word" not in line]
+    assert any(f"tl::{b_read}(B_local" in r for r in reads)
+    if a_read is None:
+        assert not any("(A_local" in r for r in reads)
+        assert "A_local[" in src
+    else:
+        assert any(f"tl::{a_read}(A_local" in r for r in reads)
+    lines = [line.strip() for line in src.splitlines() if line.strip()]
+    for prev, line in zip(lines, lines[1:]):
+        assert not (line in reads and "group_barrier" in prev), line
+
+
 # ---------------------------------------------------------------------------
 # On device
 # ---------------------------------------------------------------------------
+
+
+def _shared_by_two_gemms(N=64, dtype=T.float16):
+    """C1 = X @ W1 and C2 = W2 @ X with one shared copy of X, the A of the
+    first GEMM and the B of the second."""
+
+    @T.prim_func
+    def main(
+        X: T.Tensor((N, N), dtype),
+        W1: T.Tensor((N, N), dtype),
+        W2: T.Tensor((N, N), dtype),
+        C1: T.Tensor((N, N), T.float32),
+        C2: T.Tensor((N, N), T.float32),
+    ):
+        with T.Kernel(1, threads=128):
+            Xs = T.alloc_shared((N, N), dtype)
+            W1s = T.alloc_shared((N, N), dtype)
+            W2s = T.alloc_shared((N, N), dtype)
+            C1l = T.alloc_fragment((N, N), T.float32)
+            C2l = T.alloc_fragment((N, N), T.float32)
+            T.copy(X, Xs)
+            T.copy(W1, W1s)
+            T.copy(W2, W2s)
+            T.gemm(Xs, W1s, C1l, clear_accum=True)
+            T.gemm(W2s, Xs, C2l, clear_accum=True)
+            T.copy(C1l, C1)
+            T.copy(C2l, C2)
+
+    return main
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_gemm_shared_operand_used_twice():
+    # Xs can have only one layout: the GEMM that does not get its own reads
+    # it element by element through the other's.
+    N = 64
+    kernel = tilelang.compile(_shared_by_two_gemms(N), target="xpu", out_idx=[3, 4])
+    src = kernel.get_kernel_source()
+    assert "slm_block_read<uint16_t, 8>(A_local" in src and "slm_block_read_vnni<2, 16>(B_local" in src
+    x, w1, w2 = (torch.randn(N, N, device="xpu", dtype=torch.float16) for _ in range(3))
+    c1, c2 = kernel(x, w1, w2)
+    torch.testing.assert_close(c1, x.float() @ w1.float(), atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(c2, w2.float() @ x.float(), atol=1e-2, rtol=1e-2)
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_gemm_shared_operand_both_operands():
+    # One buffer as both A and B (X @ X^T) cannot take both layouts.
+    N = 64
+
+    @T.prim_func
+    def main(X: T.Tensor((N, N), T.float16), C: T.Tensor((N, N), T.float32)):
+        with T.Kernel(1, threads=128):
+            Xs = T.alloc_shared((N, N), T.float16)
+            Cl = T.alloc_fragment((N, N), T.float32)
+            T.copy(X, Xs)
+            T.gemm(Xs, Xs, Cl, transpose_B=True, clear_accum=True)
+            T.copy(Cl, C)
+
+    kernel = tilelang.compile(main, target="xpu", out_idx=[1])
+    src = kernel.get_kernel_source()
+    assert "slm_block_read" not in src and "slm_lane_read" not in src
+    x = torch.randn(N, N, device="xpu", dtype=torch.float16)
+    torch.testing.assert_close(kernel(x), x.float() @ x.float().t(), atol=1e-2, rtol=1e-2)
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_gemm_shared_operand_annotated_layout():
+    # A user layout on a shared operand is kept and read element by element.
+    M = N = K = 128
+    BM = BN = 64
+    BK = 32
+
+    @T.prim_func
+    def main(A: T.Tensor((M, K), T.float16), B: T.Tensor((K, N), T.float16), C: T.Tensor((M, N), T.float32)):
+        with T.Kernel(N // BN, M // BM, threads=128) as (bx, by):
+            As = T.alloc_shared((BM, BK), T.float16)
+            Bs = T.alloc_shared((BK, BN), T.float16)
+            Cl = T.alloc_fragment((BM, BN), T.float32)
+            T.annotate_layout({As: T.Layout((BM, BK), lambda i, k: [i, (k + i) % BK])})
+            T.clear(Cl)
+            for k in T.Pipelined(K // BK, num_stages=2):
+                T.copy(A[by * BM, k * BK], As)
+                T.copy(B[k * BK, bx * BN], Bs)
+                T.gemm(As, Bs, Cl)
+            T.copy(Cl, C[by * BM, bx * BN])
+
+    kernel = tilelang.compile(main, target="xpu", out_idx=[2])
+    src = kernel.get_kernel_source()
+    assert "(A_local" not in src and "slm_block_read_vnni<2, 16>(B_local" in src
+    a = torch.randn(M, K, device="xpu", dtype=torch.float16)
+    b = torch.randn(K, N, device="xpu", dtype=torch.float16)
+    torch.testing.assert_close(kernel(a, b), a.float() @ b.float(), atol=1e-2, rtol=1e-2)
 
 
 def test_xpu_shared_memory_limit():

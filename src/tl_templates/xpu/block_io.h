@@ -104,6 +104,73 @@ TL_DEVICE void block_prefetch_2d(const void *base, int width_bytes, int height,
                                        height, pitch_bytes, int2{x, y});
 }
 
+// Reads of DPAS operand tiles from shared local memory (SLM), one message
+// each. Every lane of the sub-group must reach the call with the same src,
+// a 16-byte aligned pointer into SLM; dst + dst_offset is the lane's
+// registers.
+
+namespace detail {
+template <typename W>
+TL_DEVICE const __attribute__((opencl_local)) W *slm_ptr(const void *src) {
+  return sycl::address_space_cast<sycl::access::address_space::local_space,
+                                  sycl::access::decorated::yes>(
+             static_cast<const W *>(src))
+      .get_decorated();
+}
+} // namespace detail
+
+// Sub-group block read: lane l gets word i = src[l + 16 * i], for N words of
+// type W (uint8_t, uint16_t or uint32_t; N <= 8 for 8- and 16-bit words).
+template <typename W, int N, typename T>
+TL_DEVICE void slm_block_read(T *dst, int dst_offset, const void *src) {
+  using V = W __attribute__((ext_vector_type(N)));
+  const V v = __spirv_SubgroupBlockReadINTEL<V>(detail::slm_ptr<W>(src));
+  __builtin_memcpy(dst + dst_offset, &v, sizeof(v));
+}
+
+// Lane l reads its own BYTES contiguous bytes, src + l * BYTES.
+template <int BYTES, typename T>
+TL_DEVICE void slm_lane_read(T *dst, int dst_offset, const void *src) {
+  static_assert(BYTES % 16 == 0, "lane reads move whole 16-byte vectors");
+  using V = uint32_t __attribute__((ext_vector_type(BYTES / 4)));
+  const auto *p = detail::slm_ptr<V>(
+      static_cast<const char *>(src) +
+      static_cast<int>(sub_group().get_local_linear_id()) * BYTES);
+  const V v = *p;
+  __builtin_memcpy(dst + dst_offset, &v, sizeof(v));
+}
+
+// A K x 16 tile of B stored K-major (row k at src + 16 * k elements of ESIZE
+// bytes) into the DPAS VNNI form: lane l gets column l, 4 / ESIZE
+// consecutive rows per 32-bit word, the lowest row in the low bits.
+template <int ESIZE, int K, typename T>
+TL_DEVICE void slm_block_read_vnni(T *dst, int dst_offset, const void *src) {
+  static_assert((ESIZE == 1 && K == 32) || (ESIZE == 2 && K == 16),
+                "a DPAS B tile is 16 x 16-bit or 32 x 8-bit rows");
+  using E = std::conditional_t<ESIZE == 1, uint8_t, uint16_t>;
+  using V = E __attribute__((ext_vector_type(8)));
+  constexpr int kPack = 4 / ESIZE;
+  E rows[K];
+  TILELANG_PRAGMA_UNROLL
+  for (int r = 0; r < K; r += 8) {
+    const V v = __spirv_SubgroupBlockReadINTEL<V>(
+        detail::slm_ptr<E>(static_cast<const E *>(src) + 16 * r));
+    TILELANG_PRAGMA_UNROLL
+    for (int t = 0; t < 8; ++t)
+      rows[r + t] = v[t];
+  }
+  uint32_t words[K / kPack];
+  TILELANG_PRAGMA_UNROLL
+  for (int q = 0; q < K / kPack; ++q) {
+    uint32_t w = 0;
+    TILELANG_PRAGMA_UNROLL
+    for (int t = 0; t < kPack; ++t)
+      w |= static_cast<uint32_t>(rows[q * kPack + t]) << (8 * ESIZE * t);
+    words[q] = w;
+  }
+  __builtin_memcpy(dst + dst_offset, words, sizeof(words));
+}
+
 // Element (y, x) of a row-major surface with `pitch` elements per row, or
 // zero if row y is outside [0, height): the per-element fallback of a block
 // load, with the same zero fill. The load reads the row clamped into the

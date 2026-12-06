@@ -24,6 +24,22 @@ GEMM_INST_XPU_DPAS = "xpu.dpas"
 DEFAULT_PREFETCH_DISTANCE = 1
 
 
+def _whole_matrix(region) -> bool:
+    """Whether ``region`` is its buffer's whole trailing matrix: the last two
+    dimensions in full, one index of each leading one (a pipeline stage)."""
+    ranges, shape = region.region, region.buffer.shape
+    if len(ranges) < 2:
+        return False
+
+    def is_const(e, value):
+        return isinstance(e, tirx.IntImm) and int(e) == value
+
+    leading, matrix = ranges[:-2], ranges[-2:]
+    return all(is_const(r.extent, 1) for r in leading) and all(
+        is_const(r.min, 0) and isinstance(d, tirx.IntImm) and is_const(r.extent, int(d)) for r, d in zip(matrix, shape[-2:])
+    )
+
+
 class GemmXPUDpas(GemmBase):
     """fp16/bf16 (fp32 or same-type accumulator) or int8 (int32) GEMM.
 
@@ -49,14 +65,32 @@ class GemmXPUDpas(GemmBase):
             thread_var=thread_var,
         )
 
+    def _slm_layouts(self, emitter: DpasIntrinEmitter) -> dict:
+        """{"A" / "B": (buffer, layout)}: the block-read layouts
+        (DpasIntrinEmitter.make_slm_layout) of the shared operands this GEMM
+        reads whole. None when A and B are one buffer, which cannot have
+        both."""
+        if self.A.same_as(self.B):
+            return {}
+        layouts = {}
+        for name, buf, region in (("A", self.A, self.ARegion), ("B", self.B, self.BRegion)):
+            if is_shared(buf) and _whole_matrix(region):
+                layout = emitter.make_slm_layout(buf, name)
+                if layout is not None:
+                    layouts[name] = (buf, layout)
+        return layouts
+
     def infer_layout(self, target: Target, thread_nums: int):
-        # Shared operands keep their default layout; loads index them directly.
+        # A shared operand already laid out (an annotation, or another GEMM
+        # that reads it as the other operand) keeps its layout: see
+        # ReuseExistingSharedLayout in src/xpu/op/gemm.cc.
         emitter = self._make_emitter(target, thread_nums)
         layouts = {self.C: emitter.make_dpas_store_layout(self.C)}
         if is_fragment(self.A):
             layouts[self.A] = emitter.make_dpas_load_layout(self.A, "A")
         if is_fragment(self.B):
             layouts[self.B] = emitter.make_dpas_load_layout(self.B, "B")
+        layouts.update(self._slm_layouts(emitter).values())
         return layouts
 
     def lower(
@@ -80,6 +114,11 @@ class GemmXPUDpas(GemmBase):
         annotations = getattr(self.gemm_node, "annotations", None) or {}
         emitter.zero_fill_rows_a = bool(annotations.get("xpu_unbounded_rows_a", False))
         emitter.zero_fill_rows_b = bool(annotations.get("xpu_unbounded_rows_b", False))
+        # Block reads only where layout inference kept this GEMM's layout.
+        for name, (buf, layout) in self._slm_layouts(emitter).items():
+            kept = layout_map.get(buf)
+            if kept is not None and layout.is_equal(kept):
+                setattr(emitter, f"slm_block_{name.lower()}", True)
         A_region, B_region, C_region = self.ARegion, self.BRegion, self.CRegion
         A_buf, B_buf, C_buf = A_region.buffer, B_region.buffer, C_region.buffer
         assert is_full_region(C_region), "Fragment output C must be a full region"
