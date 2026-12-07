@@ -800,6 +800,12 @@ def _row_reads(case, M=256, N=256):
                 T.copy(row, row_l)
                 for i, j in T.Parallel(BM, BN):
                     acc[i, j] += row_l[j]
+            elif case == "into_shared":
+                row_s = T.alloc_shared((BN,), T.float32)
+                for j in T.Parallel(BN):
+                    row_s[j] = row[j]
+                for i, j in T.Parallel(BM, BN):
+                    acc[i, j] += row_s[j]
             else:
                 for i, j in T.Parallel(BM, BN):
                     acc[i, j] += row[j]
@@ -822,14 +828,14 @@ def test_xpu_direct_global_reads(case):
     torch.testing.assert_close(out, x + bias[1].float()[None, :])
 
 
-@pytest.mark.parametrize("case", ["large", "source_written", "rewritten", "tile_read", "partial_tile"])
+@pytest.mark.parametrize("case", ["large", "source_written", "rewritten", "tile_read", "into_shared", "partial_tile"])
 def test_xpu_direct_global_reads_declines(case):
     # 2 KB is past the size limit; a write to the source or the buffer
-    # between the copy and the reads, a tile op reading the buffer, or a tile
-    # that may run past the tensor (the copy reads those columns as zero)
-    # keeps the copy.
+    # between the copy and the reads, a tile op reading the buffer, reads
+    # stored to another shared buffer, or a tile that may run past the tensor
+    # (the copy reads those columns as zero) keeps the copy.
     func = _row_reads(case, N=200) if case == "partial_tile" else _row_reads(case)
-    assert "float* row = " in _lower_source(func)
+    assert " row = " in _lower_source(func)
 
 
 def _staged_epilogue(case):
@@ -1888,6 +1894,35 @@ def test_xpu_launch_sized_shared_memory():
         b = torch.empty_like(a)
         kernel(a, b)
         torch.testing.assert_close(b, a.flip(0))
+
+
+def _pipelined_cumsum(M=4, N=256, BN=64):
+    # The row reaches S_shared through A_shared, and the in-place cumsum
+    # writes S_shared again in the same iteration.
+    @T.prim_func
+    def main(A: T.Tensor((M, N), T.float32), B: T.Tensor((M, N), T.float32)):
+        with T.Kernel(M, threads=128) as bx:
+            A_shared = T.alloc_shared((BN,), T.float32)
+            S_shared = T.alloc_shared((BN,), T.float32)
+            for k in T.Pipelined(N // BN, num_stages=2):
+                T.copy(A[bx, k * BN], A_shared)
+                for i in T.Parallel(BN):
+                    S_shared[i] = A_shared[i]
+                T.cumsum(src=S_shared, dim=0)
+                for i in T.Parallel(BN):
+                    B[bx, k * BN + i] = S_shared[i]
+
+    return main
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_pipelined_cumsum_keeps_shared_copy():
+    # DirectGlobalReads keeps A_shared: reading A directly would make the
+    # S_shared store a stage-0 copy that conflicts with the stage-1 cumsum.
+    kernel = tilelang.compile(_pipelined_cumsum(), target="xpu", out_idx=-1)
+    assert " A_shared = " in kernel.get_kernel_source()
+    a = torch.randn(4, 256, device="xpu")
+    torch.testing.assert_close(kernel(a), a.view(4, 4, 64).cumsum(-1).view(4, 256), atol=1e-3, rtol=1e-3)
 
 
 @tilelang.testing.requires_xpu

@@ -35,7 +35,12 @@
  *    buffer's shape, in order;
  *  - the buffer is at most kMaxBytes: rows like these are what was
  *    measured. Larger tiles are better read by 2D block loads (see
- *    GemmGlobalOperands) or through shared memory.
+ *    GemmGlobalOperands) or through shared memory;
+ *  - no read is stored to another shared buffer. That store needs the same
+ *    barriers, so nothing is saved, and it would become a copy from global
+ *    memory: in a T.Pipelined loop, PipelinePlanning then puts it in an
+ *    earlier stage than the shared buffer's other writers (an in-place
+ *    T.cumsum, say) and rejects the loop.
  */
 
 #include "op/builtin.h"
@@ -105,6 +110,23 @@ private:
   const Buffer &buf_;
   int *reads_;
 };
+
+// Whether a read of `buf` in `stmt` is stored to a shared buffer.
+bool ReadStoredToShared(const Stmt &stmt, const Buffer &buf) {
+  bool found = false;
+  PostOrderVisit(stmt, [&](const ObjectRef &node) {
+    const auto *store = node.as<BufferStoreNode>();
+    if (found || store == nullptr || !IsSharedBuffer(store->buffer)) {
+      return;
+    }
+    PostOrderVisit(store->value, [&](const ObjectRef &value) {
+      if (const auto *load = value.as<BufferLoadNode>()) {
+        found = found || load->buffer.same_as(buf);
+      }
+    });
+  });
+  return found;
+}
 
 // Replaces reads of `shared` with reads of the source region `src`, whose
 // non-indexed dimensions `spanned` line up with the buffer's dimensions.
@@ -232,6 +254,11 @@ private:
     }
     if (reads == 0 || uses_[shared->data.get()] != 1 + reads) {
       return false;
+    }
+    for (size_t j = i + 1; j <= last; ++j) {
+      if (ReadStoredToShared((*seq)[j], shared)) {
+        return false;
+      }
     }
     // Nothing may write the source before the last read. A read nested in a
     // loop can follow anything in its statement, so that statement counts.
