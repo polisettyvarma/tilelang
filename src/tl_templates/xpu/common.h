@@ -5,9 +5,22 @@
 // fallback bfloat16, ...): those are only linked by the full SYCL offload
 // flow. Math goes through SPIR-V built-ins (sycl::exp, ...) and bfloat16
 // conversions through the SPV_INTEL_bfloat16_conversion instructions.
+//
+// Parsing <sycl/sycl.hpp> is most of icpx's time per kernel, so only the
+// parts the generated code uses are included: about 1.1 s per kernel
+// instead of 1.6 s, with identical SPIR-V. A precompiled header is not an
+// option: clang rejects one holding the SYCL <cstdlib> wrapper, whose
+// device-only std::abs overloads clash with libstdc++'s when loaded.
 #pragma once
 
-#include <sycl/sycl.hpp>
+#include <sycl/atomic_ref.hpp>
+#include <sycl/builtins.hpp>
+#include <sycl/detail/core.hpp>
+#include <sycl/ext/oneapi/free_function_queries.hpp>
+#include <sycl/ext/oneapi/group_local_memory.hpp>
+#include <sycl/ext/oneapi/sub_group_mask.hpp>
+#include <sycl/group_algorithm.hpp>
+#include <sycl/group_barrier.hpp>
 
 #include <cstdint>
 #include <type_traits>
