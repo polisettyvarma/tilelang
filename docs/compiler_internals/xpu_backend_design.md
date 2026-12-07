@@ -1579,6 +1579,15 @@ The atomics already are native relaxed `atomic_fadd` with no return value. Closi
 
 Errors against the fp32 reference are unchanged. Stall sampling (`unitrace --stall-sampling`), which would show the waiting instructions, hangs in `zeInit` on this driver: the Xe observation ioctl does not return.
 
+**Why GQA forward trails MHA (2026-12-07).** `example_gqa_fwd_bshd` with 32 query heads and 8 K/V heads (groups=4) runs 5-8% slower than `example_mha_fwd_bshd`: 6.20 against 5.89 ms at 64x64/128, 5.76 against 5.33 ms at 128x128/256, fp16 and bf16 alike, B1 S4096 D128. The kernels are the same apart from the K/V head index and the K/V row pitch (2 KB with 8 heads, 8 KB with 32). The pitch is the cause, not the sharing of K/V between heads. Given 8 KB rows (K/V allocated with 32 heads, reading 8), the same GQA kernel takes 5.85 and 5.28 ms, faster than MHA. Pitch, same run, ms at 64x64/128 / 128x128/256 (fp16; bf16 within 1%):
+
+| K/V row pitch | 512 B | 1 KB | 2 KB | 2.25 KB | 2.5 KB | 3 KB | 4 KB | 6 KB | 8 KB |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 64x64/128 | 5.85 | 6.03 | 6.20 | 6.27 | 6.28 | 6.13 | 6.08 | 6.27 | 5.85 |
+| 128x128/256 | 5.49 | 5.67 | 5.76 | 6.07 | 6.22 | 6.20 | 5.50 | 6.25 | 5.28 |
+
+(512 B and 1 KB are 2 and 4 K/V heads.) The counters do not change with the pitch: L1 hit rate 95-97%, 0.09 GB read from DRAM, the same sends. K and V each account for about half of the difference. None of the backend levers tried closes it: running the heads fastest instead of the sequence blocks (within 0.4%), reading K and V through SLM (2-4x slower), prefetch distance 0 or 2 (slower at both pitches, with the same gap). It is a memory-system effect of the address pattern, set by the caller's tensor layout.
+
 ## 10. Risks & Open Questions
 
 | Risk | Impact | Mitigation |
