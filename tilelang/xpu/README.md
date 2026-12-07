@@ -155,6 +155,11 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
   no asynchronous copies, and the GEMM prefetches its next tiles instead.
 - **Shared memory** is the work-group's shared local memory (SLM), 128 KB on
   BMG. `T.alloc_shared` buffers of symbolic size are sized at launch.
+- **Tensor alignment.** A kernel that reads or writes a tensor with vector
+  accesses needs its data aligned to the vector width (16 bytes for 8 fp16
+  values). A misaligned tensor, such as the view `x[1:]`, is rejected at
+  launch with a `ValueError`; pass `x[1:].clone()` instead. CUDA faults in
+  the same case.
 - **`T.print`** uses the SYCL device printf. The output appears when the
   queue is synchronized, for example by
   `torch.xpu.current_stream().synchronize()`.

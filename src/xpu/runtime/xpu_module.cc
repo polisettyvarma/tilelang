@@ -3,7 +3,8 @@
  * \brief Runtime module and DeviceAPI for Intel XPU SYCL kernels.
  *
  * The module follows the CUDA/HIP module contract: SaveToBytes stores
- * [fmt][fmap][code], ffi.Module.load_from_bytes.xpu restores it, and each
+ * [fmt][fmap][code][alignments], ffi.Module.load_from_bytes.xpu restores it
+ * (modules saved before alignments were added have none), and each
  * kernel is exposed as a packed function taking the kernel arguments followed
  * by the launch extents. Launches go to PyTorch's current queue, obtained with
  * TVMFFIEnvGetStream(kDLOneAPI, device_id); PyTorch installs it through the
@@ -22,6 +23,7 @@
 #include <tvm/runtime/logging.h>
 
 #include <array>
+#include <cstdint>
 #include <cstdlib>
 #include <mutex>
 #include <string>
@@ -214,9 +216,10 @@ class XPUModuleNode : public ffi::ModuleObj {
 public:
   XPUModuleNode(ffi::Bytes code, ffi::String fmt,
                 ffi::Map<ffi::String, FunctionInfo> fmap,
-                ffi::Map<ffi::String, ffi::String> source)
+                ffi::Map<ffi::String, ffi::String> source,
+                XPUArgAlignments alignments)
       : code_(std::move(code)), fmt_(std::move(fmt)), fmap_(std::move(fmap)),
-        source_(std::move(source)) {}
+        source_(std::move(source)), alignments_(std::move(alignments)) {}
 
   ~XPUModuleNode() {
     if (program_ != nullptr) {
@@ -238,6 +241,7 @@ public:
     stream.Write(fmt_);
     stream.Write(fmap_);
     stream.Write(code_);
+    stream.Write(alignments_);
     return ffi::Bytes(std::move(buffer));
   }
 
@@ -278,11 +282,19 @@ public:
     return kernel;
   }
 
+  /*! \brief Argument alignments of kernel \p name, empty if unknown. */
+  std::vector<std::pair<int64_t, std::string>>
+  ArgAlignments(const std::string &name) const {
+    auto it = alignments_.find(name);
+    return it == alignments_.end() ? decltype(it->second)() : it->second;
+  }
+
 private:
   ffi::Bytes code_;
   ffi::String fmt_;
   ffi::Map<ffi::String, FunctionInfo> fmap_;
   ffi::Map<ffi::String, ffi::String> source_;
+  XPUArgAlignments alignments_;
   std::mutex mutex_;
   void *program_{nullptr};
 };
@@ -301,6 +313,7 @@ public:
       arg_sizes_.push_back(is_pointer ? sizeof(void *)
                                       : static_cast<size_t>((t.bits + 7) / 8));
     }
+    arg_alignments_ = module->ArgAlignments(name_);
   }
 
   void operator()(ffi::PackedArgs args, ffi::Any *rv, void **void_args) const {
@@ -319,6 +332,7 @@ public:
           << "No sycl::queue for XPU device " << device_id << " to launch "
           << name_ << ": " << lib.Error();
     }
+    CheckAlignment(void_args);
     void *kernel = module_->GetKernel(queue, name_);
     // CUDA-style x/y/z extents map to SYCL dimensions 2/1/0.
     std::array<size_t, 3> local = {wl.block_dim(2), wl.block_dim(1),
@@ -344,12 +358,35 @@ public:
   }
 
 private:
+  void CheckAlignment(void **void_args) const {
+    for (size_t i = 0; i < arg_alignments_.size() && i < arg_sizes_.size();
+         ++i) {
+      const auto &[alignment, arg_name] = arg_alignments_[i];
+      if (alignment <= 1 || !arg_is_pointer_[i]) {
+        continue;
+      }
+      auto address =
+          reinterpret_cast<uintptr_t>(*static_cast<void **>(void_args[i]));
+      if (address % static_cast<uintptr_t>(alignment) == 0) {
+        continue;
+      }
+      TVM_FFI_THROW(ValueError)
+          << "XPU kernel " << name_ << ": argument " << arg_name
+          << " is at address 0x" << std::hex << address << std::dec
+          << ", which is not " << alignment << "-byte aligned, but the kernel "
+          << "accesses it with " << alignment << "-byte vector loads or "
+          << "stores. Pass a tensor whose data is " << alignment
+          << "-byte aligned, for example by calling .clone() on it.";
+    }
+  }
+
   XPUModuleNode *module_{nullptr};
   ffi::ObjectPtr<ffi::Object> module_ref_;
   std::string name_;
   LaunchParamConfig launch_param_config_;
   std::vector<size_t> arg_sizes_;
   std::vector<int> arg_is_pointer_;
+  std::vector<std::pair<int64_t, std::string>> arg_alignments_;
 };
 
 ffi::Optional<ffi::Function>
@@ -372,17 +409,24 @@ ffi::Module XPUModuleLoadFromBytes(const ffi::Bytes &bytes) {
   stream.Read(&fmt);
   TVM_FFI_ICHECK(stream.Read(&fmap));
   stream.Read(&code);
+  XPUArgAlignments alignments;
+  if (!stream.Read(&alignments)) {
+    alignments.clear();
+  }
   return XPUModuleCreate(std::move(code), std::move(fmt), std::move(fmap),
-                         ffi::Map<ffi::String, ffi::String>());
+                         ffi::Map<ffi::String, ffi::String>(),
+                         std::move(alignments));
 }
 
 } // namespace
 
 ffi::Module XPUModuleCreate(ffi::Bytes code, ffi::String fmt,
                             ffi::Map<ffi::String, FunctionInfo> fmap,
-                            ffi::Map<ffi::String, ffi::String> source) {
+                            ffi::Map<ffi::String, ffi::String> source,
+                            XPUArgAlignments alignments) {
   auto n = ffi::make_object<XPUModuleNode>(std::move(code), std::move(fmt),
-                                           std::move(fmap), std::move(source));
+                                           std::move(fmap), std::move(source),
+                                           std::move(alignments));
   return ffi::Module(n);
 }
 

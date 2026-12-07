@@ -1286,6 +1286,22 @@ def test_xpu_register_array_stores():
 
 
 @tilelang.testing.requires_xpu
+def test_xpu_misaligned_vector_argument_raises():
+    # Intel GPUs do not fault on misaligned vector accesses; they round the
+    # address down. The launch checks the alignment the vector copies of Q into
+    # shared memory need, instead of returning wrong results.
+    S, D = 256, 64
+    kernel = tilelang.compile(_offset_scores(S, D), target="xpu", out_idx=[3], pass_configs=SHARED_OPERANDS)
+    k = torch.randn(S, D, dtype=torch.float16, device="xpu")
+    start = torch.zeros(1, dtype=torch.int32, device="xpu")
+    storage = torch.randn(S * D + 8, dtype=torch.float16, device="xpu")
+    with pytest.raises(ValueError, match="argument Q .* not 16-byte aligned"):
+        kernel(storage[1 : 1 + S * D].view(S, D), k, start)
+    q = storage[8:].view(S, D)  # 16-byte offset: aligned
+    torch.testing.assert_close(kernel(q, k, start), q.float() @ k.float().t(), atol=1e-2, rtol=1e-2)
+
+
+@tilelang.testing.requires_xpu
 @pytest.mark.parametrize("skew", [0, 1])
 def test_xpu_unswitch_block_io_alignment_runs(skew):
     S, D = 256, 64
@@ -1413,7 +1429,8 @@ def test_xpu_attention_pv_in_registers(D):
 
 @tilelang.testing.requires_xpu
 def test_xpu_disk_cache_reuses_native_binary(tmp_path):
-    # A second process must load the cached zebin without running icpx or ocloc.
+    # A second process must load the cached zebin without running icpx or ocloc,
+    # and the argument alignments with it.
     script = tmp_path / "run.py"
     script.write_text(
         textwrap.dedent(
@@ -1428,12 +1445,17 @@ def test_xpu_disk_cache_reuses_native_binary(tmp_path):
             N = 4096
             @T.prim_func
             def main(A: T.Tensor((N,), T.float32), B: T.Tensor((N,), T.float32)):
-                with T.Kernel(T.ceildiv(N, 256), threads=256) as bx:
-                    for i in T.Parallel(256):
-                        B[bx * 256 + i] = A[bx * 256 + i] * 3.0
+                with T.Kernel(T.ceildiv(N, 1024), threads=256) as bx:
+                    for i in T.Parallel(1024):
+                        B[bx * 1024 + i] = A[bx * 1024 + i] * 3.0
             kernel = tilelang.compile(main, target="xpu", out_idx=[1])
             a = torch.randn(N, device="xpu")
             assert torch.allclose(kernel(a), a * 3.0)
+            try:
+                kernel(torch.randn(N + 1, device="xpu")[1:])
+                print("ALIGNMENT unchecked")
+            except ValueError:
+                print("ALIGNMENT checked")
             print("CALLS", len(calls))
             """
         )
@@ -1445,6 +1467,7 @@ def test_xpu_disk_cache_reuses_native_binary(tmp_path):
     for run in runs:
         assert run.returncode == 0, run.stderr[-2000:]
         counts.append(int(run.stdout.split("CALLS")[-1].split()[0]))
+        assert "ALIGNMENT checked" in run.stdout
     assert counts[0] >= 1 and counts[1] == 0
 
 
@@ -2121,6 +2144,128 @@ def test_xpu_sub_group_32_gemm_uses_fma():
     a = torch.randn(128, 64, dtype=torch.float16, device="xpu")
     b = torch.randn(64, 128, dtype=torch.float16, device="xpu")
     torch.testing.assert_close(kernel(a, b), a.float() @ b.float(), rtol=1e-2, atol=1e-2)
+
+
+# Misaligned arguments. Intel GPUs do not fault on a misaligned vector access,
+# as CUDA does; they read or write the aligned block below the address. So
+# every kernel given a tensor that starts inside its storage (a view such as
+# x[1:]) must either compute the right result or have the launch reject it.
+# These kernels cover the ways global memory is read and written: vectorized
+# element-wise copies, copies into shared memory and fragments, 2D block loads
+# of GEMM operands, scans and atomics.
+
+_TORCH_DTYPES = {T.float16: torch.float16, T.bfloat16: torch.bfloat16, T.float32: torch.float32}
+
+
+def _misaligned_copy(dtype, N=4096, B=1024):
+    @T.prim_func
+    def main(A: T.Tensor((N,), dtype), Out: T.Tensor((N,), dtype)):
+        with T.Kernel(N // B, threads=128) as bx:
+            for i in T.Parallel(B):
+                Out[bx * B + i] = A[bx * B + i] * 2
+
+    return main, lambda a: [a * 2]
+
+
+def _misaligned_cumsum(dtype, M=64, N=128, BM=4):
+    @T.prim_func
+    def main(A: T.Tensor((M, N), dtype), Out: T.Tensor((M, N), dtype)):
+        with T.Kernel(M // BM, threads=128) as bx:
+            # An fp32 scan: in bf16, the running sums of 128 elements round off.
+            S = T.alloc_shared((BM, N), T.float32)
+            T.copy(A[bx * BM, 0], S)
+            T.cumsum(src=S, dim=1)
+            T.copy(S, Out[bx * BM, 0])
+
+    return main, lambda a: [a.float().cumsum(1).to(a.dtype)]
+
+
+def _misaligned_atomic(dtype, M=64, N=128, BM=16):
+    @T.prim_func
+    def main(A: T.Tensor((M, N), dtype), Out: T.Tensor((N,), T.float32)):
+        with T.Kernel(M // BM, threads=128) as bx:
+            F = T.alloc_fragment((BM, N), T.float32)
+            T.copy(A[bx * BM, 0], F)
+            for i, j in T.Parallel(BM, N):
+                T.atomic_add(Out[j], F[i, j])
+
+    return main, lambda a: [a.float().sum(0)]
+
+
+def _misaligned_softmax(dtype, M=64, N=256, BM=4):
+    @T.prim_func
+    def main(A: T.Tensor((M, N), dtype), Out: T.Tensor((M, N), dtype)):
+        with T.Kernel(M // BM, threads=128) as bx:
+            F = T.alloc_fragment((BM, N), T.float32)
+            mx = T.alloc_fragment((BM,), T.float32)
+            T.copy(A[bx * BM, 0], F)
+            T.reduce_max(F, mx, dim=1)
+            for i, j in T.Parallel(BM, N):
+                F[i, j] = F[i, j] - mx[i]
+            T.copy(F, Out[bx * BM, 0])
+
+    return main, lambda a: [(a.float() - a.float().amax(1, keepdim=True)).to(a.dtype)]
+
+
+def _misaligned_gemm(dtype, M=128, N=128, K=64):
+    return _gemm(M, N, K, 64, 64, 32, dtype, threads=128), lambda a, b: [a.float() @ b.float()]
+
+
+_MISALIGNED_KERNELS = {
+    "copy": (_misaligned_copy, [(4096,)], [(4096,)], {}),
+    "cumsum": (_misaligned_cumsum, [(64, 128)], [(64, 128)], {}),
+    "atomic": (_misaligned_atomic, [(64, 128)], [(128,)], {}),
+    "softmax": (_misaligned_softmax, [(64, 256)], [(64, 256)], {}),
+    "gemm_shared": (_misaligned_gemm, [(128, 64), (64, 128)], [(128, 128)], SHARED_OPERANDS),
+    "gemm_global": (_misaligned_gemm, [(128, 64), (64, 128)], [(128, 128)], GLOBAL_OPERANDS),
+}
+
+
+def _view_at(shape, dtype, offset_bytes, fill):
+    """A tensor of `shape` that starts `offset_bytes` into its storage."""
+    numel = 1
+    for extent in shape:
+        numel *= extent
+    offset = offset_bytes // torch.tensor([], dtype=dtype).element_size()
+    storage = torch.zeros(numel + offset, dtype=dtype, device="xpu")
+    view = storage[offset : offset + numel].view(shape)
+    if fill:
+        view.copy_(torch.randn(shape, device="xpu").to(dtype))
+    return view
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("name", list(_MISALIGNED_KERNELS))
+@pytest.mark.parametrize("dtype", [T.float16, T.bfloat16, T.float32])
+@pytest.mark.parametrize("offset_bytes", [0, 2, 4, 8, 16])
+@pytest.mark.parametrize("which", ["inputs", "outputs"])
+def test_xpu_misaligned_arguments_never_corrupt(name, dtype, offset_bytes, which):
+    make, in_shapes, out_shapes, pass_configs = _MISALIGNED_KERNELS[name]
+    if name.startswith("gemm") and dtype == T.float32:
+        pytest.skip("fp32 GEMMs use FMA, which the copy kernels cover")
+    tdtype = _TORCH_DTYPES[dtype]
+    out_dtype = torch.float32 if name.startswith("gemm") or name == "atomic" else tdtype
+    shifted = tdtype if which == "inputs" else out_dtype
+    if offset_bytes % torch.tensor([], dtype=shifted).element_size():
+        pytest.skip("offset is not a whole number of elements")
+    func, reference = make(dtype)
+    kernel = tilelang.compile(func, target="xpu", pass_configs=pass_configs)
+    inputs = [_view_at(shape, tdtype, offset_bytes if which == "inputs" else 0, True) for shape in in_shapes]
+    expected = reference(*inputs)
+    outputs = [_view_at(shape, out_dtype, offset_bytes if which == "outputs" else 0, False) for shape in out_shapes]
+    try:
+        kernel(*inputs, *outputs)
+        torch.xpu.synchronize()
+    except ValueError as err:
+        # Rejecting is only right for an address the kernel's vector accesses
+        # cannot use, and the message must say which alignment they need.
+        match = re.search(r"not (\d+)-byte aligned", str(err))
+        assert match, err
+        assert offset_bytes % int(match.group(1)) != 0, err
+        return
+    for got, want in zip(outputs, expected):
+        tol = 1e-2 if tdtype == torch.float32 else 5e-2
+        torch.testing.assert_close(got.float(), want.float(), atol=tol, rtol=tol)
 
 
 if __name__ == "__main__":

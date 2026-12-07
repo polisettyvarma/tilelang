@@ -9,6 +9,12 @@
 #include <tvm/ffi/extra/module.h>
 #include <tvm/ffi/string.h>
 
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
 #include "runtime/metadata.h"
 
 namespace tvm {
@@ -24,15 +30,29 @@ constexpr const char *kXPUFormatNative = "zebin";
 constexpr const char *kXPUFormatSource = "sycl";
 
 /*!
+ * \brief Per kernel, the byte alignment each argument's vector accesses need
+ * (0 for none, and for non-pointer arguments) and the argument's name.
+ *
+ * Intel GPUs do not fault on a misaligned vector access, as CUDA does: they
+ * read or write the aligned block below the address. The launch therefore
+ * checks these alignments and reports a misaligned tensor.
+ */
+using XPUArgAlignments =
+    std::unordered_map<std::string,
+                       std::vector<std::pair<int64_t, std::string>>>;
+
+/*!
  * \brief Create an XPU runtime module.
  * \param code Device binary (SPIR-V or zebin), empty for source-only modules.
  * \param fmt One of kXPUFormat*.
  * \param fmap Kernel argument and launch metadata.
  * \param source Inspectable sources keyed by format, e.g. {"sycl": ...}.
+ * \param alignments Argument alignments to check at launch, by kernel.
  */
 ffi::Module XPUModuleCreate(ffi::Bytes code, ffi::String fmt,
                             ffi::Map<ffi::String, runtime::FunctionInfo> fmap,
-                            ffi::Map<ffi::String, ffi::String> source);
+                            ffi::Map<ffi::String, ffi::String> source,
+                            XPUArgAlignments alignments);
 
 } // namespace xpu
 } // namespace tl

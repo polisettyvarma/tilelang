@@ -9,7 +9,10 @@
 
 #include <algorithm>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
 #include "codegen_xpu.h"
 #include "config.h"
@@ -52,6 +55,59 @@ Map<String, runtime::FunctionInfo> ExtractFuncInfo(const IRModule &mod) {
              runtime::FunctionInfo(name, arg_types, launch_param_tags, {}));
   }
   return fmap;
+}
+
+/*!
+ * \brief Bytes of the widest vector access to each pointer parameter of each
+ * kernel in `mod`.
+ *
+ * A vector load or store of n bytes is emitted as a load or store of an n-byte
+ * vector type, which assumes the address is n-byte aligned (rounded up to a
+ * power of two, as for 3-element vectors). Vectorization proves the offsets
+ * are multiples of the vector width, so the base pointer needs that
+ * alignment. Accesses through 2D block I/O check alignment at run time and are
+ * not counted (they take a scalar fallback).
+ */
+tl::xpu::XPUArgAlignments ExtractArgAlignments(const IRModule &mod) {
+  tl::xpu::XPUArgAlignments alignments;
+  for (const auto &kv : mod->functions) {
+    auto f = Downcast<tirx::PrimFunc>(kv.second);
+    std::unordered_map<const tirx::VarNode *, int64_t> widest;
+    auto note = [&widest](const tirx::Buffer &buffer, DataType access) {
+      if (access.lanes() <= 1) {
+        return;
+      }
+      int64_t bytes =
+          (static_cast<int64_t>(access.bits()) * access.lanes() + 7) / 8;
+      int64_t aligned = 1;
+      while (aligned < bytes) {
+        aligned *= 2;
+      }
+      int64_t &entry = widest[buffer->data.get()];
+      entry = std::max(entry, aligned);
+    };
+    tirx::PostOrderVisit(f->body, [&](const ObjectRef &node) {
+      if (const auto *load = node.as<tirx::BufferLoadNode>()) {
+        note(load->buffer, load->dtype);
+      } else if (const auto *store = node.as<tirx::BufferStoreNode>()) {
+        note(store->buffer, store->value.dtype());
+      }
+    });
+    std::vector<std::pair<int64_t, std::string>> args;
+    bool any = false;
+    for (const tirx::Var &param : f->params) {
+      auto it = widest.find(param.get());
+      int64_t alignment = it == widest.end() ? 0 : it->second;
+      any = any || alignment > 1;
+      args.emplace_back(alignment, std::string(param->name_hint));
+    }
+    if (any) {
+      auto global_symbol = f->GetAttr<String>(tvm::attr::kGlobalSymbol);
+      TVM_FFI_ICHECK(global_symbol.has_value());
+      alignments[std::string(global_symbol.value())] = std::move(args);
+    }
+  }
+  return alignments;
 }
 
 std::string GenerateSYCLSource(const IRModule &mod, const Target &target) {
@@ -131,8 +187,8 @@ ffi::Module BuildTileLangXPU(IRModule mod, Target target) {
   Map<String, String> source_map;
   source_map.Set(tl::xpu::kXPUFormatSource, code);
   return tl::xpu::XPUModuleCreate(Bytes(binary.data(), binary.size()),
-                                  String(fmt), ExtractFuncInfo(mod),
-                                  source_map);
+                                  String(fmt), ExtractFuncInfo(mod), source_map,
+                                  ExtractArgAlignments(mod));
 }
 
 ffi::Module BuildTileLangXPUWithoutCompile(IRModule mod, Target target) {
@@ -140,7 +196,8 @@ ffi::Module BuildTileLangXPUWithoutCompile(IRModule mod, Target target) {
   Map<String, String> source_map;
   source_map.Set(tl::xpu::kXPUFormatSource, code);
   return tl::xpu::XPUModuleCreate(Bytes(), String(tl::xpu::kXPUFormatSource),
-                                  ExtractFuncInfo(mod), source_map);
+                                  ExtractFuncInfo(mod), source_map,
+                                  ExtractArgAlignments(mod));
 }
 
 } // namespace
