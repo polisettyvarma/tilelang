@@ -83,3 +83,18 @@ def UnswitchBlockIOAlignment():
     fpass : tvm.transform.Pass
     """
     return _ffi_api.UnswitchBlockIOAlignment()  # type: ignore
+
+
+def ScalarizeBoolVectorLoops():
+    """Unroll, instead of vectorize, loops that convert to or from bool.
+
+    Bool buffers are stored as int8, so copying a bool mask or storing a
+    comparison to one converts; vectorized, that gives bool vectors, which the
+    XPU codegen has no type for (src/xpu/transform/scalarize_bool_vector_loops.cc).
+    Runs right before VectorizeLoop.
+
+    Returns
+    -------
+    fpass : tvm.transform.Pass
+    """
+    return _ffi_api.ScalarizeBoolVectorLoops()  # type: ignore

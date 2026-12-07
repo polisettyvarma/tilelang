@@ -1963,9 +1963,7 @@ def _any_all(scope, N=8, dtype=T.bool):
 @tilelang.testing.requires_xpu
 @pytest.mark.parametrize(
     "scope,dtype",
-    # A bool copy to a local buffer is vectorized to boolx8, which the XPU
-    # codegen does not support yet; uint8 covers the local case.
-    [("global", T.bool), ("shared", T.bool), ("global", T.uint8), ("shared", T.uint8), ("local", T.uint8)],
+    [("global", T.bool), ("shared", T.bool), ("local", T.bool), ("global", T.uint8), ("shared", T.uint8), ("local", T.uint8)],
 )
 def test_xpu_any_all_of(scope, dtype):
     kernel = tilelang.compile(_any_all(scope, dtype=dtype), target="xpu")
@@ -2006,6 +2004,49 @@ def test_xpu_alloc_global():
     for _ in range(20):
         a = torch.randn(4096, device="xpu")
         torch.testing.assert_close(kernel(a), (a * 2).flip(0) + 1)
+
+
+def _bool_vector_loops(case, N=64):
+    @T.prim_func
+    def main(X: T.Tensor((N,), T.float32), M: T.Tensor((N,), T.bool), O: T.Tensor((N,), T.bool), OI: T.Tensor((N,), T.int32)):
+        with T.Kernel(1, threads=8):
+            buf = T.alloc_local((8,), T.bool)
+            for t in T.serial(N // 8):
+                for i in T.vectorized(8):
+                    buf[i] = M[t * 8 + i]
+                for i in T.vectorized(8):
+                    if case == "copy":
+                        O[t * 8 + i] = buf[i]
+                    elif case == "compare":
+                        O[t * 8 + i] = X[t * 8 + i] > 0
+                    elif case == "not":
+                        O[t * 8 + i] = not buf[i]
+                    elif case == "and":
+                        O[t * 8 + i] = buf[i] and (X[t * 8 + i] > 0)
+                    else:
+                        OI[t * 8 + i] = T.Cast(T.int32, buf[i])
+
+    return main
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("case", ["copy", "compare", "not", "and", "cast"])
+def test_xpu_bool_vector_loops(case):
+    # Vectorized loops converting to or from bool would need bool vectors;
+    # ScalarizeBoolVectorLoops unrolls them instead.
+    kernel = tilelang.compile(_bool_vector_loops(case), target="xpu")
+    x = torch.randn(64, device="xpu")
+    m = torch.rand(64, device="xpu") > 0.5
+    o = torch.zeros(64, dtype=torch.bool, device="xpu")
+    oi = torch.zeros(64, dtype=torch.int32, device="xpu")
+    kernel(x, m, o, oi)
+    if case == "cast":
+        torch.testing.assert_close(oi, m.int())
+        return
+    expected = {"copy": m, "compare": x > 0, "not": ~m, "and": m & (x > 0)}[case]
+    assert torch.equal(o, expected)
+    # Stored bools are 0 or 1, never the -1 of a vector comparison.
+    assert int(o.view(torch.uint8).max()) <= 1
 
 
 if __name__ == "__main__":

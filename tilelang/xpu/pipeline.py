@@ -103,6 +103,8 @@ def XPUPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.transform.FlattenBuffer()(mod)
     mod = tilelang.transform.ConfigIndexBitwidth()(mod)
     mod = tirx.transform.Simplify()(mod)
+    # The codegen has no bool vector type: keep loops converting bools scalar.
+    mod = tilelang.xpu.transform.ScalarizeBoolVectorLoops()(mod)
     mod = tilelang.transform.VectorizeLoop(enable_vectorize=allow_vectorize(pass_ctx=pass_ctx))(mod)
     mod = tilelang.transform.StorageRewrite()(mod)
     mod = tilelang.transform.LoopUnswitching()(mod)
