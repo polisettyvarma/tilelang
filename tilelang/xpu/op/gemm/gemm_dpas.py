@@ -167,13 +167,20 @@ class GemmXPUDpas(GemmBase):
         @T.macro
         def k_steps_loop(A_local, B_local, block_io, fallback):
             group = b_group(block_io, fallback)
+            # Block loads stage each group in its own slots, so a group's
+            # loads need not wait for the previous group's DPAS to read the
+            # registers (attention Q K^T at 64-column tiles: +5%). The
+            # per-element fallback reuses the first slots (see b_group).
+            distinct = not fallback
+
             for ki in k_loop(k_steps):
                 if not a_in_regs:
                     emitter.ldmatrix_a(A_local, A_region, ki, block_io=block_io)
                 for g in T.unroll(emitter.warp_cols // group):
+                    slot = g * group if distinct else 0
                     if not b_in_regs:
-                        emitter.ldmatrix_b(B_local, B_region, ki, g * group, group, block_io=block_io)
-                    emitter.dpas(A_buf if a_in_regs else A_local, B_buf if b_in_regs else B_local, C_buf, ki, g * group, group)
+                        emitter.ldmatrix_b(B_local, B_region, ki, g * group, group, block_io=block_io, slot=slot)
+                    emitter.dpas(A_buf if a_in_regs else A_local, B_buf if b_in_regs else B_local, C_buf, ki, g * group, group, b_slot=slot)
 
         @T.prim_func
         def _gemm() -> None:

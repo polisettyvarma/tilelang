@@ -499,11 +499,21 @@ class DpasIntrinEmitter:
                 return self._plain_b_tiles_per_load(esize, self.warp_cols)
         return self.warp_cols
 
-    def ldmatrix_b(self, B_local_buf: Buffer, B_shared, ki: PrimExpr, j_start: int = 0, n_tiles: int | None = None, block_io: bool = True):
+    def ldmatrix_b(
+        self,
+        B_local_buf: Buffer,
+        B_shared,
+        ki: PrimExpr,
+        j_start: int = 0,
+        n_tiles: int | None = None,
+        block_io: bool = True,
+        slot: int = 0,
+    ):
         """Fill this K step's B staging array (see the module docstring).
 
         Stages B tiles ``j_start .. j_start + n_tiles`` of the sub-group (all
-        by default) at the start of the array. ``block_io`` as in ldmatrix_a.
+        by default) from tile slot ``slot`` of the array on. ``block_io`` as
+        in ldmatrix_a.
         """
         warp_cols = self.warp_cols if n_tiles is None else n_tiles
         stage_b, packed, stage_dtype = self.stage_size_b, self.packed, self.stage_b_dtype
@@ -542,9 +552,11 @@ class DpasIntrinEmitter:
                     row = ki * micro_k + q * per_word
                     col = warp_n * warp_col_tiles + (j_start + j) * n_dim + lane
                     if packed:
-                        B_local_buf[j * stage_b + q] = self._pack_bytes([element(row + t, col) for t in range(per_word)], stage_dtype)
+                        B_local_buf[(slot + j) * stage_b + q] = self._pack_bytes(
+                            [element(row + t, col) for t in range(per_word)], stage_dtype
+                        )
                     else:
-                        B_local_buf[j * stage_b + q] = element(row, col)
+                        B_local_buf[(slot + j) * stage_b + q] = element(row, col)
 
         @T.macro
         def _block_b(B_local_buf, thread_binding, ki):
@@ -554,7 +566,7 @@ class DpasIntrinEmitter:
                     "handle",
                     load,
                     B_local_buf.data,
-                    c * tiles_per_load * stage_b,
+                    (slot + c * tiles_per_load) * stage_b,
                     base,
                     width,
                     height,
@@ -571,7 +583,7 @@ class DpasIntrinEmitter:
                     "handle",
                     load,
                     B_local_buf.data,
-                    j * stage_b,
+                    (slot + j) * stage_b,
                     base,
                     width,
                     height,
@@ -589,7 +601,7 @@ class DpasIntrinEmitter:
             _, _, warp_n = self.extract_thread_binding(thread_binding)
             for j in T.unroll(warp_cols):
                 tile = element(ki * micro_k, warp_n * warp_col_tiles + (j_start + j) * n_dim)
-                T.call_extern("handle", slm_b, B_local_buf.data, j * stage_b, T.access_ptr(tile, "r", extent=micro_k * n_dim))
+                T.call_extern("handle", slm_b, B_local_buf.data, (slot + j) * stage_b, T.access_ptr(tile, "r", extent=micro_k * n_dim))
 
         if self.slm_block_b:
             return _slm_b(B_local_buf, thread_binding, ki)
@@ -695,13 +707,23 @@ class DpasIntrinEmitter:
 
     # DPAS ---------------------------------------------------------------
 
-    def dpas(self, A_buf: Buffer, B_buf: Buffer, C_local_buf: Buffer, ki: PrimExpr = 0, j_start: int = 0, n_tiles: int | None = None):
+    def dpas(
+        self,
+        A_buf: Buffer,
+        B_buf: Buffer,
+        C_local_buf: Buffer,
+        ki: PrimExpr = 0,
+        j_start: int = 0,
+        n_tiles: int | None = None,
+        b_slot: int = 0,
+    ):
         """C tile (i, j) += A tile i * B tile j for the sub-group's tiles.
 
         A and B are either the per-K-step arrays filled by ldmatrix_a/b or
         whole-K fragments (see the module docstring); ``ki`` selects the K
         tile of a fragment. Only B tiles ``j_start .. j_start + n_tiles`` (all
-        by default) are used; a staged B holds just those.
+        by default) are used; a staged B holds just those, from tile slot
+        ``b_slot`` on (the ``slot`` given to ldmatrix_b).
         """
         warp_rows, warp_cols, k_tiles = self.warp_rows, self.warp_cols, self.k_tiles
         group = warp_cols if n_tiles is None else n_tiles
@@ -714,7 +736,7 @@ class DpasIntrinEmitter:
             return (i * k_tiles + ki) * la if a_is_fragment else i * sa
 
         def b_offset(j):
-            return ((j_start + j) * k_tiles + ki) * lb if b_is_fragment else j * sb
+            return ((j_start + j) * k_tiles + ki) * lb if b_is_fragment else (b_slot + j) * sb
 
         @T.macro
         def _dpas(A_buf, B_buf, C_local_buf):

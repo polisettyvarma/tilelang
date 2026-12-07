@@ -790,6 +790,17 @@ def test_xpu_gemm_global_operands_pass_declines(case, a_global, b_global):
     assert "group_local_memory" in src
 
 
+def test_xpu_gemm_b_groups_use_own_slots():
+    # Two sub-groups per column of C, so B^T is staged one tile per group:
+    # with block loads each group gets its own registers, so its loads need
+    # not wait for the previous group's DPAS; the per-element fallback keeps
+    # reusing the first tile.
+    src = _lower_source(_gemm(256, 256, 256, 64, 128, 32, T.float16, threads=128, trans_B=True))
+    assert re.search(r"block_load_2d_transpose<8, 16>\(B_local, \(\w+ \* 16\)", src)
+    assert re.search(r"dpas_m8n16k16\(Cl, [^;]*, B_local, \(\w+ \* 16\)\);", src)
+    assert re.search(r"dpas_m8n16k16\(Cl, [^;]*, B_local, 0\);", src)
+
+
 def test_xpu_gemm_global_operands_pass_unpipelines_loop():
     # Once the GEMM reads global memory, the loop's other copies (a bias row
     # here) are not multi-buffered: num_stages is dropped.

@@ -1476,7 +1476,7 @@ With the change, the example kernels (`bench_ex` tiles) run at 78–118% of SDPA
 The direct copy stores each fragment element on its own, 32 contiguous bytes per sub-group. Attention backward, which keeps SLM, is unchanged (29.1, 33.1 and 33.1 ms for the bhsd, bshd and GQA examples).
 
 Two smaller findings from the same study:
-- In Q·Kᵀ with bn ≥ 64, the emitter stages B per group of two block loads and reuses one register slice for every group, although the array has room for all of them. The next group's loads then wait for the previous DPAS. Separate slices gain 5% at bn=64 (scratch edit of the generated source).
+- In Q·Kᵀ with bn ≥ 64, the emitter staged B per group of two block loads and reused one register slice for every group, although the array has room for all of them. The next group's loads then waited for the previous DPAS. Block-load groups now get their own slots (`slot` in `ldmatrix_b` and `b_slot` in `dpas`). The per-element fallback still reuses the first one. Same run, before → after: the example's default 64x64/128 goes from 44.3 to 47.3 TFLOPS (84% → 90% of SDPA), causal from 35.0 to 36.4 (80% → 83%), and 128x64/256 from 48.5 to 49.2. Other attention tiles and the 4096³ GEMMs (fp16, bf16 and int8, B and Bᵀ) are unchanged within 1%.
 - Reordering P·V's V loads in the source is fragile under IGC. Loading the first two K steps of V before the softmax gains 17% at 128x64/256 but loses 38% at 64x64/128, with the same per-sub-group code: four work-groups per core instead of two put twice the K/V tiles in L1.
 
 ## 10. Risks & Open Questions
