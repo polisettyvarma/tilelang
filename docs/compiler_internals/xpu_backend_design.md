@@ -1506,7 +1506,7 @@ Two smaller findings from the same study:
 - In Q·Kᵀ with bn ≥ 64, the emitter staged B per group of two block loads and reused one register slice for every group, although the array has room for all of them. The next group's loads then waited for the previous DPAS. Block-load groups now get their own slots (`slot` in `ldmatrix_b` and `b_slot` in `dpas`). The per-element fallback still reuses the first one. Same run, before → after: the example's default 64x64/128 goes from 44.3 to 47.3 TFLOPS (84% → 90% of SDPA), causal from 35.0 to 36.4 (80% → 83%), and 128x64/256 from 48.5 to 49.2. Other attention tiles and the 4096³ GEMMs (fp16, bf16 and int8, B and Bᵀ) are unchanged within 1%.
 - Reordering P·V's V loads in the source is fragile under IGC. Loading the first two K steps of V before the softmax gains 17% at 128x64/256 but loses 38% at 64x64/128, with the same per-sub-group code: four work-groups per core instead of two put twice the K/V tiles in L1.
 
-**Software-pipelined K steps (2026-12-07, opt-in).** With `tl.xpu_dpas_software_pipeline`, a DPAS GEMM on memory operands unrolls its K-step loop. Each step loads step ki + 1 into a second set of staging registers (`base_offset` in `ldmatrix_a`, `slot` in `ldmatrix_b`) before its own DPAS. The option is off by default because the result depends on L1 headroom. Same run, warmed, B60, fp16 / bf16, off → on:
+**Software-pipelined K steps (2026-12-07).** When pipelined, a DPAS GEMM on memory operands unrolls its K-step loop. Each step loads step ki + 1 into a second set of staging registers (`base_offset` in `ldmatrix_a`, `slot` in `ldmatrix_b`) before its own DPAS. The gain depends on L1 headroom, so it is decided per GEMM (see the rule below). Same run, warmed, B60, fp16 / bf16, forced off → forced on:
 
 | kernel | fp16 | bf16 |
 | --- | --- | --- |
@@ -1520,7 +1520,18 @@ Two smaller findings from the same study:
 
 Unrolling alone changes these by at most 2%, and no case spills more or changes GRF mode, so the loads issued early are what matters. Per-kernel counters (unitrace `-q`, ComputeBasic) show `XVE_SHARED_FUNCTION_ACCESS_HOLD` rising from about 10% to 40–67% in every case: threads wait on a full load/store queue. Where the L1 hit rate also drops (64x64: 95 → 86%), the kernel loses. Shrinking L1 at the same work-groups per core confirms it. With the output staged in 32 KB of SLM, or padded to 48 KB, causal 128x64 goes from +19% to −15% and −12%, and 64x64 from −10% to −46%. Issuing the next step's loads between the DPAS groups instead of before them does not help: forward attention loses about as much, and GEMMs and backward are within 1%. Prefetching is still needed: with prefetch distance 0, the 4096³ GEMM with B loses 32%.
 
-Across the measured kernels, the rule that fits is the bytes per Xe core that each pipelined GEMM's loop-varying operands stream per outer iteration: work-groups per core × tile bytes. Below 64 KB it wins (GEMM 48 KB, attention 128x64 32 KB, 128x32 16 KB, each backward GEMM 32 KB or less). At 64 KB it loses (attention 64x64 and 128x128). The margin is narrow, so this stays a measured observation, not a default. Stall sampling (`unitrace --stall-sampling`), which would show the waiting instructions, hangs in `zeInit` on this driver: the Xe observation ioctl does not return.
+The rule, the default when `tl.xpu_dpas_software_pipeline` is unset (True or False force it): a GEMM with at least one global operand is pipelined when its loop-varying global operand tiles take less than 64 KB per Xe core, counting tile bytes × work-groups per core. The work-groups per core are 32 hardware threads at 256 registers, or 64 at 128, divided by the work-group's sub-groups; "auto" counts as 256. That puts the 4096³ GEMMs (48 KB), each backward GEMM (32 KB or less), and attention at 128x64 (32 KB) and 128x32 (16 KB) on the pipelined side. Attention at 64x64/128 and 128x128/256 (64 KB) is on the other side. The margin between 48 and 64 KB is narrow. GEMMs on SLM operands only were not measured and are not pipelined. One measured case loses under the rule: the int8 4096³ GEMM with B, −3% (Bᵀ gains 4%). The forward examples all use 64x64/128 or 128x128 tiles, so their kernels are unchanged. The backward examples end to end, B1 H32 S4096 D128, same run, ms (percent of SDPA):
+
+| example | fp16 off | fp16 default | bf16 off | bf16 default |
+| --- | --- | --- | --- | --- |
+| bhsd | 25.9 (67%) | 25.2 (68%) | 26.5 (67%) | 25.4 (70%) |
+| bshd | 29.0 (63%) | 29.2 (63%) | 29.7 (64%) | 29.1 (65%) |
+| GQA | 29.3 (65%) | 29.1 (65%) | 29.4 (65%) | 29.2 (68%) |
+| bhsd, causal | 14.6 (130%) | 14.0 (136%) | 16.3 (119%) | 13.9 (140%) |
+| bshd, causal | 16.9 (118%) | 16.3 (122%) | 17.1 (119%) | 16.1 (129%) |
+| GQA, causal | 16.8 (122%) | 16.2 (127%) | 16.8 (124%) | 16.1 (129%) |
+
+Errors against the fp32 reference are unchanged. bf16 causal bhsd, the one case that lost with direct output copies, now gains 15%. Stall sampling (`unitrace --stall-sampling`), which would show the waiting instructions, hangs in `zeInit` on this driver: the Xe observation ioctl does not return.
 
 ## 10. Risks & Open Questions
 

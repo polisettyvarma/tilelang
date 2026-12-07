@@ -829,7 +829,8 @@ def test_xpu_gemm_b_groups_use_own_slots():
     # with block loads each group gets its own registers, so its loads need
     # not wait for the previous group's DPAS; the per-element fallback keeps
     # reusing the first tile.
-    src = _lower_source(_gemm(256, 256, 256, 64, 128, 32, T.float16, threads=128, trans_B=True))
+    func = _gemm(256, 256, 256, 64, 128, 32, T.float16, threads=128, trans_B=True)
+    src = _lower_source(func, {"tl.xpu_dpas_software_pipeline": False})
     assert re.search(r"block_load_2d_transpose<8, 16>\(B_local, \(\w+ \* 16\)", src)
     assert re.search(r"dpas_m8n16k16\(Cl, [^;]*, B_local, \(\w+ \* 16\)\);", src)
     assert re.search(r"dpas_m8n16k16\(Cl, [^;]*, B_local, 0\);", src)
@@ -842,13 +843,32 @@ def test_xpu_gemm_software_pipeline_source():
     # Step 0 is staged before the unrolled K loop; each step stages the next
     # one into the other half of the staging arrays before its DPAS.
     func = _gemm(256, 256, 256, 64, 128, 32, T.float16, threads=128)
-    assert "A_local[32]" in _lower_source(func) and "#pragma unroll\n      for (int ki" not in _lower_source(func)
+    off = _lower_source(func, {"tl.xpu_dpas_software_pipeline": False})
+    assert "A_local[32]" in off and "#pragma unroll\n      for (int ki" not in off
     src = _lower_source(func, SOFTWARE_PIPELINE)
     assert "A_local[64]" in src and "B_local[64]" in src
     loop = src[src.index("for (int ki = 0; ki < 2; ++ki)") :]
     assert src[: src.index("for (int ki = 0; ki < 2; ++ki)")].rstrip().endswith("#pragma unroll")
     assert re.search(r"if \(ki < 1\) \{\s*tl::block_load_2d<2, 16, 32, 1>\(A_local, \(\(ki \* 32\) \+ 32\)", loop)
     assert re.search(r"dpas_m8n16k16\(Cl, [^;]*, A_local, \(\(ki \* 32\) \+ \(\w+ \* 8\)\), B_local, \(\(ki \* 32\) \+", loop)
+
+
+@pytest.mark.parametrize(
+    "BM, BN, BK, threads, pipelined",
+    [
+        # 2 work-groups per Xe core x (16 + 8) KB of A and B tiles: 48 KB.
+        (256, 128, 32, 256, True),
+        # 4 work-groups per core x (16 + 16) KB: 128 KB, past the L1 rule.
+        (128, 128, 64, 128, False),
+    ],
+)
+def test_xpu_gemm_software_pipeline_default(BM, BN, BK, threads, pipelined):
+    # Unset, the option pipelines a GEMM when its loop-varying tiles take
+    # less than 64 KB of L1 per Xe core; set, it forces the choice.
+    func = _gemm(1024, 1024, 1024, BM, BN, BK, T.float16, threads=threads)
+    default, off, on = (_lower_source(func, cfg) for cfg in (None, {"tl.xpu_dpas_software_pipeline": False}, SOFTWARE_PIPELINE))
+    assert off != on
+    assert default == (on if pipelined else off)
 
 
 @tilelang.testing.requires_xpu
@@ -1273,10 +1293,14 @@ def test_xpu_register_array_loops_unroll():
 
 
 def test_xpu_gemm_k_loops_stay_rolled():
-    # The Q @ K^T K loop (8 steps over D = 128) reads its operands from global
-    # memory into registers at fixed offsets, so it stays rolled: unrolled,
-    # such loops made attention backward slower.
-    src = _lower_source(_causal_attention(512, 128, 128, 32, 256), pass_configs={"tl.xpu_gemm_global_operands": True})
+    # Without software pipelining, the Q @ K^T K loop (8 steps over D = 128)
+    # reads its operands from global memory into registers at fixed offsets,
+    # so it stays rolled: unrolled alone, such loops made attention backward
+    # slower.
+    src = _lower_source(
+        _causal_attention(512, 128, 128, 32, 256),
+        pass_configs={"tl.xpu_gemm_global_operands": True, "tl.xpu_dpas_software_pipeline": False},
+    )
     k_loops = [unrolled for line, unrolled in _loop_headers(src) if line.startswith("for (int ki") and "< 8;" in line]
     assert k_loops and not any(k_loops)
 

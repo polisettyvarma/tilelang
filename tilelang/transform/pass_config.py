@@ -293,12 +293,15 @@ class PassConfigKey(str, Enum):
     TL_XPU_DPAS_SOFTWARE_PIPELINE = "tl.xpu_dpas_software_pipeline"
     """Software-pipeline the K steps of Intel XPU DPAS GEMMs on memory operands.
 
-    When set, each GEMM's K-step loop is unrolled and loads step ki + 1 into a
+    When on, each GEMM's K-step loop is unrolled and loads step ki + 1 into a
     second set of staging registers before step ki's DPAS, so the loads
-    overlap the multiplies. Off by default: on BMG it speeds up 4096^3 GEMMs
-    (+3%, +14% with B transposed) and the attention backward kernel (2-4%),
-    but slows down forward attention at 64x64 and 128x128 tiles (up to 36%),
-    where the extra loads fill the load/store queue. See
+    overlap the multiplies. True or False forces the choice. Unset (the
+    default), a GEMM is pipelined when its loop-varying global operand tiles
+    take less than 64 KB per Xe core (tile bytes times work-groups per core):
+    the loads issued early need L1 room. On BMG this speeds up 4096^3 GEMMs
+    (+3%, +14% with B transposed) and the attention backward examples (1-15%)
+    and leaves forward attention at 64x64 and 128x128 tiles, which it slows
+    down by up to 36%, unpipelined. See
     docs/compiler_internals/xpu_backend_design.md.
     """
 

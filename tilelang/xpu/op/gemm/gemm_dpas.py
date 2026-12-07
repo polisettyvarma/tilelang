@@ -24,6 +24,52 @@ GEMM_INST_XPU_DPAS = "xpu.dpas"
 DEFAULT_PREFETCH_DISTANCE = 1
 
 
+# Software pipelining a GEMM's K steps pays only while the L1 has room for
+# its loads issued early: below this many bytes per Xe core of loop-varying
+# global operand tiles (_streamed_l1_bytes). Measured on BMG, fp16 and bf16:
+# 4096^3 GEMMs at 256x128/256 (48 KB, +3%, +14% with B transposed), the
+# attention backward kernel (32 KB per GEMM, 2-4%) and forward attention at
+# 128x64/256 (32 KB, up to +23% causal) gain; forward attention at 64x64/128
+# and 128x128/256 (64 KB) loses 3-36%. See
+# docs/compiler_internals/xpu_backend_design.md.
+PIPELINE_L1_BYTES = 64 * 1024
+
+# Hardware threads per Xe core with 128 and 256 registers per thread.
+_THREADS_PER_CORE = {"128": 64, "256": 32}
+
+
+def _uses_var(expr, var) -> bool:
+    used = []
+    tirx.stmt_functor.post_order_visit(expr, lambda n: used.append(n) if isinstance(n, tirx.Var) and n.same_as(var) else None)
+    return bool(used)
+
+
+def _streamed_l1_bytes(regions, loop_var, threads, grf_mode) -> int:
+    """Bytes per Xe core of the GEMM's global operand tiles that change with
+    the enclosing loop (all of them outside a loop): one work-group's tiles
+    times the work-groups per core. "auto" GRF mode counts as 256 registers,
+    which IGC picks for kernels of this size. Unknown sizes count as large.
+    """
+    threads = threads.value if isinstance(threads, tirx.IntImm) else None
+    per_core = _THREADS_PER_CORE.get(grf_mode, 32)
+    if threads is None or threads % 16:
+        return PIPELINE_L1_BYTES
+    groups = max(1, per_core // (threads // 16))
+    total = 0
+    for region in regions:
+        if region.buffer.scope() != "global":
+            continue
+        if loop_var is not None and not any(_uses_var(r.min, loop_var) for r in region.region):
+            continue
+        size = tvm.DataType(region.buffer.dtype).bits // 8
+        for r in region.region:
+            if not isinstance(r.extent, tirx.IntImm):
+                return PIPELINE_L1_BYTES
+            size *= r.extent.value
+        total += size
+    return total * groups
+
+
 def _whole_matrix(region) -> bool:
     """Whether ``region`` is its buffer's whole trailing matrix: the last two
     dimensions in full, one index of each leading one (a pipeline stage)."""
@@ -149,18 +195,26 @@ class GemmXPUDpas(GemmBase):
         if prefetch_distance < 0:
             raise ValueError(f"{PassConfigKey.TL_XPU_PREFETCH_DISTANCE.value} must be >= 0, got {prefetch_distance}")
 
-        # Software pipelining: stage K step ki + 1 while step ki's DPAS run,
-        # in a second half of the staging arrays. Only for loops of memory
-        # operands (register operands need no loads).
-        pipelined = bool(config.get(PassConfigKey.TL_XPU_DPAS_SOFTWARE_PIPELINE, False)) and not (a_in_regs or b_in_regs) and k_steps > 1
-        stages = 2 if pipelined else 1
-
         # LowerTileOp derives mbar_phase_expr from the variable of the nearest
         # enclosing serial loop; prefetches target that loop's next iteration.
         loop_vars = []
         if mbar_phase_expr is not None:
             tirx.stmt_functor.post_order_visit(mbar_phase_expr, lambda n: loop_vars.append(n) if isinstance(n, tirx.Var) else None)
         loop_var = loop_vars[0] if len({v.name for v in loop_vars}) == 1 else None
+
+        # Software pipelining: stage K step ki + 1 while step ki's DPAS run,
+        # in a second half of the staging arrays. Only for loops of memory
+        # operands (register operands need no loads). Unset, it is on when
+        # the L1 has room for the loads issued early (see _streamed_l1_bytes).
+        setting = config.get(PassConfigKey.TL_XPU_DPAS_SOFTWARE_PIPELINE, None)
+        if setting is None and not any(r.buffer.scope() == "global" for r in (A_region, B_region)):
+            # Operands in SLM only: not measured, so not pipelined.
+            setting = False
+        if setting is None:
+            grf_mode = str(config.get(PassConfigKey.TL_XPU_GRF_MODE, "auto"))
+            setting = _streamed_l1_bytes((A_region, B_region), loop_var, thread_bounds.extent, grf_mode) < PIPELINE_L1_BYTES
+        pipelined = bool(setting) and not (a_in_regs or b_in_regs) and k_steps > 1
+        stages = 2 if pipelined else 1
 
         def b_group(block_io, fallback):
             if b_in_regs:

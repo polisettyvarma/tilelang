@@ -22,8 +22,8 @@ static constexpr const char *kXPUGemmGlobalOperands =
     "tl.xpu_gemm_global_operands";
 
 // Software-pipeline xpu.dpas K steps on memory operands: unroll the K loop
-// and stage step ki + 1 before step ki's DPAS. Read by
-// tilelang/xpu/op/gemm/gemm_dpas.py.
+// and stage step ki + 1 before step ki's DPAS. Unset, gemm_dpas.py decides
+// from the GEMM's L1 footprint. Read by tilelang/xpu/op/gemm/gemm_dpas.py.
 static constexpr const char *kXPUDpasSoftwarePipeline =
     "tl.xpu_dpas_software_pipeline";
 
