@@ -1982,5 +1982,31 @@ def test_xpu_any_all_of(scope, dtype):
     torch.testing.assert_close(out, expected)
 
 
+def _alloc_global(N=4096, BN=256):
+    # A T.alloc_global workspace written by one kernel and read by the next.
+    @T.prim_func
+    def main(A: T.Tensor((N,), T.float32), B: T.Tensor((N,), T.float32)):
+        W = T.alloc_global((N,), T.float32)
+        with T.Kernel(T.ceildiv(N, BN), threads=BN) as bx:
+            for i in T.Parallel(BN):
+                W[bx * BN + i] = A[bx * BN + i] * 2
+        with T.Kernel(T.ceildiv(N, BN), threads=BN) as bx:
+            for i in T.Parallel(BN):
+                B[bx * BN + i] = W[N - 1 - (bx * BN + i)] + 1
+
+    return main
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_alloc_global():
+    # The host allocates the workspace for each call and frees it once the
+    # queue is idle, so back-to-back calls stay correct.
+    kernel = tilelang.compile(_alloc_global(), target="xpu", out_idx=[1])
+    assert "TVMBackendAllocWorkspace(14," in kernel.get_host_source()
+    for _ in range(20):
+        a = torch.randn(4096, device="xpu")
+        torch.testing.assert_close(kernel(a), (a * 2).flip(0) + 1)
+
+
 if __name__ == "__main__":
     tilelang.testing.main()

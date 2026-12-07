@@ -23,7 +23,7 @@ extern "C" {
 #endif
 
 /*! \brief Bumped whenever a signature below changes. */
-#define TL_XPU_RT_ABI_VERSION 2
+#define TL_XPU_RT_ABI_VERSION 3
 
 /*! \brief Device binary formats accepted by tl_xpu_rt_program_create. */
 enum TLXPUBinaryFormat {
@@ -57,6 +57,25 @@ typedef int (*tl_xpu_rt_get_kernel_t)(void *program, void *queue,
  * this cached in-order queue on the device's default context instead.
  */
 typedef int (*tl_xpu_rt_default_queue_t)(int device_id, void **out_queue);
+
+/*!
+ * \brief Allocate \p nbytes of device memory on device \p device_id.
+ *
+ * The memory is USM device memory of the device's default context, which is
+ * PyTorch's, so kernels on PyTorch's queues can use it. TileLang needs it for
+ * T.alloc_global workspaces; tensors are allocated by PyTorch.
+ */
+typedef int (*tl_xpu_rt_alloc_device_t)(int device_id, size_t nbytes,
+                                        size_t alignment, void **out_ptr);
+
+/*!
+ * \brief Free memory from tl_xpu_rt_alloc_device once \p queue is idle.
+ *
+ * Launches are asynchronous and the host frees a workspace right after the
+ * kernel that uses it is enqueued, so the queue is waited for first.
+ * \p queue may be null; the device's default queue is waited for then.
+ */
+typedef int (*tl_xpu_rt_free_device_t)(int device_id, void *queue, void *ptr);
 
 /*!
  * \brief Enqueue \p kernel on \p queue with an nd_range<3>.

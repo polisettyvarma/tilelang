@@ -56,6 +56,8 @@ struct XPURuntimeLib {
   tl_xpu_rt_get_kernel_t get_kernel{nullptr};
   tl_xpu_rt_launch_t launch{nullptr};
   tl_xpu_rt_default_queue_t default_queue{nullptr};
+  tl_xpu_rt_alloc_device_t alloc_device{nullptr};
+  tl_xpu_rt_free_device_t free_device{nullptr};
 
   std::string Error() const {
     const char *msg = last_error ? last_error() : nullptr;
@@ -132,6 +134,10 @@ const XPURuntimeLib &GetXPURuntimeLib() {
     lib.launch = LoadSymbol<tl_xpu_rt_launch_t>(handle, "tl_xpu_rt_launch");
     lib.default_queue = LoadSymbol<tl_xpu_rt_default_queue_t>(
         handle, "tl_xpu_rt_default_queue");
+    lib.alloc_device =
+        LoadSymbol<tl_xpu_rt_alloc_device_t>(handle, "tl_xpu_rt_alloc_device");
+    lib.free_device =
+        LoadSymbol<tl_xpu_rt_free_device_t>(handle, "tl_xpu_rt_free_device");
   });
   TVM_FFI_CHECK(load_error.empty(), RuntimeError) << load_error;
   return lib;
@@ -149,8 +155,9 @@ thread_local int current_device_id = 0;
  *
  * Because kDLOneAPI != kDLCPU, MakePackedAPI emits __tvm_set_device(14, id)
  * in the host stub, which resolves "device_api." + DLDeviceType2Str(14). On
- * the tvm_ffi path PyTorch owns device memory and streams, so this API only
- * records the device for the following launch.
+ * the tvm_ffi path PyTorch owns tensors and streams, so this API records the
+ * device for the following launch, and allocates only the workspaces of
+ * T.alloc_global (TVMBackendAllocWorkspace in the host stub).
  */
 class XPUDeviceAPI final : public runtime::DeviceAPI {
 public:
@@ -164,16 +171,21 @@ public:
 
   void *AllocDataSpace(Device dev, size_t nbytes, size_t alignment,
                        DLDataType type_hint) final {
-    TVM_FFI_THROW(RuntimeError)
-        << "XPUDeviceAPI does not allocate device memory; XPU buffers are "
-           "managed by PyTorch.";
-    TVM_FFI_UNREACHABLE();
+    const XPURuntimeLib &lib = GetXPURuntimeLib();
+    void *ptr = nullptr;
+    TVM_FFI_CHECK(lib.alloc_device(dev.device_id, nbytes, alignment, &ptr) == 0,
+                  RuntimeError)
+        << "Failed to allocate an XPU workspace: " << lib.Error();
+    return ptr;
   }
 
   void FreeDataSpace(Device dev, void *ptr) final {
-    TVM_FFI_THROW(RuntimeError)
-        << "XPUDeviceAPI does not free device memory; XPU buffers are "
-           "managed by PyTorch.";
+    // The kernels using the workspace may still be queued: wait for the
+    // queue they were launched on (null: the runtime's own queue).
+    const XPURuntimeLib &lib = GetXPURuntimeLib();
+    void *queue = TVMFFIEnvGetStream(kDLOneAPI, dev.device_id);
+    TVM_FFI_CHECK(lib.free_device(dev.device_id, queue, ptr) == 0, RuntimeError)
+        << "Failed to free an XPU workspace: " << lib.Error();
   }
 
   void StreamSync(Device dev, TVMStreamHandle stream) final {}

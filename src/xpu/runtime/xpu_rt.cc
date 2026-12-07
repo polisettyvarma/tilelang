@@ -213,39 +213,89 @@ TL_XPU_RT_EXPORT int tl_xpu_rt_get_kernel(void *program, void *queue,
   }
 }
 
+// Device `device_id` as PyTorch numbers it: the Level Zero GPUs in platform
+// order. Throws for a device that does not exist.
+static const sycl::device &XPUDevice(int device_id) {
+  static const std::vector<sycl::device> gpus = [] {
+    std::vector<sycl::device> out;
+    for (const sycl::platform &p : sycl::platform::get_platforms()) {
+      if (p.get_backend() != sycl::backend::ext_oneapi_level_zero) {
+        continue;
+      }
+      for (const sycl::device &d :
+           p.get_devices(sycl::info::device_type::gpu)) {
+        out.push_back(d);
+      }
+    }
+    return out;
+  }();
+  if (device_id < 0 || device_id >= static_cast<int>(gpus.size())) {
+    throw std::runtime_error("XPU device " + std::to_string(device_id) +
+                             " does not exist (" + std::to_string(gpus.size()) +
+                             " Level Zero GPUs)");
+  }
+  return gpus[device_id];
+}
+
+// PyTorch's context for a device: its platform's default context.
+static sycl::context XPUContext(const sycl::device &dev) {
+  return dev.get_platform().ext_oneapi_get_default_context();
+}
+
+static sycl::queue *DefaultQueue(int device_id) {
+  static std::mutex mutex;
+  // Never destroyed: kernels may still be queued at process exit.
+  static auto *queues = new std::map<int, std::unique_ptr<sycl::queue>>();
+  std::lock_guard<std::mutex> lock(mutex);
+  auto it = queues->find(device_id);
+  if (it == queues->end()) {
+    const sycl::device &dev = XPUDevice(device_id);
+    it = queues
+             ->emplace(device_id, std::make_unique<sycl::queue>(
+                                      XPUContext(dev), dev,
+                                      sycl::property::queue::in_order()))
+             .first;
+  }
+  return it->second.get();
+}
+
 TL_XPU_RT_EXPORT int tl_xpu_rt_default_queue(int device_id, void **out_queue) {
   try {
-    static std::mutex mutex;
-    // Never destroyed: kernels may still be queued at process exit.
-    static auto *queues = new std::map<int, std::unique_ptr<sycl::queue>>();
-    std::lock_guard<std::mutex> lock(mutex);
-    auto it = queues->find(device_id);
-    if (it == queues->end()) {
-      // PyTorch numbers XPU devices as the Level Zero GPUs in platform order.
-      std::vector<sycl::device> gpus;
-      for (const sycl::platform &p : sycl::platform::get_platforms()) {
-        if (p.get_backend() != sycl::backend::ext_oneapi_level_zero) {
-          continue;
-        }
-        for (const sycl::device &d :
-             p.get_devices(sycl::info::device_type::gpu)) {
-          gpus.push_back(d);
-        }
-      }
-      if (device_id < 0 || device_id >= static_cast<int>(gpus.size())) {
-        return Fail("XPU device " + std::to_string(device_id) +
-                    " does not exist (" + std::to_string(gpus.size()) +
-                    " Level Zero GPUs)");
-      }
-      const sycl::device &dev = gpus[device_id];
-      sycl::context ctx = dev.get_platform().ext_oneapi_get_default_context();
-      it = queues
-               ->emplace(device_id,
-                         std::make_unique<sycl::queue>(
-                             ctx, dev, sycl::property::queue::in_order()))
-               .first;
+    *out_queue = DefaultQueue(device_id);
+    return 0;
+  } catch (const std::exception &e) {
+    return Fail(e.what());
+  }
+}
+
+TL_XPU_RT_EXPORT int tl_xpu_rt_alloc_device(int device_id, size_t nbytes,
+                                            size_t alignment, void **out_ptr) {
+  try {
+    const sycl::device &dev = XPUDevice(device_id);
+    void *ptr = sycl::aligned_alloc_device(std::max<size_t>(alignment, 1),
+                                           std::max<size_t>(nbytes, 1), dev,
+                                           XPUContext(dev));
+    if (ptr == nullptr) {
+      return Fail("cannot allocate " + std::to_string(nbytes) +
+                  " bytes on XPU device " + std::to_string(device_id));
     }
-    *out_queue = it->second.get();
+    *out_ptr = ptr;
+    return 0;
+  } catch (const std::exception &e) {
+    return Fail(e.what());
+  }
+}
+
+TL_XPU_RT_EXPORT int tl_xpu_rt_free_device(int device_id, void *queue,
+                                           void *ptr) {
+  try {
+    if (ptr == nullptr) {
+      return 0;
+    }
+    auto *q = queue != nullptr ? static_cast<sycl::queue *>(queue)
+                               : DefaultQueue(device_id);
+    q->wait();
+    sycl::free(ptr, XPUContext(XPUDevice(device_id)));
     return 0;
   } catch (const std::exception &e) {
     return Fail(e.what());
