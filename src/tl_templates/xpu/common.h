@@ -385,4 +385,24 @@ TL_DEVICE int syncthreads_or(int pred) {
 
 TL_DEVICE void syncthreads() { sycl::group_barrier(item().get_group()); }
 
+// T.any_of / T.all_of: whether any / every one of the n elements at a is
+// nonzero, read by each work-item on its own.
+template <typename T> TL_DEVICE bool Any(const T *a, int n) {
+  for (int i = 0; i < n; ++i) {
+    if (a[i]) {
+      return true;
+    }
+  }
+  return false;
+}
+
+template <typename T> TL_DEVICE bool All(const T *a, int n) {
+  for (int i = 0; i < n; ++i) {
+    if (!a[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
 } // namespace tl

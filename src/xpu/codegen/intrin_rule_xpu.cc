@@ -62,7 +62,23 @@ PrimExpr DispatchXPUFastMath(const PrimExpr &e) {
   return MakeExternCall(call, "tl::fast_" + std::string(op->name.substr(5)));
 }
 
+/*! \brief Lower tl.any_of / tl.all_of(ptr, n) to tl::Any / tl::All(ptr, n). */
+template <bool all> PrimExpr DispatchXPUAnyAll(const PrimExpr &e) {
+  const CallNode *call = e.as<CallNode>();
+  TVM_FFI_ICHECK(call != nullptr && call->args.size() == 2U)
+      << "tl.any_of / tl.all_of expects (buffer pointer, element count)";
+  return Call(
+      DataType::Bool(), builtin::call_extern(),
+      {StringImm(all ? "tl::All" : "tl::Any"), call->args[0], call->args[1]});
+}
+
 } // namespace
+
+TVM_REGISTER_OP("tl.any_of")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUAnyAll<false>);
+
+TVM_REGISTER_OP("tl.all_of")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUAnyAll<true>);
 
 TVM_REGISTER_OP("tirx.exp")
     .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUMath<false>);

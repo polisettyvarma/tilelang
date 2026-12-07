@@ -1941,5 +1941,46 @@ def test_xpu_kernel_without_tensor_arguments():
     kernel()
 
 
+def _any_all(scope, N=8, dtype=T.bool):
+    @T.prim_func
+    def main(Mask: T.Tensor((4, N), dtype), Out: T.Tensor((4, 2), T.int32)):
+        with T.Kernel(4, threads=16) as bx:
+            if scope == "global":
+                any_v = T.any_of(Mask[bx, 0:N])
+                all_v = T.all_of(Mask[bx, 0:N])
+            else:
+                buf = T.alloc_shared((N,), dtype) if scope == "shared" else T.alloc_local((N,), dtype)
+                T.copy(Mask[bx, 0:N], buf)
+                any_v = T.any_of(buf)
+                all_v = T.all_of(buf)
+            if T.get_thread_binding() == 0:
+                Out[bx, 0] = T.Cast(T.int32, any_v)
+                Out[bx, 1] = T.Cast(T.int32, all_v)
+
+    return main
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize(
+    "scope,dtype",
+    # A bool copy to a local buffer is vectorized to boolx8, which the XPU
+    # codegen does not support yet; uint8 covers the local case.
+    [("global", T.bool), ("shared", T.bool), ("global", T.uint8), ("shared", T.uint8), ("local", T.uint8)],
+)
+def test_xpu_any_all_of(scope, dtype):
+    kernel = tilelang.compile(_any_all(scope, dtype=dtype), target="xpu")
+    src = kernel.get_kernel_source()
+    assert "tl::Any(" in src and "tl::All(" in src
+    # Rows: none, some, and all set, and a single element set.
+    mask = torch.zeros(4, 8, dtype=torch.bool, device="xpu")
+    mask[1, :3] = True
+    mask[2] = True
+    mask[3, 7] = True
+    out = torch.zeros(4, 2, dtype=torch.int32, device="xpu")
+    kernel(mask if dtype == T.bool else mask.to(torch.uint8), out)
+    expected = torch.stack([mask.any(1), mask.all(1)], 1).int()
+    torch.testing.assert_close(out, expected)
+
+
 if __name__ == "__main__":
     tilelang.testing.main()
