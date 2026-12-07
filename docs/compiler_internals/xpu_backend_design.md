@@ -1007,7 +1007,7 @@ Differences from the plan above:
 
 Measured on one B60: vector add 64M fp32 at 396 GB/s (torch: 398). Small-kernel launch takes 9.1 µs (torch: 7.9). The FMA GEMM runs 2048³ fp16 at 1.9 TFLOPS (torch XMX: 77.5), which is the gap Phase 2 has to close.
 
-Not done yet: XPU support in the carver (profiler, `utils.device` and autotuner: 9.3), `T.use_swizzle`, the `LowerThreadAllreduce` warp-shuffle path (it falls back to shared memory), and the bf16 vector math fast path.
+Not done yet: XPU support in the carver (profiler, `utils.device` and autotuner: 9.3), `T.use_swizzle` (since done, 9.4), the `LowerThreadAllreduce` warp-shuffle path (it falls back to shared memory), and the bf16 vector math fast path.
 
 ### 9.2 Phase 2 status (BMG, done 2026-12-05)
 
@@ -1024,7 +1024,7 @@ Left for Phase 3: 2D block loads and prefetch (step 1 done, 9.4), shared-memory 
 
 ### 9.3 Profiling and autotuning (2026-12-05)
 
-`tilelang.utils.device` reports XPU (`IS_XPU`, `torch.xpu.Event`, synchronization), and its current device is `torch.device("xpu", i)`, so generated inputs land on the XPU. `Profiler.do_bench` accepts XPU devices with the `"event"` and `"wall"` backends; `"cupti"` and `"cudagraph"` stay CUDA-only and raise a clear error. The autotuner binds its compile and benchmark worker threads to the caller's XPU device, as it does for CUDA. Multi-GPU benchmarking stays CUDA-only and falls back to one device. The carver's architecture model for XPU (DPAS tile shapes, sub-group layout) is part of Phase 3's tile tuning.
+`tilelang.utils.device` reports XPU (`IS_XPU`, `torch.xpu.Event`, synchronization), and its current device is `torch.device("xpu", i)`, so generated inputs land on the XPU. `Profiler.do_bench` accepts XPU devices with the `"event"` and `"wall"` backends; `"cupti"` and `"cudagraph"` stay CUDA-only and raise a clear error. The autotuner binds its compile and benchmark worker threads to the caller's XPU device, as it does for CUDA. Multi-GPU benchmarking stays CUDA-only and falls back to one device. The carver's architecture model for XPU came with Phase 3's tile tuning (9.4).
 
 ---
 
@@ -1224,7 +1224,32 @@ Four sequences of 2048 (B = 4, H = 32, D = 128, fp16, block_M = 128, block_N = 6
 
 With 64-column K/V tiles, 16 rows per sub-group still spills 11 KB, which looks like a genuine budget: `acc_s` (64 registers), `acc_o` (128), P (32) and the operands. The 16-row 256x32 tile is the fastest for fixed-length bhsd (42.5 fp16, 42.0 bf16), but 128x64 with 256 threads stays the most even choice across layouts, causal masks and GQA (38.9–41.7 TFLOPS, 69–82% of SDPA). Choosing between them per kernel is tile-tuning work.
 
-**Later in Phase 3:** the flash-attention items above, SLM swizzles for kernels that keep shared operands, and the carver's XPU arch model and tile tuning.
+**Carver and tile tuning.** `tilelang/carver/arch/xpu.py` models the device for the roller: sub-group size 16, SLM and Xe-core count from the target and the local device (bmg defaults: 128 KB, 20 cores, 18 MB L2), and the 8x16 DPAS output tile. `get_arch` returns it for the `xpu` kind, and `auto_infer_current_arch` falls back to it when `torch.xpu` is available. Matmul analysis tensorizes for XPU when the dtypes have a DPAS form (fp16 and bf16 into fp32 or themselves, int8 into int32); other dtypes get SIMT hints. Hints compile and run as written, with `threads = (block_M / warp_M) * (block_N / warp_N) * arch.warp_size`. The examples' `* 32` is CUDA's warp size.
+
+The CUDA-tuned ranking does badly on XPU. Its best hint for fp16 4096³ ran at 53 TFLOPS, and every hint used 8 sub-groups. Its 128x256 tile ran at 5.5, because each sub-group held 64x64 fp32 accumulators (4096) and spilled. A sweep over tiles of 64–256, BK 32/64 (int8 64/128), and 1024, 2048 or 4096 accumulators per sub-group gave the XPU rules (`roller/policy/tensorcore.py`):
+- **Sub-group size.** Each sub-group holds 2048 32-bit accumulators, half of the 256-GRF file. 4096 spills (4 TFLOPS), and work-groups stay at 32 sub-groups or fewer. Grids under four work-groups per Xe-core try twice the sub-groups first: with fewer waves, more sub-groups per tile win.
+- **Ranking.** Tiles are ranked by the whole grid's operand traffic, scaled by the share of Xe-cores left idle. The CUDA ranking multiplies one tile's traffic by the wave count, which favors small tiles. Counting cores rather than work-group slots spreads small grids: at M = 128, 16 work-groups of 128x256 beat 8 of 128x512.
+- **K step.** K is one 64-byte block load per row, 32 for 16-bit inputs and 64 for int8, with no further expansion. `num_stages` makes no difference with global operands (84.6 vs 84.7).
+
+First hint against the sweep's best, fp16 A·Bᵀ unless noted, with the global-operands pass, TFLOPS (TOPS for int8):
+
+| Shape | Roller's first hint | Sweep best | torch |
+| --- | --- | --- | --- |
+| 4096³ | 256x256x32, 512 threads: 84.6 | same | 93.5 |
+| 4096³ A·B | 256x256x32, 512: 85.4 | 256x128x32, 256: 85.6 | 94.0 |
+| 4096³ Aᵀ·Bᵀ | 256x256x32, 512: 79.9 | 256x256x64, 512: 80.3 | 85.5 |
+| 2048³ | 256x256x32, 1024: 69.8 | same | 78.4 |
+| 1024³ | 256x256x32, 1024: 46.2 | same | 66.7 |
+| 512x4096x4096 | 256x256x32, 1024: 69.8 | same | 72.7 |
+| 128x4096x4096 | 128x256x32, 512: 36.3 | same | 47.6 |
+| 8192x8192x4096 | 256x256x32, 512: 79.2 | 256x256x64, 512: 80.5 | 93.4 |
+| int8 4096³ | 256x256x64, 512: 171.3 | same | 164.1 |
+
+*Rasterization.* `T.use_swizzle` now works on XPU. The codegen emits the same panel walks as CUDA (`tl_templates/xpu/threadblock_swizzle.h`) and remaps the work-group indices used below the attribute. It matters most once the operands exceed the 18 MB L2. With 256x256x32 tiles and 512 threads, panel 4 takes 8192x8192x4096 from 79.4 to 87.7 TFLOPS (94% of torch) and 4096³ from 84 to 87. Panels of 8 and 10 come within 1–2% of panel 4. The carver's rasterization plan already gives panel 4 for 20 Xe-cores.
+
+Not done: attention tiles. The roller models GEMMs only. Choosing between 256x32 and 128x64 for attention, and causal block_M = 64, stay with each example's own configs.
+
+**Later in Phase 3:** the flash-attention items above, SLM swizzles for kernels that keep shared operands, and attention tile choice.
 
 ## 10. Risks & Open Questions
 

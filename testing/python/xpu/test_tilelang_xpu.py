@@ -203,6 +203,40 @@ def test_xpu_shared_memory_limit():
         _lower_source(main)
 
 
+def _swizzled_copy(M, N, BM, BN, panel, order):
+    @T.prim_func
+    def main(A: T.Tensor((M, N), T.float32), B: T.Tensor((M, N), T.float32)):
+        with T.Kernel(T.ceildiv(N, BN), T.ceildiv(M, BM), threads=128) as (bx, by):
+            T.use_swizzle(panel_size=panel, order=order)
+            for i, j in T.Parallel(BM, BN):
+                B[by * BM + i, bx * BN + j] = A[by * BM + i, bx * BN + j] + by * 1000 + bx
+
+    return main
+
+
+@pytest.mark.parametrize("order, func", [("row", "rasterization2DRow"), ("column", "rasterization2DColumn")])
+def test_xpu_swizzle_codegen(order, func):
+    src = _lower_source(_swizzled_copy(256, 256, 32, 32, 4, order))
+    assert f"const tl::BlockIndex __tl_block = tl::{func}<4>(__tl_item);" in src
+    # Work-group indices below the attribute come from the swizzle.
+    body = src[src.index("__tl_block =") :]
+    assert "__tl_block.x" in body and "__tl_block.y" in body and "get_group(" not in body
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("order", ["row", "column"])
+def test_xpu_swizzle(order):
+    # A 5 x 7 grid of tiles: the last panel of 4 is partial either way.
+    M, N, BM, BN = 160, 224, 32, 32
+    kernel = tilelang.compile(_swizzled_copy(M, N, BM, BN, 4, order), target="xpu")
+    a = torch.randn(M, N, device="xpu")
+    b = torch.empty_like(a)
+    kernel(a, b)
+    rows = torch.arange(M, device="xpu")[:, None] // BM
+    cols = torch.arange(N, device="xpu")[None, :] // BN
+    torch.testing.assert_close(b, a + rows * 1000 + cols)
+
+
 @tilelang.testing.requires_xpu
 def test_xpu_vector_add():
     N = 1 << 20
