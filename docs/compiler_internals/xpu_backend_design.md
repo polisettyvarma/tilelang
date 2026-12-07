@@ -1537,6 +1537,18 @@ Errors against the fp32 reference are unchanged. bf16 causal bhsd, the one case 
 - *One cache line per atomic.* The example's dQ layout (built for an 8x8 MMA fragment) makes each 16-lane atomic touch four lines with 16 bytes each. Regrouping the values with sub-group shuffles, so that each atomic writes one line, is correct but makes the kernel 1.8x slower. With line-contiguous addresses and no shuffles (wrong values, timing only), it is still 5% slower than the base. Lines per message are not the cost.
 - *Less contention.* Starting each work-group's loop at a different query block, so that the 64 work-groups of a head do not add into the same rows at once: fp16 −1.5%, bf16 +19% (IGC spills more).
 
+Measured again after DirectGlobalReads (base 21.9 / 21.7 ms):
+
+| change (fp16 / bf16, ms) | time |
+| --- | --- |
+| dQ atomics skipped, dQ GEMM kept | 17.1 / 17.2 |
+| half of the dQ atomics | 18.7 / 18.3 |
+| dQ atomics as plain stores (wrong values, timing only) | 21.3 / 21.2 |
+| each iteration's atomics issued during the next iteration's first GEMM | 22.9 / 23.0 |
+| 32-bit offsets, `global_space` atomic_ref | same code, same time |
+
+Plain stores cost as much as the atomics, and spreading the atomics between the next iteration's DPAS steps makes the kernel slower. So the sends do not stall the thread waiting for tokens. The cost is the memory side's throughput for about a billion 4-byte writes per call.
+
 The atomics already are native relaxed `atomic_fadd` with no return value. Closing the gap needs fewer atomics, for example dQ in a separate pass, which is a change to the example's algorithm.
 
 **Rows read from global memory (2026-12-07).** Each iteration of the backward loop copies a 128-byte row of lse, and one of Δ, to shared memory before reading it element by element (`T.copy(lse[...], lse_shared)`). That costs a work-group barrier before each copy, so the previous iteration's reads finish, and one after it. The new pass `DirectGlobalReads` (`src/xpu/transform/direct_global_reads.cc`), run right after GemmGlobalOperands, replaces the reads with reads of the global row and drops the copy. Every sub-group reads the same few cache lines from L1. The backward loop goes from 4 to 2 barriers per iteration, and the kernel from 24.7 to 21.8 ms in fp16 and bf16 alike. The pass fires only when the buffer is at most 1 KB, is filled whole by one T.copy from a region provably inside the tensor, and is otherwise only read element by element in the statements that follow, with nothing in between writing the source. A read as a tile-op operand, such as `T.copy(row, row_frag)`, keeps the buffer. Forward attention and the GEMMs have no such rows, so their kernels are unchanged. The backward examples end to end, B1 H32 S4096 D128, same run, ms (percent of SDPA):
