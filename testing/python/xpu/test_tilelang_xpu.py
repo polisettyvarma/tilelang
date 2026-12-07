@@ -1017,7 +1017,7 @@ def test_xpu_disk_cache_reuses_native_binary(tmp_path):
     assert counts[0] >= 1 and counts[1] == 0
 
 
-def _causal_attention(S, D, BM, BN, threads, dtype=T.float16):
+def _causal_attention(S, D, BM, BN, threads, dtype=T.float16, stages=1):
     """Causal flash attention over [1, 2, S, D], as in examples/flash_attention."""
     scale = (1.0 / D) ** 0.5 * 1.44269504
     shape = (1, 2, S, D)
@@ -1040,7 +1040,7 @@ def _causal_attention(S, D, BM, BN, threads, dtype=T.float16):
             T.fill(acc_o, 0)
             T.fill(logsum, 0)
             T.fill(m, -T.infinity(T.float32))
-            for k in T.Pipelined(T.ceildiv((bx + 1) * BM, BN), num_stages=1):
+            for k in T.Pipelined(T.ceildiv((bx + 1) * BM, BN), num_stages=stages):
                 T.copy(K[bz, by, k * BN : (k + 1) * BN, :], K_shared)
                 for i, j in T.Parallel(BM, BN):
                     acc_s[i, j] = T.if_then_else(bx * BM + i >= k * BN + j, 0, -T.infinity(T.float32))
@@ -1080,6 +1080,28 @@ def test_xpu_causal_attention_small_spill():
     q, k, v = (torch.randn(1, 2, S, D, dtype=torch.float16, device="xpu") for _ in range(3))
     ref = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True)
     torch.testing.assert_close(kernel(q, k, v), ref, atol=2e-2, rtol=2e-2)
+
+
+def test_xpu_subgroup_max_broadcast_only_with_barriers_in_loops():
+    # IGC miscompiles sub-group max reductions in loops over shared-memory
+    # tiles behind barriers; the workaround costs kernels without them.
+    define = "#define TL_XPU_BROADCAST_SUBGROUP_MAX"
+    assert define in _lower_source(_causal_attention(512, 128, 128, 32, 256, stages=2))
+    src = _lower_source(_causal_attention(512, 128, 128, 32, 256), pass_configs={"tl.xpu_gemm_global_operands": True})
+    assert "barrier(" not in _pipelined_loop_body(src) and define not in src
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("dtype", [T.float16, T.bfloat16])
+def test_xpu_shared_causal_attention_row_max(dtype):
+    # Shared K/V tiles, 32 columns, 2 stages: without the broadcast in
+    # reduce.h, rows 1-7 of each sub-group's 8 came out NaN.
+    S, D = 512, 128
+    kernel = tilelang.compile(_causal_attention(S, D, 128, 32, 256, dtype=dtype, stages=2), target="xpu", out_idx=[3])
+    tdt = torch.float16 if dtype == T.float16 else torch.bfloat16
+    q, k, v = (torch.randn(1, 2, S, D, dtype=tdt, device="xpu") for _ in range(3))
+    ref = torch.nn.functional.scaled_dot_product_attention(q.float(), k.float(), v.float(), is_causal=True)
+    torch.testing.assert_close(kernel(q, k, v).float(), ref, atol=2e-2, rtol=2e-2)
 
 
 @tilelang.testing.requires_xpu

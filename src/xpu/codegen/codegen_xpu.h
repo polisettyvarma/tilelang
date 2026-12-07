@@ -90,6 +90,9 @@ private:
   // Inside a bfloat16 vector copy printed as 16-bit integer vectors
   // (VisitStmt_(const BufferStoreNode *)).
   bool bf16_copy_as_bits_{false};
+  // Whether some kernel of the module has a work-group barrier in a loop:
+  // the preamble then defines TL_XPU_BROADCAST_SUBGROUP_MAX (reduce.h).
+  bool broadcast_subgroup_max_{false};
   // blockIdx.x and blockIdx.y of the kernel being emitted, for T.use_swizzle.
   ffi::Optional<Var> block_idx_vars_[2];
 };

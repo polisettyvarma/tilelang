@@ -247,6 +247,30 @@ private:
   std::unordered_set<const VarNode *> unknown_;
 };
 
+// Whether a work-group barrier runs inside a loop of `body`, as in a K/V
+// loop over shared-memory tiles (see TL_XPU_BROADCAST_SUBGROUP_MAX in
+// reduce.h).
+bool HasBarrierInLoop(const Stmt &body) {
+  bool found = false;
+  PostOrderVisit(body, [&](const ffi::ObjectRef &node) {
+    const auto *loop = node.as<ForNode>();
+    if (found || loop == nullptr) {
+      return;
+    }
+    PostOrderVisit(loop->body, [&](const ffi::ObjectRef &inner) {
+      const auto *call = inner.as<CallNode>();
+      if (call != nullptr && call->op.same_as(builtin::tvm_storage_sync()) &&
+          !call->args.empty()) {
+        if (const auto *scope = call->args[0].as<StringImmNode>()) {
+          found =
+              found || scope->value == "shared" || scope->value == "shared.dyn";
+        }
+      }
+    });
+  });
+  return found;
+}
+
 } // namespace
 
 CodeGenTileLangXPU::CodeGenTileLangXPU(Target target)
@@ -260,6 +284,10 @@ bool CodeGenTileLangXPU::IsNativeVector(DataType t) {
 }
 
 void CodeGenTileLangXPU::EmitPreamble_(std::ostream &os) const {
+  if (broadcast_subgroup_max_) {
+    // See reduce.h.
+    os << "#define TL_XPU_BROADCAST_SUBGROUP_MAX 1\n";
+  }
   os << "#include <tl_templates/xpu/common.h>\n";
   os << "#include <tl_templates/xpu/reduce.h>\n";
   os << "#include <tl_templates/xpu/atomic.h>\n";
@@ -296,6 +324,8 @@ void CodeGenTileLangXPU::AddFunction(const GlobalVar &gvar, const PrimFunc &f) {
   slm_bytes_ = 0;
   barrier_fences_global_ =
       GlobalOrderingAnalyzer::NeedsGlobalFence(f, non_restrict);
+  broadcast_subgroup_max_ =
+      broadcast_subgroup_max_ || HasBarrierInLoop(f->body);
   block_idx_vars_[0] = block_idx_vars_[1] = std::nullopt;
   kernel_name_ = static_cast<std::string>(global_symbol.value());
 

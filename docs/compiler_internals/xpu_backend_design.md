@@ -1373,7 +1373,22 @@ bf16 first ran at 30.7 staged. `bfloat16xN` is an aggregate, and IGC put registe
 
 Shared-path flash attention (bhsd, B1 H32 S4096 D128, fast math) gains 7–20% at 2 stages: 128x64/256 non-causal goes from 14.6 to 17.5 TFLOPS, 256x32/512 from 24.8 to 28.5, and causal 128x64/256 from 12.4 to 13.6. One stage is still faster at 128x64 (20.4) and 64x64, so example defaults are unchanged.
 
-*An IGC problem in spilling attention kernels.* A first version also proved loop-carried and read-after-write pairs disjoint. That removed the barrier at the top of the K/V loop in shared-path causal attention at 128x32/256 and 256x32/512, which spill 1.3–2.7 KB even with 256 registers. Without it, results were NaN or varied from run to run. Yet every SLM access between the surrounding barriers is disjoint. The same source is correct with `-cl-opt-disable`, and a work-item fence in place of the barrier still gave wrong results in 24 of 30 runs. None of IGC's scheduling, sinking, remat, spill-order or SWSB switches tried helped. ThreadSync therefore keeps those pairs conservative, and those kernels get the same barriers as before. Causal 128x32/256 and 256x32/512 at 2 stages give NaN at HEAD as well.
+*An IGC problem in attention with shared operands.* A first version also proved loop-carried and read-after-write pairs disjoint. That removed the barrier at the top of the K/V loop in shared-path causal attention at 128x32/256 and 256x32/512, and results became NaN or varied from run to run, although every SLM access between the surrounding barriers is disjoint. ThreadSync therefore keeps those pairs conservative. The cause turned out not to be the barrier or spilling: see the next paragraph.
+
+**Row maxima under barriers (2026-12-07).** Shared-path forward attention with 32-column K/V tiles gave NaN in 38 of 176 configurations (fp16 and bf16, bhsd and bshd, causal and not, 1–3 stages; B1 H4 S2048 D128), including ones that do not spill and ones at HEAD before the change above. The global-operand path was always correct. Rows 1–7 of each sub-group's 8 were wrong; row 0 was right. The same source is correct with `-cl-opt-disable`, with IGC's vectorizer or OCL scalarizer off, with loop unrolling off, or with the row maximum computed by a shuffle butterfly instead of `sycl::reduce_over_group(sg, x, sycl::maximum<T>())`. None of IGC's scheduling, sinking, remat, spill-order or SWSB switches helped. So IGC (oneAPI 2026.1) miscompiles the sub-group max reduction in a loop that also has SLM reads behind work-group barriers.
+
+Broadcasting the reduction's result from lane 0 (`sycl::group_broadcast`) avoids it, but turning it on everywhere halves global-operand attention at 128x32 (38.6 to 18.6 TFLOPS). The XPU codegen therefore defines `TL_XPU_BROADCAST_SUBGROUP_MAX` only for modules with a work-group barrier inside a loop, and `SubGroupReduce` in `reduce.h` broadcasts only then. With it, all 176 configurations are correct. Warmed medians, bhsd, B1 H32 S4096 D128, fast math, TFLOPS:
+
+| case | before | after | torch SDPA |
+| --- | --- | --- | --- |
+| fp16 global operands, 128x32/128 | 38.5 | 38.7 | 52.7 |
+| fp16 global operands, 256x32/512 | 52.1 | 52.0 | 52.9 |
+| fp16 causal global operands, 256x32/512 | 46.5 | 46.5 | 43.8 |
+| fp16 shared, 128x64/256, 1 stage | 20.4 | 20.4 | 52.7 |
+| fp16 shared, 128x32/256, 2 stages | 28.0 (NaN-prone) | 25.7 | 52.9 |
+| fp16 causal shared, 128x32/256, 2 stages | 28.0 (NaN) | 24.7 | 43.8 |
+
+bf16 matches fp16 within 0.2. The broadcast only costs the shared 32-column tiles, which were the incorrect ones.
 
 **Later in Phase 3:** the flash-attention items above (causal block_M = 64, backward).
 

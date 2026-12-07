@@ -62,7 +62,20 @@ template <class Reducer, typename T> TL_DEVICE T SubGroupReduce(T x) {
   if constexpr (std::is_same_v<Reducer, SumOp>) {
     return sycl::reduce_over_group(sg, x, sycl::plus<T>());
   } else if constexpr (std::is_same_v<Reducer, MaxOp>) {
+#ifdef TL_XPU_BROADCAST_SUBGROUP_MAX
+    // IGC (BMG, oneAPI 2026.1) miscompiles attention whose K/V loop reads
+    // shared-memory tiles behind work-group barriers and takes row maxima
+    // with this reduction: rows 1-7 of each sub-group's 8 come out NaN, in
+    // 38 of 88 shared-path configurations with 32-column K/V tiles. Correct
+    // with -cl-opt-disable or IGC's vectorizer off. Broadcasting the result
+    // avoids it, but halves attention without such barriers (global
+    // operands, 38.6 -> 18.6 TFLOPS), so the XPU codegen defines this only
+    // for kernels with a barrier in a loop.
+    return sycl::group_broadcast(
+        sg, sycl::reduce_over_group(sg, x, sycl::maximum<T>()), 0);
+#else
     return sycl::reduce_over_group(sg, x, sycl::maximum<T>());
+#endif
   } else {
     return sycl::reduce_over_group(sg, x, sycl::minimum<T>());
   }
