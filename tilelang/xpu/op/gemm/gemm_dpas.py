@@ -149,6 +149,12 @@ class GemmXPUDpas(GemmBase):
         if prefetch_distance < 0:
             raise ValueError(f"{PassConfigKey.TL_XPU_PREFETCH_DISTANCE.value} must be >= 0, got {prefetch_distance}")
 
+        # Software pipelining: stage K step ki + 1 while step ki's DPAS run,
+        # in a second half of the staging arrays. Only for loops of memory
+        # operands (register operands need no loads).
+        pipelined = bool(config.get(PassConfigKey.TL_XPU_DPAS_SOFTWARE_PIPELINE, False)) and not (a_in_regs or b_in_regs) and k_steps > 1
+        stages = 2 if pipelined else 1
+
         # LowerTileOp derives mbar_phase_expr from the variable of the nearest
         # enclosing serial loop; prefetches target that loop's next iteration.
         loop_vars = []
@@ -164,6 +170,23 @@ class GemmXPUDpas(GemmBase):
             # per-element slab made the attention example spill.
             return 1 if fallback else emitter.b_group_tiles(B_region, block_io=block_io)
 
+        warp_cols = emitter.warp_cols
+
+        # Software pipelining: stage K step ki in half `half` of the staging
+        # arrays, and multiply with it.
+        @T.macro
+        def stage(A_local, B_local, ki, half, block_io, group):
+            emitter.ldmatrix_a(A_local, A_region, ki, block_io=block_io, base_offset=half * a_size)
+            for g in T.unroll(warp_cols // group):
+                emitter.ldmatrix_b(B_local, B_region, ki, g * group, group, block_io=block_io, slot=half * warp_cols + g * group)
+
+        @T.macro
+        def multiply(A_local, B_local, ki, half, group):
+            for g in T.unroll(warp_cols // group):
+                emitter.dpas(
+                    A_local, B_local, C_buf, ki, g * group, group, b_slot=half * warp_cols + g * group, a_offset_base=half * a_size
+                )
+
         @T.macro
         def k_steps_loop(A_local, B_local, block_io, fallback):
             group = b_group(block_io, fallback)
@@ -173,19 +196,29 @@ class GemmXPUDpas(GemmBase):
             # per-element fallback reuses the first slots (see b_group).
             distinct = not fallback
 
-            for ki in k_loop(k_steps):
-                if not a_in_regs:
-                    emitter.ldmatrix_a(A_local, A_region, ki, block_io=block_io)
-                for g in T.unroll(emitter.warp_cols // group):
-                    slot = g * group if distinct else 0
-                    if not b_in_regs:
-                        emitter.ldmatrix_b(B_local, B_region, ki, g * group, group, block_io=block_io, slot=slot)
-                    emitter.dpas(A_buf if a_in_regs else A_local, B_buf if b_in_regs else B_local, C_buf, ki, g * group, group, b_slot=slot)
+            if pipelined and distinct:
+                # Unrolled, so each half is a constant register range.
+                stage(A_local, B_local, 0, 0, block_io, group)
+                for ki in T.unroll(k_steps):
+                    if ki + 1 < k_steps:
+                        stage(A_local, B_local, ki + 1, (ki + 1) % 2, block_io, group)
+                    multiply(A_local, B_local, ki, ki % 2, group)
+            else:
+                for ki in k_loop(k_steps):
+                    if not a_in_regs:
+                        emitter.ldmatrix_a(A_local, A_region, ki, block_io=block_io)
+                    for g in T.unroll(emitter.warp_cols // group):
+                        slot = g * group if distinct else 0
+                        if not b_in_regs:
+                            emitter.ldmatrix_b(B_local, B_region, ki, g * group, group, block_io=block_io, slot=slot)
+                        emitter.dpas(
+                            A_buf if a_in_regs else A_local, B_buf if b_in_regs else B_local, C_buf, ki, g * group, group, b_slot=slot
+                        )
 
         @T.prim_func
         def _gemm() -> None:
-            A_local = T.alloc_local((a_size,), a_dtype)
-            B_local = T.alloc_local((b_size,), b_dtype)
+            A_local = T.alloc_local((stages * a_size,), a_dtype)
+            B_local = T.alloc_local((stages * b_size,), b_dtype)
             if clear_accum:
                 T.clear(C_buf)
             if prefetch_distance > 0:

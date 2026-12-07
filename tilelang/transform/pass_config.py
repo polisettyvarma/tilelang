@@ -290,6 +290,18 @@ class PassConfigKey(str, Enum):
     prefetching.
     """
 
+    TL_XPU_DPAS_SOFTWARE_PIPELINE = "tl.xpu_dpas_software_pipeline"
+    """Software-pipeline the K steps of Intel XPU DPAS GEMMs on memory operands.
+
+    When set, each GEMM's K-step loop is unrolled and loads step ki + 1 into a
+    second set of staging registers before step ki's DPAS, so the loads
+    overlap the multiplies. Off by default: on BMG it speeds up 4096^3 GEMMs
+    (+3%, +14% with B transposed) and the attention backward kernel (2-4%),
+    but slows down forward attention at 64x64 and 128x128 tiles (up to 36%),
+    where the extra loads fill the load/store queue. See
+    docs/compiler_internals/xpu_backend_design.md.
+    """
+
     TL_XPU_GRF_MODE = "tl.xpu_grf_mode"
     """Registers per hardware thread for Intel XPU kernels: "auto", "128" or "256".
 

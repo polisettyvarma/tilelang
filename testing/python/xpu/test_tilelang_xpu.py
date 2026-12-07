@@ -835,6 +835,38 @@ def test_xpu_gemm_b_groups_use_own_slots():
     assert re.search(r"dpas_m8n16k16\(Cl, [^;]*, B_local, 0\);", src)
 
 
+SOFTWARE_PIPELINE = {"tl.xpu_dpas_software_pipeline": True}
+
+
+def test_xpu_gemm_software_pipeline_source():
+    # Step 0 is staged before the unrolled K loop; each step stages the next
+    # one into the other half of the staging arrays before its DPAS.
+    func = _gemm(256, 256, 256, 64, 128, 32, T.float16, threads=128)
+    assert "A_local[32]" in _lower_source(func) and "#pragma unroll\n      for (int ki" not in _lower_source(func)
+    src = _lower_source(func, SOFTWARE_PIPELINE)
+    assert "A_local[64]" in src and "B_local[64]" in src
+    loop = src[src.index("for (int ki = 0; ki < 2; ++ki)") :]
+    assert src[: src.index("for (int ki = 0; ki < 2; ++ki)")].rstrip().endswith("#pragma unroll")
+    assert re.search(r"if \(ki < 1\) \{\s*tl::block_load_2d<2, 16, 32, 1>\(A_local, \(\(ki \* 32\) \+ 32\)", loop)
+    assert re.search(r"dpas_m8n16k16\(Cl, [^;]*, A_local, \(\(ki \* 32\) \+ \(\w+ \* 8\)\), B_local, \(\(ki \* 32\) \+", loop)
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("dtype", [T.float16, T.bfloat16])
+@pytest.mark.parametrize("trans_B", [False, True])
+def test_xpu_gemm_software_pipeline(dtype, trans_B):
+    # 3 K steps per tile, so the halves alternate unevenly.
+    M, N, K = 256, 192, 288
+    kernel = tilelang.compile(_gemm(M, N, K, 64, 64, 48, dtype, trans_B=trans_B), target="xpu", pass_configs=SOFTWARE_PIPELINE)
+    assert "A_local[" in kernel.get_kernel_source()
+    tdt = getattr(torch, str(dtype).split(".")[-1])
+    a = torch.randn(M, K, device="xpu", dtype=tdt)
+    b = torch.randn(N, K, device="xpu", dtype=tdt)
+    c = torch.empty(M, N, device="xpu", dtype=torch.float32)
+    kernel(a, b if trans_B else b.t().contiguous(), c)
+    torch.testing.assert_close(c, a.float() @ b.float().t(), atol=1e-2, rtol=1e-2)
+
+
 def test_xpu_gemm_global_operands_pass_unpipelines_loop():
     # Once the GEMM reads global memory, the loop's other copies (a bias row
     # here) are not multi-buffered: num_stages is dropped.

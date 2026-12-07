@@ -21,6 +21,12 @@ static constexpr const char *kXPUPrefetchDistance = "tl.xpu_prefetch_distance";
 static constexpr const char *kXPUGemmGlobalOperands =
     "tl.xpu_gemm_global_operands";
 
+// Software-pipeline xpu.dpas K steps on memory operands: unroll the K loop
+// and stage step ki + 1 before step ki's DPAS. Read by
+// tilelang/xpu/op/gemm/gemm_dpas.py.
+static constexpr const char *kXPUDpasSoftwarePipeline =
+    "tl.xpu_dpas_software_pipeline";
+
 // Registers per hardware thread: "auto", "128" or "256". Read when the
 // SPIR-V is built into a zebin (tilelang/contrib/ocloc.py: build_native).
 static constexpr const char *kXPUGrfMode = "tl.xpu_grf_mode";

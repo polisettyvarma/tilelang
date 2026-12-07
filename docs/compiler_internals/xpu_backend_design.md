@@ -1506,6 +1506,22 @@ Two smaller findings from the same study:
 - In Q·Kᵀ with bn ≥ 64, the emitter staged B per group of two block loads and reused one register slice for every group, although the array has room for all of them. The next group's loads then waited for the previous DPAS. Block-load groups now get their own slots (`slot` in `ldmatrix_b` and `b_slot` in `dpas`). The per-element fallback still reuses the first one. Same run, before → after: the example's default 64x64/128 goes from 44.3 to 47.3 TFLOPS (84% → 90% of SDPA), causal from 35.0 to 36.4 (80% → 83%), and 128x64/256 from 48.5 to 49.2. Other attention tiles and the 4096³ GEMMs (fp16, bf16 and int8, B and Bᵀ) are unchanged within 1%.
 - Reordering P·V's V loads in the source is fragile under IGC. Loading the first two K steps of V before the softmax gains 17% at 128x64/256 but loses 38% at 64x64/128, with the same per-sub-group code: four work-groups per core instead of two put twice the K/V tiles in L1.
 
+**Software-pipelined K steps (2026-12-07, opt-in).** With `tl.xpu_dpas_software_pipeline`, a DPAS GEMM on memory operands unrolls its K-step loop. Each step loads step ki + 1 into a second set of staging registers (`base_offset` in `ldmatrix_a`, `slot` in `ldmatrix_b`) before its own DPAS. The option is off by default because the result depends on L1 headroom. Same run, warmed, B60, fp16 / bf16, off → on:
+
+| kernel | fp16 | bf16 |
+| --- | --- | --- |
+| GEMM 4096³ 256x128/256, B | +2% | +3% |
+| GEMM 4096³ 256x128/256, Bᵀ | +14% (80 → 91% of torch) | +15% |
+| attention backward kernel, bhsd 64x32/128 | 25.18 → 24.70 ms | 25.79 → 24.69 ms |
+| forward attention 128x64/256 / causal | 0% / +19% | +6% / +23% |
+| forward attention 128x32/256 / causal | +3% / +2% | +5% / +1% |
+| forward attention 64x64/128 / causal | −9% / −3% | −5% / −7% |
+| forward attention 128x128/256 / causal | −16% / −30% | −16% / −36% |
+
+Unrolling alone changes these by at most 2%, and no case spills more or changes GRF mode, so the loads issued early are what matters. Per-kernel counters (unitrace `-q`, ComputeBasic) show `XVE_SHARED_FUNCTION_ACCESS_HOLD` rising from about 10% to 40–67% in every case: threads wait on a full load/store queue. Where the L1 hit rate also drops (64x64: 95 → 86%), the kernel loses. Shrinking L1 at the same work-groups per core confirms it. With the output staged in 32 KB of SLM, or padded to 48 KB, causal 128x64 goes from +19% to −15% and −12%, and 64x64 from −10% to −46%. Issuing the next step's loads between the DPAS groups instead of before them does not help: forward attention loses about as much, and GEMMs and backward are within 1%. Prefetching is still needed: with prefetch distance 0, the 4096³ GEMM with B loses 32%.
+
+Across the measured kernels, the rule that fits is the bytes per Xe core that each pipelined GEMM's loop-varying operands stream per outer iteration: work-groups per core × tile bytes. Below 64 KB it wins (GEMM 48 KB, attention 128x64 32 KB, 128x32 16 KB, each backward GEMM 32 KB or less). At 64 KB it loses (attention 64x64 and 128x128). The margin is narrow, so this stays a measured observation, not a default. Stall sampling (`unitrace --stall-sampling`), which would show the waiting instructions, hangs in `zeInit` on this driver: the Xe observation ioctl does not return.
+
 ## 10. Risks & Open Questions
 
 | Risk | Impact | Mitigation |
