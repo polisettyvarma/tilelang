@@ -990,6 +990,7 @@ gantt
 | **1. MVP** — **done on BMG** (9.1) | `tilelang.xpu` package, `xpu` target, SIMT codegen, icpx → SPIR-V build callback, `XPUModuleNode` (Level Zero load, interop launch) in a lazily loaded `libtilelang_xpu_rt.so`, `tvm_ffi` execution; ops: copy, fill, transpose, reduce, atomic, cumsum, FMA GEMM | elementwise, reduction, softmax, FMA GEMM examples pass on B60; source-only codegen tests pass without hardware |
 | **2. DPAS** — **functionally done on BMG; performance target not met** (9.2) | `xpu.dpas` GEMM (fp16/bf16 → fp32, int8 → int32), native zebin via ocloc with spill-driven GRF retry, kernel cache/export | `examples/gemm` correct; GEMM ≥ ~50% of oneDNN on B60 |
 | **3. Perf & breadth** — **in progress** (9.4) | 2D block loads/prefetch in pipelines, SLM swizzles, carver arch + autotuner, flash-attention example | flash-attention correct; GEMM within ~80–90% of oneDNN |
+| **4. Hardware CI** — **later** | A self-hosted B60 runner with a CI step like Metal's (`pytest --numprocesses=8 ./python/xpu`, installing `requirements-test-xpu.txt`). Until then the hardware-free XPU tests run on the CUDA runners, because the XPU sources are always compiled. fp8 stays out of scope on BMG. | XPU tests run on BMG hardware in CI |
 
 ### 9.1 Phase 1 status (BMG, 2026-12-04)
 
