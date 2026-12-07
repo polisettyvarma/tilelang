@@ -1588,6 +1588,16 @@ Errors against the fp32 reference are unchanged. Stall sampling (`unitrace --sta
 
 (512 B and 1 KB are 2 and 4 K/V heads.) The counters do not change with the pitch: L1 hit rate 95-97%, 0.09 GB read from DRAM, the same sends. K and V each account for about half of the difference. None of the backend levers tried closes it: running the heads fastest instead of the sequence blocks (within 0.4%), reading K and V through SLM (2-4x slower), prefetch distance 0 or 2 (slower at both pitches, with the same gap). It is a memory-system effect of the address pattern, set by the caller's tensor layout.
 
+**Longest work-groups first (2026-12-07).** In causal forward attention the work-group of query block bx runs `ceildiv((bx + 1) * block_M, block_N)` iterations. Work-groups are dispatched in increasing block index, so the longest ones start last and run alone at the end of the kernel. The pass `LongestWorkGroupsFirst` (`src/xpu/transform/longest_work_groups_first.cc`), run after DirectGlobalReads, renumbers a block index from the other end (bx becomes N − 1 − bx throughout the kernel) when some loop's trip count provably grows from the first to the last block and none provably shrinks. Only the order of the independent work-groups changes. Of the examples, it changes the three causal forward kernels. The non-causal ones, the GEMMs and the backward kernels (whose causal loops shrink with the block index, so they already run longest first) keep their sources. `tl.xpu_longest_work_groups_first = False` turns it off. B1 H32 S4096 D128, same run, ms (percent of SDPA), off → default:
+
+| causal forward | fp16 64x64/128 | fp16 128x128/256 | bf16 64x64/128 | bf16 128x128/256 |
+| --- | --- | --- | --- | --- |
+| bhsd | 3.78 → 3.57 (83 → 88%) | 3.62 → 3.54 (87 → 89%) | 3.71 → 3.56 (82 → 85%) | 3.61 → 3.54 (84 → 86%) |
+| bshd | 3.83 → 3.58 (82 → 88%) | 3.68 → 3.65 (85 → 86%) | 3.77 → 3.57 (80 → 85%) | 3.67 → 3.65 (83 → 83%) |
+| GQA | 3.98 → 3.70 (79 → 85%) | 3.82 → 3.75 (82 → 83%) | 3.90 → 3.69 (77 → 82%) | 3.82 → 3.76 (79 → 80%) |
+
+At 128x64/256 (not an example tile) it is +8-9%.
+
 ## 10. Risks & Open Questions
 
 | Risk | Impact | Mitigation |

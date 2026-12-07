@@ -986,6 +986,55 @@ def test_xpu_gemm_software_pipeline_loop_footprint(BM, BN, BK, threads, pipeline
     assert default == (on if pipelined else off)
 
 
+def _block_loops(N, trips):
+    """Out[b] = A[0:trips(b)].sum(0): work-group b loops trips(b) times."""
+
+    @T.prim_func
+    def main(A: T.Tensor((N, 16), T.float32), Out: T.Tensor((N, 16), T.float32)):
+        with T.Kernel(N, threads=16) as bx:
+            acc = T.alloc_fragment((16,), T.float32)
+            T.clear(acc)
+            for k in T.serial(trips(bx)):
+                for j in T.Parallel(16):
+                    acc[j] += A[k, j]
+            T.copy(acc, Out[bx, :])
+
+    return main
+
+
+LONGEST_FIRST_OFF = {"tl.xpu_longest_work_groups_first": False}
+
+
+@pytest.mark.parametrize(
+    "trips, reversed_",
+    [
+        # Longer with the block index (causal attention): renumbered.
+        (lambda bx: bx + 1, True),
+        # Shorter with it (the attention backward), or constant: unchanged.
+        (lambda bx: 64 - bx, False),
+        (lambda bx: 64, False),
+    ],
+)
+def test_xpu_longest_work_groups_first_source(trips, reversed_):
+    func = _block_loops(64, trips)
+    default, off = (_lower_source(func, cfg) for cfg in (None, LONGEST_FIRST_OFF))
+    assert (default != off) == reversed_
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_longest_work_groups_first():
+    N = 64
+    kernel = tilelang.compile(_block_loops(N, lambda bx: bx + 1), target="xpu")
+    assert (
+        kernel.get_kernel_source()
+        != tilelang.compile(_block_loops(N, lambda bx: bx + 1), target="xpu", pass_configs=LONGEST_FIRST_OFF).get_kernel_source()
+    )
+    a = torch.randn(N, 16, device="xpu", dtype=torch.float32)
+    out = torch.empty_like(a)
+    kernel(a, out)
+    torch.testing.assert_close(out, a.cumsum(0), atol=1e-4, rtol=1e-4)
+
+
 @tilelang.testing.requires_xpu
 @pytest.mark.parametrize("dtype", [T.float16, T.bfloat16])
 @pytest.mark.parametrize("trans_B", [False, True])

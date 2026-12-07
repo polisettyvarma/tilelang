@@ -37,6 +37,17 @@ def GemmLoopFootprint():
     return _ffi_api.GemmLoopFootprint()  # type: ignore
 
 
+def LongestWorkGroupsFirst():
+    """Renumber block indices whose loops grow with them, longest first.
+
+    When every loop whose trip count depends on a block index gets longer
+    with the index, the index is renumbered from the other end so that the
+    longest work-groups launch first
+    (src/xpu/transform/longest_work_groups_first.cc).
+    """
+    return _ffi_api.LongestWorkGroupsFirst()  # type: ignore
+
+
 def DirectOutputCopies():
     """Store output fragments straight to global memory instead of through
     shared staging buffers, when those buffers are most of the kernel's

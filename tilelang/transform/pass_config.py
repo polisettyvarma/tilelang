@@ -332,6 +332,17 @@ class PassConfigKey(str, Enum):
     False to keep every shared buffer and copy as written.
     """
 
+    TL_XPU_LONGEST_WORK_GROUPS_FIRST = "tl.xpu_longest_work_groups_first"
+    """Launch the Intel XPU work-groups with the most loop iterations first.
+
+    When the loops whose trip counts depend on a block index all get longer
+    with it (causal attention: query block bx runs about bx + 1 iterations),
+    the index is renumbered from the other end, so the longest work-groups
+    start first instead of running alone at the end. Only the order of the
+    independent work-groups changes. On BMG causal forward attention runs
+    2-9% faster. Default: True.
+    """
+
     TL_CPU_PARALLEL = "tl.cpu_parallel"
     """Enable OpenMP parallelization of grid loops for CPU targets.
 

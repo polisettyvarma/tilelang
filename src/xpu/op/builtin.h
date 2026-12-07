@@ -27,6 +27,12 @@ static constexpr const char *kXPUGemmGlobalOperands =
 static constexpr const char *kXPUDpasSoftwarePipeline =
     "tl.xpu_dpas_software_pipeline";
 
+// Renumber a block index from the other end when the loops that depend on it
+// get longer with it, so the longest work-groups launch first. On by default.
+// Read by tilelang/xpu/pipeline.py.
+static constexpr const char *kXPULongestWorkGroupsFirst =
+    "tl.xpu_longest_work_groups_first";
+
 // Registers per hardware thread: "auto", "128" or "256". Read when the
 // SPIR-V is built into a zebin (tilelang/contrib/ocloc.py: build_native).
 static constexpr const char *kXPUGrfMode = "tl.xpu_grf_mode";

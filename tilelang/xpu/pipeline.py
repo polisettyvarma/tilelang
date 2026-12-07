@@ -58,6 +58,10 @@ def XPUPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     # attention backward's lse and Delta) are read from global memory
     # instead, which saves the copy's work-group barriers.
     mod = tilelang.xpu.transform.DirectGlobalReads()(mod)
+    # Causal loops get longer with the query block index: launch the longest
+    # work-groups first, so they do not run alone at the end.
+    if pass_ctx.config.get(PassConfigKey.TL_XPU_LONGEST_WORK_GROUPS_FIRST, True):
+        mod = tilelang.xpu.transform.LongestWorkGroupsFirst()(mod)
     # A loop with continue/break cannot be software-pipelined: the exit would
     # be emitted in the epilogue after the loop and the backend rejects the
     # code, so strip its pipeline annotations first and lower it as a serial loop.
