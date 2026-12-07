@@ -436,6 +436,10 @@ void CodeGenTileLangXPU::EmitPreamble_(std::ostream &os) const {
     // See reduce.h.
     os << "#define TL_XPU_BROADCAST_SUBGROUP_MAX 1\n";
   }
+  if (sub_group_size_ != 16) {
+    // The reduce, scan and warp templates read it; see common.h.
+    os << "#define TL_XPU_SUB_GROUP_SIZE " << sub_group_size_ << "\n";
+  }
   os << "#include <tl_templates/xpu/common.h>\n";
   if (any_dyn_local_) {
     os << "#include <sycl/ext/oneapi/experimental/work_group_memory.hpp>\n";

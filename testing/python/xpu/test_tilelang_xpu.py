@@ -2049,5 +2049,79 @@ def test_xpu_bool_vector_loops(case):
     assert int(o.view(torch.uint8).max()) <= 1
 
 
+SUB_GROUP_32 = {"kind": "xpu", "arch": "bmg", "thread_warp_size": 32}
+
+
+def test_xpu_sub_group_size_must_be_16_or_32():
+    with pytest.raises(ValueError, match="must be 16 or 32"):
+        Target({"kind": "xpu", "arch": "bmg", "thread_warp_size": 8})
+
+
+def test_xpu_sub_group_32_codegen():
+    target = Target(SUB_GROUP_32)
+    with target:
+        src = tilelang.lower(_softmax(), target=target, enable_device_compile=False).kernel_source
+    assert "TL_XPU_KERNEL(32) void main_kernel(" in src
+    # The reduce, scan and warp templates read the size from this macro.
+    assert src.index("#define TL_XPU_SUB_GROUP_SIZE 32") < src.index("#include <tl_templates/xpu/common.h>")
+    assert "TL_XPU_SUB_GROUP_SIZE" not in _lower_source(_softmax())
+
+
+def _sub_group_ops(M=64, N=256, BM=4, threads=128):
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, N), T.float32),
+        RowMax: T.Tensor((M,), T.float32),
+        RowSum: T.Tensor((M,), T.float32),
+        Scan: T.Tensor((M, N), T.float32),
+        Lanes: T.Tensor((threads,), T.float32),
+    ):
+        with T.Kernel(M // BM, threads=threads) as bx:
+            F = T.alloc_fragment((BM, N), T.float32)
+            mx = T.alloc_fragment((BM,), T.float32)
+            sm = T.alloc_fragment((BM,), T.float32)
+            S = T.alloc_shared((BM, N), T.float32)
+            T.copy(A[bx * BM, 0], F)
+            T.reduce_max(F, mx, dim=1)
+            T.reduce_sum(F, sm, dim=1)
+            T.copy(mx, RowMax[bx * BM])
+            T.copy(sm, RowSum[bx * BM])
+            T.copy(A[bx * BM, 0], S)
+            T.cumsum(src=S, dim=1)
+            T.copy(S, Scan[bx * BM, 0])
+            tx = T.get_thread_binding()
+            if bx == 0:
+                Lanes[tx] = T.warp_reduce_sum(T.Cast(T.float32, tx))
+
+    return main
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_sub_group_32_ops():
+    # Reductions, scans and warp reductions run on 32-lane sub-groups.
+    kernel = tilelang.compile(_sub_group_ops(), target=SUB_GROUP_32)
+    assert "TL_XPU_KERNEL(32)" in kernel.get_kernel_source()
+    a = torch.randn(64, 256, device="xpu")
+    row_max, row_sum = torch.empty(64, device="xpu"), torch.empty(64, device="xpu")
+    scan, lanes = torch.empty_like(a), torch.empty(128, device="xpu")
+    kernel(a, row_max, row_sum, scan, lanes)
+    torch.testing.assert_close(row_max, a.amax(1))
+    torch.testing.assert_close(row_sum, a.sum(1), rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(scan, a.cumsum(1), rtol=1e-4, atol=1e-4)
+    tid = torch.arange(128, device="xpu", dtype=torch.float32)
+    expected = (tid // 32 * 32 * 32 + 31 * 32 / 2).to(torch.float32)
+    torch.testing.assert_close(lanes, expected)
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_sub_group_32_gemm_uses_fma():
+    # DPAS needs 16-lane sub-groups, so T.gemm falls back to FMA.
+    kernel = tilelang.compile(_gemm(128, 128, 64, 64, 64, 32, T.float16, threads=128), target=SUB_GROUP_32, out_idx=[2])
+    assert "tl::dpas_" not in kernel.get_kernel_source()
+    a = torch.randn(128, 64, dtype=torch.float16, device="xpu")
+    b = torch.randn(64, 128, dtype=torch.float16, device="xpu")
+    torch.testing.assert_close(kernel(a, b), a.float() @ b.float(), rtol=1e-2, atol=1e-2)
+
+
 if __name__ == "__main__":
     tilelang.testing.main()

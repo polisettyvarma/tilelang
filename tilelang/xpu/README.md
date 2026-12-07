@@ -143,6 +143,10 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
   sub-group on XPU, which DPAS and 2D block I/O require. Warp-level code
   that assumes 32 lanes (`T.shfl_*` widths, `T.warp_reduce_*`, lane
   arithmetic) needs adjusting. Choose `threads` as a multiple of 16.
+  Kernels without `T.gemm` can use 32-lane sub-groups with the target
+  `{"kind": "xpu", "arch": "bmg", "thread_warp_size": 32}`: on BMG that makes
+  `T.cumsum` about 2x and row reductions about 8% faster. At 32, `T.gemm`
+  falls back to FMA, so keep GEMM and attention kernels at 16.
 - **GEMMs.** `T.gemm` uses DPAS for fp16, bf16 and int8 inputs. Other dtypes
   use FMA. By default, a `T.copy` from global to shared memory that only
   feeds a `T.gemm` is removed and the GEMM reads the global tile with 2D

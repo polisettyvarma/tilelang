@@ -1611,6 +1611,25 @@ At 128x64/256 (not an example tile) it is +8-9%.
 | 2048³ 128x128x32/128 | 0.238 → 0.239 (90%) | 0.235 → 0.235 (91%) |
 | 1024³ 128x128x32/128 | 0.032 → 0.033 (94 → 93%) | 0.032 → 0.032 (97%) |
 
+**Sub-group size 32, opt-in (2026-12-07).** Kernels are compiled with 16-lane sub-groups, which DPAS and 2D block I/O require. Xe2 also runs 32-lane sub-groups, and Intel's Triton backend uses them for modules without DPAS-able dots. The target attribute `thread_warp_size` now selects 32 (`{"kind": "xpu", "arch": "bmg", "thread_warp_size": 32}`; any other value than 16 or 32 is rejected). The codegen then emits `sub_group_size<32>` and defines `TL_XPU_SUB_GROUP_SIZE`, which the reduce, scan and warp templates read. `T.gemm` falls back to FMA at 32, so attention, whose row statistics cannot follow the FMA output layout, fails layout inference, and GEMM kernels should stay at 16. The default stays 16, because a per-kernel choice would have to be made before layout inference, which reads the size from the target. The XPU tests all pass with 32 forced on every target, apart from DPAS and block-I/O source checks and the GEMM kernels just described, and the shared `warp_reduce` tests, written for 32 lanes, pass at 32.
+
+Measured on one B60, warmed, median of five rounds, same run, µs (torch alongside):
+
+| Kernel | dtype | torch | 16 lanes | 32 lanes |
+| --- | --- | --- | --- | --- |
+| add, 64M elements | fp16 | 678 | 678 | 680 |
+| | bf16 | 676 | 744 | 678 |
+| softmax over rows, 16384x4096 (2 rows / 256 work-items) | fp16 | 682 | 748 | 687 |
+| | bf16 | 731 | 744 | 688 |
+| RMSNorm, 16384x4096 | fp16 | 684 | 679 | 684 |
+| | bf16 | 689 | 680 | 683 |
+| row sum to fp32, 16384x4096 | fp16 | — | 328 | 305 |
+| | bf16 | — | 330 | 305 |
+| `T.cumsum` along rows, 16384x1024 (4 rows / 128 work-items) | fp16 | 1065 | 1068 | 547 |
+| | bf16 | 1075 | 1072 | 543 |
+
+A scan runs one segment of sub-group width at a time, so 32 lanes halve its steps: cumsum is 1.95x faster. Reductions gain 8%, and softmax reaches torch. Bandwidth-bound kernels are unchanged, apart from the bf16 add, which runs at bandwidth at 32 but 10% below it at 16. (Torch's row sum is not comparable: it converts the input to fp32 first.)
+
 ## 10. Risks & Open Questions
 
 | Risk | Impact | Mitigation |

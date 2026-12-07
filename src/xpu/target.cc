@@ -16,6 +16,7 @@
 
 #include <tvm/ffi/container/array.h>
 #include <tvm/ffi/container/map.h>
+#include <tvm/ffi/error.h>
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/target/target.h>
 #include <tvm/target/target_kind.h>
@@ -80,6 +81,16 @@ CanonicalizeXPUTarget(ffi::Map<ffi::String, ffi::Any> target) {
   // unless set explicitly.
   int64_t max_threads = target.at("max_threads_per_block").cast<int64_t>();
   SetIfUnset(&target, "max_num_threads", max_threads);
+  // Xe2 runs sub-groups of 16 or 32 work-items. DPAS and 2D block I/O need
+  // 16, so T.gemm uses FMA at 32.
+  if (auto it = target.find("thread_warp_size"); it != target.end()) {
+    int64_t size = (*it).second.cast<int64_t>();
+    if (size != 16 && size != 32) {
+      TVM_FFI_THROW(ValueError)
+          << "XPU thread_warp_size (the sub-group size) must be 16 or 32, got "
+          << size;
+    }
+  }
   return target;
 }
 
@@ -92,9 +103,8 @@ TVM_REGISTER_TARGET_KIND("xpu", kDLOneAPI)
     .add_attr_option<int64_t>("max_num_threads")
     .add_attr_option<int64_t>("max_threads_per_block")
     .add_attr_option<int64_t>("max_shared_memory_per_block")
-    // Not a hardware limit: every kernel is compiled with sub_group_size<16>
-    // (TL_XPU_KERNEL), which DPAS on Xe2 requires and the reduce/scan
-    // templates assume.
+    // The sub-group size kernels are compiled with (TL_XPU_KERNEL): 16, which
+    // DPAS and 2D block I/O on Xe2 require, or 32.
     .add_attr_option<int64_t>("thread_warp_size", refl::DefaultValue(16))
     // SYCL kernels return void.
     .add_attr_option<bool>("supports_kernel_status_return",
