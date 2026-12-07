@@ -728,6 +728,65 @@ def test_xpu_direct_output_copies():
     assert "void* Cs = " in src
 
 
+def _row_reads(case, M=256, N=256):
+    """Out = X + a row of Bias read from shared memory, as attention backward
+    reads lse; ``case`` picks a variant the pass must decline."""
+    BM = 64
+    BN = 512 if case == "large" else 64
+    bias_dtype = T.float16 if case == "cast" else T.float32
+
+    @T.prim_func
+    def main(
+        X: T.Tensor((M, N), T.float32),
+        Bias: T.Tensor((4, N), bias_dtype),
+        Out: T.Tensor((M, N), T.float32),
+    ):
+        with T.Kernel(T.ceildiv(N, BN), T.ceildiv(M, BM), threads=128) as (bx, by):
+            row = T.alloc_shared((BN,), T.float32)
+            acc = T.alloc_fragment((BM, BN), T.float32)
+            T.copy(X[by * BM, bx * BN], acc)
+            T.copy(Bias[1, bx * BN : (bx + 1) * BN], row)  # float16 -> float32 for cast
+            if case == "source_written":
+                Bias[0, bx] = 0
+            if case == "rewritten":
+                row[0] = 1
+            if case == "tile_read":
+                row_l = T.alloc_fragment((BN,), T.float32)
+                T.copy(row, row_l)
+                for i, j in T.Parallel(BM, BN):
+                    acc[i, j] += row_l[j]
+            else:
+                for i, j in T.Parallel(BM, BN):
+                    acc[i, j] += row[j]
+            T.copy(acc, Out[by * BM, bx * BN])
+
+    return main
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("case", ["plain", "cast"])
+def test_xpu_direct_global_reads(case):
+    # The row is read from global memory: no shared buffer, no barrier.
+    kernel = tilelang.compile(_row_reads(case), target="xpu")
+    src = kernel.get_kernel_source()
+    assert "group_local_memory" not in src and "group_barrier" not in src
+    x = torch.randn(256, 256, device="xpu")
+    bias = torch.randn(4, 256, device="xpu").to(torch.float16 if case == "cast" else torch.float32)
+    out = torch.empty_like(x)
+    kernel(x, bias, out)
+    torch.testing.assert_close(out, x + bias[1].float()[None, :])
+
+
+@pytest.mark.parametrize("case", ["large", "source_written", "rewritten", "tile_read", "partial_tile"])
+def test_xpu_direct_global_reads_declines(case):
+    # 2 KB is past the size limit; a write to the source or the buffer
+    # between the copy and the reads, a tile op reading the buffer, or a tile
+    # that may run past the tensor (the copy reads those columns as zero)
+    # keeps the copy.
+    func = _row_reads(case, N=200) if case == "partial_tile" else _row_reads(case)
+    assert "float* row = " in _lower_source(func)
+
+
 def _staged_epilogue(case):
     M = N = K = 256
     BM = BN = 64
@@ -748,9 +807,13 @@ def _staged_epilogue(case):
             Cs = T.alloc_shared((BM, BN), T.float32)
             T.gemm(A[by * BM : (by + 1) * BM, 0:K], B[0:K, bx * BN : (bx + 1) * BN], Cl, clear_accum=True)
             # Shared memory for more than staging: 256 B, or 8 KB beside the 16 KB staging buffer.
+            # Through a fragment, so the bias stays in shared memory
+            # (DirectGlobalReads would read element reads from global).
+            bias_l = T.alloc_fragment((BN,), T.float32)
             T.copy(Bias[bx, 0:bias_cols], bias)
+            T.copy(bias[0:BN], bias_l)
             for i, j in T.Parallel(BM, BN):
-                Cl[i, j] += bias[j]
+                Cl[i, j] += bias_l[j]
             T.copy(Cl, Cs)
             if case == "atomic_out":
                 T.atomic_add(C[by * BM : (by + 1) * BM, bx * BN : (bx + 1) * BN], Cs)

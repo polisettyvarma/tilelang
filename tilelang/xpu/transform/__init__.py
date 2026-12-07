@@ -15,6 +15,17 @@ def GemmGlobalOperands():
     return _ffi_api.GemmGlobalOperands()  # type: ignore
 
 
+def DirectGlobalReads():
+    """Read small shared copies of global rows from global memory directly.
+
+    Rewrites ``T.copy(global -> shared)`` of a row of at most 1 KB, whose
+    buffer is then only read element by element, into reads of the global
+    tensor, and drops the copy and its work-group barriers
+    (src/xpu/transform/direct_global_reads.cc lists the conditions).
+    """
+    return _ffi_api.DirectGlobalReads()  # type: ignore
+
+
 def DirectOutputCopies():
     """Store output fragments straight to global memory instead of through
     shared staging buffers, when those buffers are most of the kernel's

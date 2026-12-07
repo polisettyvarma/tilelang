@@ -54,6 +54,10 @@ def XPUPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     # copies it removes are not multi-buffered.
     if pass_ctx.config.get(PassConfigKey.TL_XPU_GEMM_GLOBAL_OPERANDS, True):
         mod = tilelang.xpu.transform.GemmGlobalOperands()(mod)
+    # Small rows copied to shared memory and read element by element (the
+    # attention backward's lse and Delta) are read from global memory
+    # instead, which saves the copy's work-group barriers.
+    mod = tilelang.xpu.transform.DirectGlobalReads()(mod)
     # A loop with continue/break cannot be software-pipelined: the exit would
     # be emitted in the epilogue after the loop and the backend rejects the
     # code, so strip its pipeline annotations first and lower it as a serial loop.
