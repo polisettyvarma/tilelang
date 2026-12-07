@@ -74,6 +74,8 @@ private:
   static bool IsNativeVector(DataType t);
   void PrintMinMax(const PrimExpr &a, const PrimExpr &b, DataType t,
                    const char *name, std::ostream &os);
+  /*! \brief Whether the loop variable indexes a register array. */
+  bool IndexesRegisterArray(const ForNode *loop) const;
 
   Target target_;
   int sub_group_size_{16};

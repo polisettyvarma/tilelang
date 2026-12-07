@@ -1082,6 +1082,44 @@ def test_xpu_causal_attention_small_spill():
     torch.testing.assert_close(kernel(q, k, v), ref, atol=2e-2, rtol=2e-2)
 
 
+def _loop_headers(src):
+    """Each loop header with whether `#pragma unroll` precedes it."""
+    lines = [line.strip() for line in src.splitlines() if line.strip()]
+    return [(line, prev == "#pragma unroll") for prev, line in zip(lines, lines[1:]) if line.startswith("for (")]
+
+
+def test_xpu_register_array_loops_unroll():
+    # An 8-wide vectorized loop over a float array becomes two float4
+    # iterations of a serial loop. Left rolled, it indexes the array
+    # dynamically and IGC moves the array to private memory (attention
+    # backward: 3 KB per thread, 2x slower).
+    N = 128
+
+    @T.prim_func
+    def main(X: T.Tensor((N, 8), T.float32), Y: T.Tensor((N, 8), T.float32)):
+        with T.Kernel(1, threads=N):
+            tx = T.get_thread_binding()
+            a = T.alloc_local((8,), T.float32)
+            for i in T.vectorized(8):
+                a[i] = X[tx, i]
+            for i in T.vectorized(8):
+                a[i] = T.exp2(a[i] * 0.5 - X[tx, i])
+            for i in T.vectorized(8):
+                Y[tx, i] = a[i]
+
+    headers = _loop_headers(_lower_source(main))
+    assert len(headers) == 3 and all(unrolled for _, unrolled in headers), headers
+
+
+def test_xpu_gemm_k_loops_stay_rolled():
+    # The Q @ K^T K loop (8 steps over D = 128) reads its operands from global
+    # memory into registers at fixed offsets, so it stays rolled: unrolled,
+    # such loops made attention backward slower.
+    src = _lower_source(_causal_attention(512, 128, 128, 32, 256), pass_configs={"tl.xpu_gemm_global_operands": True})
+    k_loops = [unrolled for line, unrolled in _loop_headers(src) if line.startswith("for (int ki") and "< 8;" in line]
+    assert k_loops and not any(k_loops)
+
+
 def test_xpu_subgroup_max_broadcast_only_with_barriers_in_loops():
     # IGC miscompiles sub-group max reductions in loops over shared-memory
     # tiles behind barriers; the workaround costs kernels without them.

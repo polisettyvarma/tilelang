@@ -1257,6 +1257,18 @@ No backend change tried here gave more than 4%.
 
 The examples are unchanged, so the split exists only as scratch kernels.
 
+*Register arrays in private memory (2026-12-07).* The fused kernel's ISA shows why its score GEMMs cost ten times their forward counterparts. IGC reported 3 KB of private memory per thread, 0 bytes of spill, and 393 scratch accesses. Forward attention has none. In the loop, each DPAS loaded its accumulator tile from scratch and stored it back. The arrays were `qkT`, `dsT` and `dq`: 48 floats per lane, 3 KB per 16-lane thread. Each element-wise statement over them is an 8-wide vectorized loop. `LegalizeVectorizedLoop` splits such a loop into two `float4` iterations of a serial loop (`for (int vec = 0; vec < 2; ++vec)`). LLVM left that loop rolled, with four `exp2` calls in its body, so the arrays were indexed dynamically and IGC could not keep them in registers.
+
+The XPU codegen now unrolls a serial loop of at most 8 iterations whose variable indexes a register array. The GEMM K loops index global or shared memory and stay rolled. Of 115 forward-attention and GEMM kernels (every layout, tile, dtype and operand path), only a softmax test kernel's source changed. Main backward kernel, 128x32, 256 threads, global operands, B1 H32 S4096 D128, fp16:
+
+| | non-causal | causal |
+| --- | --- | --- |
+| before | 61.1 ms (28% of SDPA) | 31.9 ms (59%) |
+| after | 41.5 ms (42%) | 21.4 ms (88%) |
+| SDPA backward | 17.3 ms | 18.9 ms |
+
+dQ, dK and dV still match float32 SDPA gradients to within 5e-4 relative.
+
 *Row statistics.* Each `[block_M]` fragment (row max, sum, scale) holds the same values in all 16 lanes of a sub-group. Two codegen changes let IGC keep them compactly, and with them 16 rows per sub-group stops spilling:
 - **Uniform reductions.** `tl::AllReduce` over exactly one sub-group now uses `sycl::reduce_over_group` for sum, max and min of 32- and 64-bit values, instead of a shuffle butterfly (`reduce.h`). IGC knows the group instruction's result is uniform and stores it as a scalar, 16 per register, instead of one copy per lane. Everything computed from such values stays uniform. With 8 rows per sub-group, the last 128 bytes of spill go, and attention goes from 38.7 to 41.3 TFLOPS. With 16 rows, the spill stayed.
 - **Element-wise stores into register arrays.** At 16 rows, the spill came entirely from the rescale `acc_o *= scores_scale`: without it, nothing spilled. Writing its `float4` results as four scalar stores removed the spill: 256x32 with 256 threads went from 20.7 to 42.5 TFLOPS. Through a vector pointer, IGC has to keep the 128-element accumulator in a memory-like layout. The XPU codegen now stores vectors into 32-bit register arrays element by element. 16-bit arrays keep vector stores: for the fp16 P operand, element-wise stores cost 10%. Vector loads made no difference either way.

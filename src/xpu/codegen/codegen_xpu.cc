@@ -1024,8 +1024,53 @@ void CodeGenTileLangXPU::VisitStmt_(const AttrStmtNode *op) {
   CodeGenC::VisitStmt_(op);
 }
 
+// Whether the variable of `loop` indexes a register array (a "local"
+// allocation) in its body. IGC keeps such an array in registers only if the
+// loop is unrolled, and LLVM leaves a short loop rolled when its body is
+// large. LegalizeVectorizedLoop leaves such loops: an 8-wide vectorized loop
+// becomes two float4 iterations of a serial loop. In attention backward
+// this put three accumulators in 3 KB of private memory per thread and
+// doubled the kernel's time.
+bool CodeGenTileLangXPU::IndexesRegisterArray(const ForNode *loop) const {
+  const VarNode *var = loop->loop_var.get();
+  auto is_register_array = [&](const Buffer &buf) {
+    auto it = alloc_storage_scope_.find(buf->data.get());
+    return it != alloc_storage_scope_.end() &&
+           (it->second == "local" || it->second.rfind("local.", 0) == 0);
+  };
+  auto uses_var = [&](const ffi::Array<PrimExpr> &indices) {
+    for (const PrimExpr &index : indices) {
+      if (UsesVar(index, [var](const VarNode *v) { return v == var; })) {
+        return true;
+      }
+    }
+    return false;
+  };
+  bool found = false;
+  PostOrderVisit(loop->body, [&](const ffi::ObjectRef &node) {
+    if (found) {
+      return;
+    }
+    if (const auto *load = node.as<BufferLoadNode>()) {
+      found = is_register_array(load->buffer) && uses_var(load->indices);
+    } else if (const auto *store = node.as<BufferStoreNode>()) {
+      found = is_register_array(store->buffer) && uses_var(store->indices);
+    }
+  });
+  return found;
+}
+
 void CodeGenTileLangXPU::VisitStmt_(const ForNode *op) {
-  if (op->kind == ForKind::kUnrolled) {
+  // Short serial loops over register arrays are unrolled; longer ones are
+  // left to the compiler to bound code size. Other loops, such as the K loops
+  // of DPAS GEMMs (which index global or shared memory), stay rolled:
+  // unrolled, they made attention backward slower.
+  constexpr int64_t kMaxRegisterLoopExtent = 8;
+  const auto *extent = op->extent.as<IntImmNode>();
+  const bool unroll_register_loop =
+      op->kind == ForKind::kSerial && extent != nullptr &&
+      extent->value <= kMaxRegisterLoopExtent && IndexesRegisterArray(op);
+  if (op->kind == ForKind::kUnrolled || unroll_register_loop) {
     PrintIndent();
     stream << "#pragma unroll\n";
   }
