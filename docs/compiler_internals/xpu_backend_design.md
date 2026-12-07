@@ -1533,6 +1533,21 @@ The rule, the default when `tl.xpu_dpas_software_pipeline` is unset (True or Fal
 
 Errors against the fp32 reference are unchanged. bf16 causal bhsd, the one case that lost with direct output copies, now gains 15%.
 
+**The rule counts the whole loop (2026-12-07).** Per GEMM, the 4096³ GEMM at 128x128x32/128, the tile of `examples/gemm`, has 64 KB per core, like attention at 64x64/128. Forced on, though, it gains, while attention loses. Its L1 hit rate is 73% against 88% at 256x128/256 (four work-groups per core that share no tiles), and pipelining raises it to 79%. Attention has two GEMMs in the loop, on separate K and V tiles, and the rule saw only one of them. The pass `GemmLoopFootprint` (`src/xpu/transform/gemm_loop_footprint.cc`), run just before LowerTileOp, now sums for each serial loop the loop-varying global tiles of all its GEMMs, each buffer once (the backward's dO and Q tiles feed two GEMMs each), and annotates the GEMMs with the sum (`xpu_loop_streamed_bytes`). The limit becomes "at most 64 KB". 4096³, same run, forced off → forced on, ms (percent of torch):
+
+| tile (KB per core) | fp16 B | fp16 Bᵀ | bf16 B | bf16 Bᵀ |
+| --- | --- | --- | --- | --- |
+| 128x128x32/128 (64) | 2.35 → 1.92 (63 → 77%) | 2.68 → 1.71 (56 → 88%) | 2.34 → 1.94 | 2.66 → 1.66 |
+| 256x128x32/256 (48) | +2% | +14% | +2% | +14% |
+| 128x256x32/256 (48) | +4% | +45% | +8% | +46% |
+| 64x128x32/128 (48) | −4% | +35% | −6% | +37% |
+| 128x64x32/128 (48) | 0% | −1% | 0% | −2% |
+| 128x128x64/128 (128) | −24% | −3% | −24% | −3% |
+| 256x128x64/256 (96) | −29% | +1% | −29% | +3% |
+| 256x256x32/256 (64) | −25% | −5% | −26% | −5% |
+
+Under the new rule, attention at 64x64/128 and 128x128/256 sums to 128 KB (K and V) and stays unpipelined; at 128x64/256 it sums to 64 KB and 128x32/256 to 32 KB, both pipelined as before. The backward kernels sum to 64 KB and stay pipelined. Their sources, and the forward attention examples' sources, are unchanged. The 128x128x32/128 GEMM changes side, and so does 256x256x32/256, which loses but already spills and runs at 10% of torch. At the examples' own sizes, 128x128x32/128 gains 2–3% (1024³: 91 → 93% of torch in fp16, 95 → 97% in bf16; 2048³: 88 → 90%, 88 → 91%).
+
 **Where the non-causal backward time goes (2026-12-07).** Per-kernel counters on the bhsd backward kernel (64x32/128, fp16 / bf16, unitrace `-q`), with one part removed at a time in the source. The base runs at 25.1 / 25.2 ms. Without the dQ atomics it takes 18.0 / 17.8 ms; IGC then drops the dQ GEMM too, and the dQ GEMM alone costs about 1.4 ms. The atomics are 235M of the kernel's 522M sends, and without them the L1 hit rate goes from 80% to 89%. The rest of the kernel, four GEMMs and the softmax gradient, takes about as long as SDPA's whole backward (17.2 ms). So the gap to SDPA is mostly the cost of accumulating dQ with atomics. Each call adds 64 times into the 64 MB fp32 dQ, about 4.2 GB of atomic traffic. Two backend-side ways to cheapen the atomics did not help:
 - *One cache line per atomic.* The example's dQ layout (built for an 8x8 MMA fragment) makes each 16-lane atomic touch four lines with 16 bytes each. Regrouping the values with sub-group shuffles, so that each atomic writes one line, is correct but makes the kernel 1.8x slower. With line-contiguous addresses and no shuffles (wrong values, timing only), it is still 5% slower than the base. Lines per message are not the cost.
 - *Less contention.* Starting each work-group's loop at a different query block, so that the 64 work-groups of a head do not add into the same rows at once: fp16 −1.5%, bf16 +19% (IGC spills more).

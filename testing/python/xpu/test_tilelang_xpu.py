@@ -921,14 +921,66 @@ def test_xpu_gemm_software_pipeline_source():
     [
         # 2 work-groups per Xe core x (16 + 8) KB of A and B tiles: 48 KB.
         (256, 128, 32, 256, True),
+        # 4 work-groups per core x (8 + 8) KB: 64 KB, at the limit.
+        (128, 128, 32, 128, True),
         # 4 work-groups per core x (16 + 16) KB: 128 KB, past the L1 rule.
         (128, 128, 64, 128, False),
     ],
 )
 def test_xpu_gemm_software_pipeline_default(BM, BN, BK, threads, pipelined):
-    # Unset, the option pipelines a GEMM when its loop-varying tiles take
-    # less than 64 KB of L1 per Xe core; set, it forces the choice.
+    # Unset, the option pipelines a GEMM when its loop's loop-varying tiles
+    # take at most 64 KB of L1 per Xe core; set, it forces the choice.
     func = _gemm(1024, 1024, 1024, BM, BN, BK, T.float16, threads=threads)
+    default, off, on = (_lower_source(func, cfg) for cfg in (None, {"tl.xpu_dpas_software_pipeline": False}, SOFTWARE_PIPELINE))
+    assert off != on
+    assert default == (on if pipelined else off)
+
+
+def _two_gemms(M, N, K, BM, BN, BK, threads):
+    """C1 = A @ B1 and C2 = A @ B2, both GEMMs in one K loop."""
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, K), T.float16),
+        B1: T.Tensor((K, N), T.float16),
+        B2: T.Tensor((K, N), T.float16),
+        C1: T.Tensor((M, N), T.float32),
+        C2: T.Tensor((M, N), T.float32),
+    ):
+        with T.Kernel(T.ceildiv(N, BN), T.ceildiv(M, BM), threads=threads) as (bx, by):
+            As = T.alloc_shared((BM, BK), T.float16)
+            B1s = T.alloc_shared((BK, BN), T.float16)
+            B2s = T.alloc_shared((BK, BN), T.float16)
+            C1l = T.alloc_fragment((BM, BN), T.float32)
+            C2l = T.alloc_fragment((BM, BN), T.float32)
+            T.clear(C1l)
+            T.clear(C2l)
+            for k in T.Pipelined(T.ceildiv(K, BK), num_stages=1):
+                T.copy(A[by * BM, k * BK], As)
+                T.copy(B1[k * BK, bx * BN], B1s)
+                T.copy(B2[k * BK, bx * BN], B2s)
+                T.gemm(As, B1s, C1l)
+                T.gemm(As, B2s, C2l)
+            T.copy(C1l, C1[by * BM, bx * BN])
+            T.copy(C2l, C2[by * BM, bx * BN])
+
+    return main
+
+
+@pytest.mark.parametrize(
+    "BM, BN, BK, threads, pipelined",
+    [
+        # 4 work-groups per core x (8 + 8 + 8) KB of A, B1 and B2 tiles:
+        # 96 KB, though each GEMM alone has 64 KB.
+        (64, 64, 64, 128, False),
+        # 2 work-groups per core x (16 + 4 + 4) KB, A counted once: 48 KB
+        # (80 KB if each GEMM counted A).
+        (256, 64, 32, 256, True),
+    ],
+)
+def test_xpu_gemm_software_pipeline_loop_footprint(BM, BN, BK, threads, pipelined):
+    # The rule sums the tiles of all GEMMs in the loop, each buffer once.
+    func = _two_gemms(1024, 1024, 1024, BM, BN, BK, threads)
     default, off, on = (_lower_source(func, cfg) for cfg in (None, {"tl.xpu_dpas_software_pipeline": False}, SOFTWARE_PIPELINE))
     assert off != on
     assert default == (on if pipelined else off)

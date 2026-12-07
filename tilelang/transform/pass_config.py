@@ -296,12 +296,14 @@ class PassConfigKey(str, Enum):
     When on, each GEMM's K-step loop is unrolled and loads step ki + 1 into a
     second set of staging registers before step ki's DPAS, so the loads
     overlap the multiplies. True or False forces the choice. Unset (the
-    default), a GEMM is pipelined when its loop-varying global operand tiles
-    take less than 64 KB per Xe core (tile bytes times work-groups per core):
-    the loads issued early need L1 room. On BMG this speeds up 4096^3 GEMMs
-    (+3%, +14% with B transposed) and the attention backward examples (1-15%)
-    and leaves forward attention at 64x64 and 128x128 tiles, which it slows
-    down by up to 36%, unpipelined. See
+    default), a GEMM is pipelined when the loop-varying global operand tiles
+    of all GEMMs in its loop, each buffer once, take at most 64 KB per Xe
+    core (tile bytes times work-groups per core): the loads issued early need
+    L1 room. On BMG this speeds up 4096^3 GEMMs (+21% at 128x128x32/128, +57%
+    with B transposed; +2% and +14% at 256x128/256) and the attention backward
+    examples (1-15%), and leaves forward attention at 64x64 and 128x128 tiles
+    (128 KB of K and V tiles), which it slows down by up to 36%, unpipelined.
+    See
     docs/compiler_internals/xpu_backend_design.md.
     """
 

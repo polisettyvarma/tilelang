@@ -25,12 +25,14 @@ DEFAULT_PREFETCH_DISTANCE = 1
 
 
 # Software pipelining a GEMM's K steps pays only while the L1 has room for
-# its loads issued early: below this many bytes per Xe core of loop-varying
-# global operand tiles (_streamed_l1_bytes). Measured on BMG, fp16 and bf16:
-# 4096^3 GEMMs at 256x128/256 (48 KB, +3%, +14% with B transposed), the
-# attention backward kernel (32 KB per GEMM, 2-4%) and forward attention at
-# 128x64/256 (32 KB, up to +23% causal) gain; forward attention at 64x64/128
-# and 128x128/256 (64 KB) loses 3-36%. See
+# the loads issued early: up to this many bytes per Xe core of loop-varying
+# global operand tiles, summed over the GEMMs of the loop (_streamed_l1_bytes,
+# GemmLoopFootprint). Measured on BMG, fp16 and bf16: 4096^3 GEMMs at
+# 128x128x32/128 (64 KB, +21%, +57% with B transposed) and 256x128/256
+# (48 KB, +2%, +14%), the attention backward kernel (64 KB, 2-4%) and forward
+# attention at 128x64/256 (64 KB, up to +23% causal) gain; forward attention
+# at 64x64/128 and 128x128/256 (K and V tiles, 128 KB) and GEMMs with 64-deep
+# K tiles (96-128 KB) lose up to 36%. See
 # docs/compiler_internals/xpu_backend_design.md.
 PIPELINE_L1_BYTES = 64 * 1024
 
@@ -44,17 +46,22 @@ def _uses_var(expr, var) -> bool:
     return bool(used)
 
 
-def _streamed_l1_bytes(regions, loop_var, threads, grf_mode) -> int:
-    """Bytes per Xe core of the GEMM's global operand tiles that change with
-    the enclosing loop (all of them outside a loop): one work-group's tiles
-    times the work-groups per core. "auto" GRF mode counts as 256 registers,
-    which IGC picks for kernels of this size. Unknown sizes count as large.
+def _streamed_l1_bytes(regions, loop_var, threads, grf_mode, loop_bytes=None) -> int:
+    """Bytes per Xe core of global operand tiles that change with the
+    enclosing loop (all of them outside a loop): one work-group's tiles times
+    the work-groups per core. `loop_bytes` is the work-group's sum over all
+    GEMMs of the loop (GemmLoopFootprint; -1 if unknown); without it, this
+    GEMM's `regions` count. "auto" GRF mode counts as 256 registers, which
+    IGC picks for kernels of this size. Unknown sizes count as too large.
     """
+    too_large = PIPELINE_L1_BYTES + 1
     threads = threads.value if isinstance(threads, tirx.IntImm) else None
     per_core = _THREADS_PER_CORE.get(grf_mode, 32)
     if threads is None or threads % 16:
-        return PIPELINE_L1_BYTES
+        return too_large
     groups = max(1, per_core // (threads // 16))
+    if loop_bytes is not None:
+        return too_large if loop_bytes < 0 else loop_bytes * groups
     total = 0
     for region in regions:
         if region.buffer.scope() != "global":
@@ -64,7 +71,7 @@ def _streamed_l1_bytes(regions, loop_var, threads, grf_mode) -> int:
         size = tvm.DataType(region.buffer.dtype).bits // 8
         for r in region.region:
             if not isinstance(r.extent, tirx.IntImm):
-                return PIPELINE_L1_BYTES
+                return too_large
             size *= r.extent.value
         total += size
     return total * groups
@@ -212,7 +219,9 @@ class GemmXPUDpas(GemmBase):
             setting = False
         if setting is None:
             grf_mode = str(config.get(PassConfigKey.TL_XPU_GRF_MODE, "auto"))
-            setting = _streamed_l1_bytes((A_region, B_region), loop_var, thread_bounds.extent, grf_mode) < PIPELINE_L1_BYTES
+            loop_bytes = annotations.get("xpu_loop_streamed_bytes", None)
+            loop_bytes = None if loop_bytes is None else int(loop_bytes)
+            setting = _streamed_l1_bytes((A_region, B_region), loop_var, thread_bounds.extent, grf_mode, loop_bytes) <= PIPELINE_L1_BYTES
         pipelined = bool(setting) and not (a_in_regs or b_in_regs) and k_steps > 1
         stages = 2 if pipelined else 1
 

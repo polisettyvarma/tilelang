@@ -26,6 +26,17 @@ def DirectGlobalReads():
     return _ffi_api.DirectGlobalReads()  # type: ignore
 
 
+def GemmLoopFootprint():
+    """Annotate each GEMM with the global operand bytes its loop streams.
+
+    Sums, per serial loop, the global operand tiles of all its GEMMs that
+    change with the loop variable (each buffer once) and stores the sum as
+    the GEMMs' ``xpu_loop_streamed_bytes`` annotation, which the DPAS
+    software pipelining rule reads (src/xpu/transform/gemm_loop_footprint.cc).
+    """
+    return _ffi_api.GemmLoopFootprint()  # type: ignore
+
+
 def DirectOutputCopies():
     """Store output fragments straight to global memory instead of through
     shared staging buffers, when those buffers are most of the kernel's

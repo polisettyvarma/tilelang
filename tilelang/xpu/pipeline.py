@@ -77,6 +77,10 @@ def XPUPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.transform.LayoutInference()(mod)
     mod = tilelang.transform.ReducerPlanAndMaterialize()(mod)
     LayoutVisual(mod)
+    # Sum the global tiles each loop's GEMMs stream, for the software
+    # pipelining rule in GemmDPAS; on the final loops, which LowerTileOp
+    # pairs each GEMM with.
+    mod = tilelang.xpu.transform.GemmLoopFootprint()(mod)
     mod = tilelang.transform.LowerTileOp()(mod)
     mod = tilelang.transform.VerifyReducerConsumed()(mod)
 
