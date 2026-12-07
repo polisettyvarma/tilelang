@@ -1371,7 +1371,7 @@ Measured at 4096³, warmed, in one process. Unstaged is the same build with the 
 
 bf16 first ran at 30.7 staged. `bfloat16xN` is an aggregate, and IGC put register arrays copied through it in 1.5 KB of private memory. A bf16 vector moved unchanged between buffers is now printed as a `ushortN` copy.
 
-Shared-path flash attention (bhsd, B1 H32 S4096 D128, fast math) gains 7–20% at 2 stages: 128x64/256 non-causal goes from 14.6 to 17.5 TFLOPS, 256x32/512 from 24.8 to 28.5, and causal 128x64/256 from 12.4 to 13.6. One stage is still faster at 128x64 (20.4) and 64x64, so example defaults are unchanged.
+Shared-path flash attention (bhsd, B1 H32 S4096 D128, fast math) gains 7–20% at 2 stages: 128x64/256 non-causal goes from 14.6 to 17.5 TFLOPS, 256x32/512 from 24.8 to 28.5, and causal 128x64/256 from 12.4 to 13.6. One stage is still faster at 128x64 (20.4) and 64x64, so example defaults are unchanged; the reason is occupancy (below).
 
 *An IGC problem in attention with shared operands.* A first version also proved loop-carried and read-after-write pairs disjoint. That removed the barrier at the top of the K/V loop in shared-path causal attention at 128x32/256 and 256x32/512, and results became NaN or varied from run to run, although every SLM access between the surrounding barriers is disjoint. ThreadSync therefore keeps those pairs conservative. The cause turned out not to be the barrier or spilling: see the next paragraph.
 
@@ -1389,6 +1389,19 @@ Broadcasting the reduction's result from lane 0 (`sycl::group_broadcast`) avoids
 | fp16 causal shared, 128x32/256, 2 stages | 28.0 (NaN) | 24.7 | 43.8 |
 
 bf16 matches fp16 within 0.2. The broadcast only costs the shared 32-column tiles, which were the incorrect ones.
+
+**Why one stage beats two in shared-path attention (2026-12-07).** A Xe core has 128 KB of SLM, so a work-group with more than 64 KB of it runs alone on its core. A second stage doubles the K and V tiles. Warmed medians, bhsd fp16, B1 H32 S4096 D128, fast math, non-causal, TFLOPS:
+
+| tile | SLM, 1 → 2 stages | 1 stage | 2 stages |
+| --- | --- | --- | --- |
+| 128x64/256 | 64 → 96 KB | 20.4 | 17.5 |
+| 64x64/128 | 48 → 80 KB | 13.0 | 7.1 |
+| 128x32/256 | 48 → 64 KB | 20.2 | 25.7 |
+| 256x32/512 | 80 → 96 KB | 21.6 | 25.4 |
+
+Two stages win exactly where the work-groups per core stay the same. Padding a kernel's SLM allocation and changing nothing else shows the cost: 128x64 at 1 stage drops from 20.4 to 13.2 at 65 KB, 64x64 from 13.1 to 6.1, and 128x32 at 2 stages from 25.7 to 16.2. At equal occupancy the second stage still pays: 128x64 at 2 stages (96 KB, 17.5) beats 1 stage padded to 96 KB (13.2). Spills are not the limit: 128x64 and 64x64 at 1 stage spill 14 KB at 256 registers, more than at 2 stages (1.2 and 4 KB), and are still faster.
+
+Getting the overlap without the SLM would mean loading the next K/V tile into registers and storing it to the single stage behind an extra barrier after the GEMM. That is a variant of StagePipelinedCopies for one-stage loops. It is not done: the global-operand path (`tl.xpu_gemm_global_operands`) needs no SLM for Q, K or V and runs these tiles at 38–52 TFLOPS. With shared operands, choose tiles whose stages fit in 64 KB, such as 128x32/256 at 2 stages.
 
 **Later in Phase 3:** the flash-attention items above (causal block_M = 64, backward).
 
