@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import warnings
+
 from tilelang.backend.device_codegen import DeviceCodegen
 from tilelang.backend.host_codegen import STANDARD_HOST_CODEGENS
 from tilelang.backend.module import BackendModule, register_backend
@@ -12,6 +14,24 @@ from tilelang.transform import PassConfigKey
 
 from . import codegen, execution_backend, pipeline
 from .target import XPU_KIND, target_get_arch
+
+
+# nvcc spellings that icpx rejects. A kernel written for CUDA may carry them, so
+# they are dropped here, as on HIP, instead of failing the XPU build.
+_NVCC_ONLY_FLAGS = frozenset({"--use_fast_math", "-use_fast_math", "--extra-device-vectorization", "-extra-device-vectorization"})
+
+
+def xpu_compile_flags(flags) -> list[str]:
+    """Turn compile_flags / tl.device_compile_flags into icpx arguments.
+
+    Each entry is split like a shell. Flags that only nvcc understands are
+    dropped with a warning.
+    """
+    tokens = icpx.normalize_options(flags)
+    dropped = [token for token in tokens if token in _NVCC_ONLY_FLAGS]
+    if dropped:
+        warnings.warn(f"icpx does not accept the nvcc flag(s) {dropped}; ignored on XPU", stacklevel=2)
+    return [token for token in tokens if token not in _NVCC_ONLY_FLAGS]
 
 
 def tilelang_callback_xpu_compile(code, target, pass_config=None, max_threads_per_block=-1):
@@ -27,7 +47,7 @@ def tilelang_callback_xpu_compile(code, target, pass_config=None, max_threads_pe
     spirv = icpx.compile_sycl_to_spirv(
         code,
         include_dirs=[TILELANG_TEMPLATE_PATH],
-        options=icpx.normalize_options(cfg.get(PassConfigKey.TL_DEVICE_COMPILE_FLAGS)),
+        options=xpu_compile_flags(cfg.get(PassConfigKey.TL_DEVICE_COMPILE_FLAGS)),
     )
     arch = target_get_arch(target)
     if not arch:

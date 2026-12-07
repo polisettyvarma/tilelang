@@ -420,6 +420,7 @@ void CodeGenTileLangXPU::EmitPreamble_(std::ostream &os) const {
   os << "#include <tl_templates/xpu/dpas.h>\n";
   os << "#include <tl_templates/xpu/block_io.h>\n";
   os << "#include <tl_templates/xpu/threadblock_swizzle.h>\n";
+  os << "#include <tl_templates/xpu/debug.h>\n";
   os << "\n";
 }
 

@@ -1,5 +1,6 @@
 """Intel XPU backend: hardware-free registration/codegen checks and on-device numerics."""
 
+import ctypes
 import os
 import re
 import struct
@@ -151,6 +152,7 @@ def test_xpu_source_codegen():
     src = _lower_source(_softmax())
     assert "TL_XPU_KERNEL(16) void main_kernel(" in src
     assert "#include <tl_templates/xpu/common.h>" in src
+    assert "#include <tl_templates/xpu/debug.h>" in src
     assert "tl::AllReduce<tl::MaxOp" in src
     assert "__tl_item.get_group(2)" in src and "__tl_item.get_local_id(2)" in src
     # Math lowers to the SPIR-V built-in wrappers, never C library names.
@@ -497,6 +499,48 @@ def test_xpu_vector_add():
     kernel = tilelang.compile(_vadd(N), target="xpu", out_idx=[2])
     a = torch.randn(N, device="xpu")
     b = torch.randn(N, device="xpu")
+    torch.testing.assert_close(kernel(a, b), a + b)
+
+
+def _debug_print(dtype):
+    import tilelang.language as TL  # T.print comes from the default facade.
+
+    @T.prim_func
+    def main(A: T.Tensor((4,), dtype)):
+        with T.Kernel(2, threads=16) as bx:
+            S = T.alloc_shared((4,), dtype)
+            T.copy(A, S)
+            TL.print(S)
+            if T.get_thread_binding() == 0:
+                TL.print(bx, msg="bx")
+                TL.print(msg="hello")
+
+    return main
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("dtype,name", [(T.float16, "half_t"), (T.bfloat16, "bfloat16_t"), (T.int32, "int")])
+def test_xpu_debug_print(capfd, dtype, name):
+    kernel = tilelang.compile(_debug_print(dtype), target="xpu")
+    kernel(torch.tensor([0, 1, 2, 3], dtype=getattr(torch, str(dtype)), device="xpu"))
+    # The driver prints at a stream (or event) synchronize, not at the
+    # device-wide torch.xpu.synchronize(), and through C stdio, so flush it.
+    torch.xpu.current_stream().synchronize()
+    ctypes.CDLL(None).fflush(None)
+    out = capfd.readouterr().out
+    value = "3" if dtype == T.int32 else "3.000000"
+    for bx in range(2):
+        assert f"msg='buffer<S, {dtype}>' BlockIdx=({bx}, 0, 0), ThreadIdx=(0, 0, 0): buffer=S, index=3, dtype={name} value={value}" in out
+        assert f"msg='bx' BlockIdx=({bx}, 0, 0), ThreadIdx=(0, 0, 0): dtype=int value={bx}" in out
+        assert f"msg='hello' BlockIdx=({bx}, 0, 0), ThreadIdx=(0, 0, 0)" in out
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_drops_nvcc_only_compile_flags():
+    with pytest.warns(UserWarning, match="--use_fast_math"):
+        kernel = tilelang.compile(_vadd(1024), target="xpu", out_idx=[2], compile_flags=["--use_fast_math"])
+    a = torch.randn(1024, device="xpu")
+    b = torch.randn(1024, device="xpu")
     torch.testing.assert_close(kernel(a, b), a + b)
 
 
