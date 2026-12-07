@@ -63,6 +63,7 @@ def _gemm(
     b_regs=False,
     accum=T.float32,
     staged_out=False,
+    policy=T.GemmWarpPolicy.Square,
 ):
     """C = A @ B; ``a_regs``/``b_regs`` keep that operand in registers instead of shared memory,
     ``staged_out`` stores C through a shared buffer."""
@@ -85,7 +86,7 @@ def _gemm(
                     T.copy(B[bx * BN, k * BK], Bs)
                 else:
                     T.copy(B[k * BK, bx * BN], Bs)
-                T.gemm(As, Bs, Cl, transpose_A=trans_A, transpose_B=trans_B)
+                T.gemm(As, Bs, Cl, transpose_A=trans_A, transpose_B=trans_B, policy=policy)
             if staged_out:
                 Cs = T.alloc_shared((BM, BN), accum)
                 T.copy(Cl, Cs)
@@ -984,6 +985,41 @@ def test_xpu_gemm_software_pipeline_loop_footprint(BM, BN, BK, threads, pipeline
     default, off, on = (_lower_source(func, cfg) for cfg in (None, {"tl.xpu_dpas_software_pipeline": False}, SOFTWARE_PIPELINE))
     assert off != on
     assert default == (on if pipelined else off)
+
+
+@pytest.mark.parametrize(
+    "BM, BN, threads, trans_B, full_rows",
+    [
+        # Tall tile, row-major B, 4 work-groups per Xe core: whole rows.
+        (128, 128, 128, False, True),
+        (128, 64, 128, False, True),
+        # B transposed, a short tile, or 2 work-groups per core: Square.
+        (128, 128, 128, True, False),
+        (64, 128, 128, False, False),
+        (256, 128, 256, False, False),
+    ],
+)
+def test_xpu_gemm_square_split(BM, BN, threads, trans_B, full_rows):
+    # With the Square policy, a tall tile on a row-major B gives each
+    # sub-group whole rows of the tile when 4 or more work-groups share a core.
+    def source(policy):
+        return _lower_source(_gemm(1024, 1024, 1024, BM, BN, 32, T.float16, threads=threads, trans_B=trans_B, policy=policy))
+
+    square, full_row = source(T.GemmWarpPolicy.Square), source(T.GemmWarpPolicy.FullRow)
+    assert (square == full_row) == full_rows
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("dtype", [T.float16, T.bfloat16])
+def test_xpu_gemm_square_split_device(dtype):
+    M = N = K = 512
+    kernel = tilelang.compile(_gemm(M, N, K, 128, 128, 32, dtype, threads=128), target="xpu")
+    tdt = getattr(torch, str(dtype).split(".")[-1])
+    a = torch.randn(M, K, device="xpu", dtype=tdt)
+    b = torch.randn(K, N, device="xpu", dtype=tdt)
+    c = torch.empty(M, N, device="xpu", dtype=torch.float32)
+    kernel(a, b, c)
+    torch.testing.assert_close(c, a.float() @ b.float(), atol=1e-2, rtol=1e-2)
 
 
 def _block_loops(N, trips):

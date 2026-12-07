@@ -1598,6 +1598,17 @@ Errors against the fp32 reference are unchanged. Stall sampling (`unitrace --sta
 
 At 128x64/256 (not an example tile) it is +8-9%.
 
+**Sub-group split for row-major B (2026-12-07).** At `examples/gemm`'s tile, 128x128x32/128, the GEMM with B row-major ran at 77-79% of torch (4096³), against 87-88% with B transposed. The Square policy splits the 8 sub-groups 2x4, so each owns 64x32 of the tile. That split is the best or tied in every measured case with B transposed, and with B row-major when 2 work-groups share an Xe core (256x128/256, 128x256/256: 90-96%). With B row-major and 4 or more work-groups per core, giving each sub-group whole rows of the tile (8x1, 16x128 each) is faster on tall tiles; it is slower on 64-row tiles, and with B transposed (53-54% at 128x128). The DPAS order within a sub-group (A or B tiles outer) and splitting the B VNNI load into one-block loads (11-35% slower) did not help, and neither did a larger prefetch distance. `GemmXPUDpas._warp_partition` (`tilelang/xpu/op/gemm/gemm_dpas.py`) now uses whole rows for the Square policy when B is a row-major global operand, the tile has at least 128 rows and is no wider than tall, and 4 or more work-groups share a core. FullRow, FullCol, B transposed, B in shared memory or registers, and other tiles keep the policy's split; so do all attention example kernels (their sources are unchanged). The split code shared with other targets is not changed. B row-major, same run, ms (percent of torch), before → after:
+
+| GEMM | fp16 | bf16 |
+| --- | --- | --- |
+| 4096³ 128x128x32/128 | 1.88 → 1.72 (79 → 87%) | 1.99 → 1.65 (77 → 93%) |
+| 4096³ 128x64x32/64 | 2.62 → 2.30 (57 → 65%) | 2.62 → 2.41 (59 → 64%) |
+| 4096³ 128x64x32/128 | 2.46 → 2.37 (60 → 63%) | 2.46 → 2.38 (62 → 65%) |
+| 4096³ 128x128x64/128 | 2.17 → 2.17 (68 → 69%) | 2.13 → 2.14 (72 → 72%) |
+| 2048³ 128x128x32/128 | 0.238 → 0.239 (90%) | 0.235 → 0.235 (91%) |
+| 1024³ 128x128x32/128 | 0.032 → 0.033 (94 → 93%) | 0.032 → 0.032 (97%) |
+
 ## 10. Risks & Open Questions
 
 | Risk | Impact | Mitigation |

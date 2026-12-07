@@ -102,8 +102,32 @@ class GemmXPUDpas(GemmBase):
     only for those combinations; anything else uses ``xpu.fma``.
     """
 
-    def _make_emitter(self, target: Target, thread_nums: int, thread_var=None) -> DpasIntrinEmitter:
+    def _warp_partition(self, target: Target, thread_nums: int) -> tuple[int, int]:
+        """Sub-groups along M and N. The policy's split, except for the
+        Square policy on a row-major global B in a tall tile (at least 128
+        rows, no wider than tall) with 4 or more work-groups per Xe core:
+        there each sub-group takes whole rows of the tile, so that all of
+        them read the same B rows. Measured on BMG, 4096^3, fp16 / bf16:
+        128x128x32/128 77 -> 85% / 78 -> 93% of torch, 128x64x32/64 +7
+        points, 128x64x32/128 +2-3, 128x128x64/128 +0-1; with fewer
+        work-groups per core, shorter tiles or B transposed, the Square split
+        is as fast or faster. See docs/compiler_internals/xpu_backend_design.md.
+        """
         m_warp, n_warp = self.policy.compute_warp_partition(self.M, self.N, thread_nums, target, GEMM_INST_XPU_DPAS)
+        policy = getattr(self.policy, "policy_type", None)
+        threads = int(thread_nums)
+        warps = m_warp * n_warp
+        if policy != 0 or self.trans_B or self.B.scope() != "global" or threads % 16 or warps != threads // 16:
+            return m_warp, n_warp
+        config = tvm.transform.PassContext.current().config
+        per_core = _THREADS_PER_CORE.get(str(config.get(PassConfigKey.TL_XPU_GRF_MODE, "auto")), 32)
+        tall = self.M >= 128 and self.M >= self.N and self.M % (warps * 8) == 0
+        if tall and per_core // warps >= 4:
+            return warps, 1
+        return m_warp, n_warp
+
+    def _make_emitter(self, target: Target, thread_nums: int, thread_var=None) -> DpasIntrinEmitter:
+        m_warp, n_warp = self._warp_partition(target, thread_nums)
         return DpasIntrinEmitter(
             a_dtype=self.a_dtype,
             b_dtype=self.b_dtype,
