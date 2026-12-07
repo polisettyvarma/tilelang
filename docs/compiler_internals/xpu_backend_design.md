@@ -1227,29 +1227,53 @@ With 64-column K/V tiles, 16 rows per sub-group still spills 11 KB, which looks 
 **Carver and tile tuning.** `tilelang/carver/arch/xpu.py` models the device for the roller: sub-group size 16, SLM and Xe-core count from the target and the local device (bmg defaults: 128 KB, 20 cores, 18 MB L2), and the 8x16 DPAS output tile. `get_arch` returns it for the `xpu` kind, and `auto_infer_current_arch` falls back to it when `torch.xpu` is available. Matmul analysis tensorizes for XPU when the dtypes have a DPAS form (fp16 and bf16 into fp32 or themselves, int8 into int32); other dtypes get SIMT hints. Hints compile and run as written, with `threads = (block_M / warp_M) * (block_N / warp_N) * arch.warp_size`. The examples' `* 32` is CUDA's warp size.
 
 The CUDA-tuned ranking does badly on XPU. Its best hint for fp16 4096³ ran at 53 TFLOPS, and every hint used 8 sub-groups. Its 128x256 tile ran at 5.5, because each sub-group held 64x64 fp32 accumulators (4096) and spilled. A sweep over tiles of 64–256, BK 32/64 (int8 64/128), and 1024, 2048 or 4096 accumulators per sub-group gave the XPU rules (`roller/policy/tensorcore.py`):
-- **Sub-group size.** Each sub-group holds 2048 32-bit accumulators, half of the 256-GRF file. 4096 spills (4 TFLOPS), and work-groups stay at 32 sub-groups or fewer. Grids under four work-groups per Xe-core try twice the sub-groups first: with fewer waves, more sub-groups per tile win.
-- **Ranking.** Tiles are ranked by the whole grid's operand traffic, scaled by the share of Xe-cores left idle. The CUDA ranking multiplies one tile's traffic by the wave count, which favors small tiles. Counting cores rather than work-group slots spreads small grids: at M = 128, 16 work-groups of 128x256 beat 8 of 128x512.
+- **Sub-group size.** A sub-group holds at most 2048 32-bit accumulators, half of the 256-register file; 4096 spills (4 TFLOPS). A work-group has at most 32 sub-groups. The first hint gives each sub-group 1024 accumulators where the work-group then stays at 512 threads or fewer, so it can use 256 registers (below); otherwise 2048. At 2048³, 128x128 tiles run at 77.7 TFLOPS with 256 threads and 66.5 with 128. 256x256 tiles run at 69.1 with 512 threads and 54.8 with 1024.
+- **Ranking.** DPAS GEMMs are mostly compute bound, so an idle Xe-core in the last wave costs more than extra operand traffic. At 4096³, 1.5x the traffic per output costs about 10% (256x128 75.4 vs 256x256 83.5). Tiles are ranked by traffic per output element to the power 0.25, divided by the share of Xe-cores the grid keeps busy. The CUDA ranking multiplies one tile's traffic by the wave count, which favors small tiles. Smaller tiles win at 2048³ (128x128 78 vs 256x256 69), where 64 work-groups of 256x256 leave a fifth of the cores idle in the last wave. They do not win at 1024³ or 512x4096x4096, where they leave as many cores idle.
 - **K step.** K is one 64-byte block load per row, 32 for 16-bit inputs and 64 for int8, with no further expansion. `num_stages` makes no difference with global operands (84.6 vs 84.7).
 
-First hint against the sweep's best, fp16 A·Bᵀ unless noted, with the global-operands pass, TFLOPS (TOPS for int8):
+First hint against the best tile of the sweep, fp16 A·Bᵀ unless noted, global-operands pass, TFLOPS (TOPS for int8):
 
 | Shape | Roller's first hint | Sweep best | torch |
 | --- | --- | --- | --- |
-| 4096³ | 256x256x32, 512 threads: 84.6 | same | 93.5 |
-| 4096³ A·B | 256x256x32, 512: 85.4 | 256x128x32, 256: 85.6 | 94.0 |
-| 4096³ Aᵀ·Bᵀ | 256x256x32, 512: 79.9 | 256x256x64, 512: 80.3 | 85.5 |
-| 2048³ | 256x256x32, 1024: 69.8 | same | 78.4 |
-| 1024³ | 256x256x32, 1024: 46.2 | same | 66.7 |
-| 512x4096x4096 | 256x256x32, 1024: 69.8 | same | 72.7 |
-| 128x4096x4096 | 128x256x32, 512: 36.3 | same | 47.6 |
-| 8192x8192x4096 | 256x256x32, 512: 79.2 | 256x256x64, 512: 80.5 | 93.4 |
-| int8 4096³ | 256x256x64, 512: 171.3 | same | 164.1 |
+| 4096³ | 256x256x32, 512 threads: 83.5 | same | 93.1 |
+| 4096³ A·B | 256x256x32, 512: 84.7 | same | 93.9 |
+| 2048³ | 128x128x32, 256: 77.7 | 128x64x32, 128: 78.7 | 79.5 |
+| 1024³ | 256x256x32, 512: 66.5 | same | 70.8 |
+| 512x4096x4096 | 256x256x32, 512: 71.4 | same | 73.7 |
+| 128x4096x4096 | 128x256x32, 512: 44.7 | 128x128x32, 128: 45.7 | 48.5 |
+| 8192x8192x4096 | 256x256x32, 512: 79.3 | 256x256x64, 512: 80.5 | 93.3 |
+| int8 4096³ | 256x256x64, 512: 171.5 | same | 164.9 |
+
+A note on measuring: the B60 lowers its clock in the idle gaps between benchmarks. One warm-up at the start of a run is not enough for kernels of tens of microseconds; at 1024³, every kernel after the first read about 32 instead of 66 TFLOPS. The numbers here run each kernel for 0.3 s right before timing it.
 
 *Rasterization.* `T.use_swizzle` now works on XPU. The codegen emits the same panel walks as CUDA (`tl_templates/xpu/threadblock_swizzle.h`) and remaps the work-group indices used below the attribute. It matters most once the operands exceed the 18 MB L2. With 256x256x32 tiles and 512 threads, panel 4 takes 8192x8192x4096 from 79.4 to 87.7 TFLOPS (94% of torch) and 4096³ from 84 to 87. Panels of 8 and 10 come within 1–2% of panel 4. The carver's rasterization plan already gives panel 4 for 20 Xe-cores.
 
-Not done: attention tiles. The roller models GEMMs only. Choosing between 256x32 and 128x64 for attention, and causal block_M = 64, stay with each example's own configs.
+**Register file and attention tiles.** A causal attention sweep (bhsd, D = 128, block_N = 32, 8 rows per sub-group: 64x32 with 128 threads, 128x32/256, 256x32/512) returned NaN rows. Only row 1 of each sub-group's 8 rows was affected, and only with global operands. Deleting the V prefetch, or prefetching the same rows for every sub-group, hid it. So did 256 registers per thread: at 128, the kernel spilled 192 bytes. Prefetches cannot change results, so this looks like an IGC miscompile around small spills. ocloc rebuilt with 256 registers only from 1024 spilled bytes, Triton's threshold.
 
-**Later in Phase 3:** the flash-attention items above, SLM swizzles for kernels that keep shared operands, and attention tile choice.
+The build (`tilelang/contrib/ocloc.py: build_native`) now chooses the register file like this:
+- **Work-groups of up to 512 threads:** IGC's automatic mode (`-cl-intel-enable-auto-large-GRF-mode`) picks 128 or 256 registers. Any spill then triggers a rebuild with 256.
+- **Larger work-groups:** 128 registers. The automatic mode does not consider work-group size, and its 256-register binary for 1024 threads fails to launch.
+- **Override:** the pass config `tl.xpu_grf_mode` ("auto", "128", "256") sets the mode per kernel, like Triton's `grf_mode`. The policy is part of the toolchain stamp, so cached binaries are rebuilt.
+
+Neither fixed size is best for every tile. At D = 128, 256x32/512 runs at 30.2 TFLOPS with 128 registers, which do not spill, and at 52.1 with 256. At D = 64, the same tile runs at 52.2 with 128 and 41.4 with 256. The automatic mode comes within 3% of the better fixed size on each case's best tile. One exception: D = 64 64x64/128 runs at 39.9 automatic and 54.4 at 256. GEMMs are unchanged or faster: 2048³ 128x256/512 went from 70 to 77.
+
+Attention at B = 1, H = 32, S = 4096, fp16, global operands, against SDPA. The best tile of 14 per case (block_M 64–256, block_N 32–128, 64–512 threads):
+
+| Case | Best tile | TFLOPS | SDPA |
+| --- | --- | --- | --- |
+| bhsd D128 | 256x32, 512 threads | 52.1 (98%) | 52.9 |
+| bhsd D128 causal | 256x32, 512 | 46.6 (106%) | 43.9 |
+| bshd D128 | 128x32, 256 | 51.7 (98%) | 52.9 |
+| bshd D128 causal | 256x32, 512 | 45.7 (104%) | 43.8 |
+| bhsd D64 | 256x32, 256 | 63.0 (148%) | 42.7 |
+| bhsd D64 causal | 256x32, 256 | 49.9 (140%) | 35.6 |
+
+- **The pattern:** block_N = 32 with 8 rows per sub-group at D = 128, and 16 rows per sub-group at D = 64.
+- **Slow tiles:** 16 rows per sub-group with block_N ≥ 64 at D = 128 runs at 21–27 TFLOPS: the accumulators alone fill the register file. The bshd example's default, 128x128 with 128 threads, runs at 18.5. The bhsd default, 128x128/256, runs at 40.6 (77%).
+- **Causal block_M = 64:** still 58–63% of SDPA at 64x64/128. These tiles lose 38% to causal masking, against 6–13% for the larger tiles.
+- **Choosing a tile:** the roller does not model attention. Its `FlashAttentionTemplate` chains two full GEMMs. The tile, and `tl.xpu_grf_mode`, are left to each kernel's configs and the autotuner.
+
+**Later in Phase 3:** the flash-attention items above (causal block_M = 64, backward), and SLM swizzles for kernels that keep shared operands.
 
 ## 10. Risks & Open Questions
 

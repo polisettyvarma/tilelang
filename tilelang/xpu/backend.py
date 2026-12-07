@@ -32,7 +32,8 @@ def tilelang_callback_xpu_compile(code, target, pass_config=None, max_threads_pe
     arch = target_get_arch(target)
     if not arch:
         return spirv
-    return ocloc.build_native(spirv, arch, int(max_threads_per_block))
+    grf_mode = str(cfg.get(PassConfigKey.TL_XPU_GRF_MODE, "auto"))
+    return ocloc.build_native(spirv, arch, int(max_threads_per_block), grf_mode=grf_mode)
 
 
 def _toolchain_stamp() -> dict[str, str]:

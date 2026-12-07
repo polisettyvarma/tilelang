@@ -23,15 +23,27 @@ from functools import cache
 
 from tvm.contrib import utils
 
-# Rebuild with the large register file once the default build spills this
-# many bytes per hardware thread (Triton's REBUILD_SPILL_BYTES_PER_THREAD).
-REBUILD_SPILL_BYTES = 1024
-
 # The large register file doubles the registers per hardware thread and halves
 # the number of threads per core, so the largest work-group halves too: 1024
 # work-items at the default 128 registers, 512 at 256.
 LARGE_GRF_FLAG = "-cl-intel-256-GRF-per-thread"
 LARGE_GRF_MAX_WORK_GROUP_SIZE = 512
+# IGC picks 128 or 256 registers per kernel from its register pressure. It
+# does not consider the work-group size, so it is only used where 256 fits.
+AUTO_GRF_FLAG = "-cl-intel-enable-auto-large-GRF-mode"
+GRF_FLAGS = (LARGE_GRF_FLAG, AUTO_GRF_FLAG, "-cl-intel-128-GRF-per-thread")
+GRF_MODES = ("auto", "128", "256")
+
+# Rebuild with the large register file once a build spills this many bytes
+# per hardware thread. Triton waits for 1024 (REBUILD_SPILL_BYTES_PER_THREAD),
+# but any spill is worth avoiding here: a 192-byte spill in a BMG causal
+# attention kernel (bhsd, D=128, 64x32 tiles, 128 threads) made IGC produce
+# NaN rows, and without the spill the kernels also run faster.
+REBUILD_SPILL_BYTES = 1
+
+# Bumped when build_native's register-file choice changes, so cached binaries
+# built under an older policy are rebuilt.
+GRF_POLICY_VERSION = "2"
 
 _SPILL_SIZE_RE = re.compile(rb"spill_size\s*[:=]\s*(\d+)")
 
@@ -64,8 +76,9 @@ def get_ocloc_version() -> str:
 
 
 def toolchain_stamp() -> dict[str, str]:
-    """Identity of the ocloc used for native binaries, for cache keys."""
-    return {"ocloc": get_ocloc_version()}
+    """Identity of the ocloc used for native binaries, and of how build_native
+    picks the register file, for cache keys."""
+    return {"ocloc": get_ocloc_version(), "ocloc_grf_policy": GRF_POLICY_VERSION}
 
 
 def compile_spirv_to_zebin(spirv: bytes, device: str, options: Sequence[str] = (), verbose: bool = False) -> bytes:
@@ -128,17 +141,31 @@ def zebin_spill_size(zebin: bytes) -> int:
     return max((int(m) for m in _SPILL_SIZE_RE.findall(info)), default=0)
 
 
-def build_native(spirv: bytes, device: str, max_threads_per_block: int = -1, options: Sequence[str] = ()) -> bytes:
-    """Build a zebin, using the large register file when the default one spills.
+def build_native(spirv: bytes, device: str, max_threads_per_block: int = -1, options: Sequence[str] = (), grf_mode: str = "auto") -> bytes:
+    """Build a zebin, choosing the register file size.
 
     `max_threads_per_block` is the largest work-group of the module's kernels,
-    or -1 if unknown. The large register file is used only when the
-    work-group is known to fit it.
+    or -1 if unknown. `grf_mode` is "128", "256", or "auto": IGC's choice
+    where the work-group fits 256 registers, then 256 if that build spills.
+    With an unknown or larger work-group, "auto" builds with 128 registers.
+    Options that already pick a register file are used as given.
     """
 
-    zebin = compile_spirv_to_zebin(spirv, device, options)
-    if LARGE_GRF_FLAG in options or not 0 < max_threads_per_block <= LARGE_GRF_MAX_WORK_GROUP_SIZE:
-        return zebin
+    if grf_mode not in GRF_MODES:
+        raise ValueError(f"XPU register file mode must be one of {GRF_MODES}, got {grf_mode!r}")
+    fits_large = 0 < max_threads_per_block <= LARGE_GRF_MAX_WORK_GROUP_SIZE
+    if any(flag in options for flag in GRF_FLAGS) or grf_mode == "128":
+        return compile_spirv_to_zebin(spirv, device, options)
+    if grf_mode == "256":
+        if not fits_large:
+            raise ValueError(
+                f"256 registers per thread allow work-groups of up to {LARGE_GRF_MAX_WORK_GROUP_SIZE} work-items, "
+                f"but the kernel uses {max_threads_per_block}"
+            )
+        return compile_spirv_to_zebin(spirv, device, [*options, LARGE_GRF_FLAG])
+    if not fits_large:
+        return compile_spirv_to_zebin(spirv, device, options)
+    zebin = compile_spirv_to_zebin(spirv, device, [*options, AUTO_GRF_FLAG])
     if zebin_spill_size(zebin) < REBUILD_SPILL_BYTES:
         return zebin
     return compile_spirv_to_zebin(spirv, device, [*options, LARGE_GRF_FLAG])

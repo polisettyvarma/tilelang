@@ -290,6 +290,16 @@ class PassConfigKey(str, Enum):
     prefetching.
     """
 
+    TL_XPU_GRF_MODE = "tl.xpu_grf_mode"
+    """Registers per hardware thread for Intel XPU kernels: "auto", "128" or "256".
+
+    "auto" (the default) lets IGC choose when the work-group fits the large
+    register file (512 work-items or fewer), and rebuilds with 256 registers
+    if that build spills. "256" requires work-groups of at most 512
+    work-items. Measured on BMG attention, neither fixed size is best for
+    every tile, so this is worth autotuning.
+    """
+
     TL_XPU_GEMM_GLOBAL_OPERANDS = "tl.xpu_gemm_global_operands"
     """Let Intel XPU DPAS GEMMs read operands from global memory directly.
 

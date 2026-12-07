@@ -178,6 +178,44 @@ def test_xpu_zebin_spill_size():
     assert ocloc.zebin_spill_size(b"\x03\x02\x23\x07 not an ELF") == 0
 
 
+@pytest.mark.parametrize(
+    "grf_mode, threads, spills, builds",
+    [
+        ("auto", 256, False, [["auto"]]),
+        # Any spill rebuilds with 256 registers (a small spill miscompiled attention).
+        ("auto", 256, True, [["auto"], ["256"]]),
+        # 1024 work-items do not fit 256 registers: IGC's choice would not launch.
+        ("auto", 1024, True, [[]]),
+        ("auto", -1, True, [[]]),
+        ("128", 256, True, [[]]),
+        ("256", 512, False, [["256"]]),
+    ],
+)
+def test_xpu_grf_mode_policy(monkeypatch, grf_mode, threads, spills, builds):
+    from tilelang.contrib import ocloc
+
+    flags = {ocloc.AUTO_GRF_FLAG: "auto", ocloc.LARGE_GRF_FLAG: "256"}
+    seen = []
+
+    def fake_compile(spirv, device, options=(), verbose=False):
+        seen.append([flags.get(o, o) for o in options])
+        return b"zebin"
+
+    monkeypatch.setattr(ocloc, "compile_spirv_to_zebin", fake_compile)
+    monkeypatch.setattr(ocloc, "zebin_spill_size", lambda zebin: 192 if spills else 0)
+    ocloc.build_native(b"spirv", "bmg", threads, grf_mode=grf_mode)
+    assert seen == builds
+
+
+def test_xpu_grf_mode_rejects_large_work_groups():
+    from tilelang.contrib import ocloc
+
+    with pytest.raises(ValueError, match="up to 512 work-items"):
+        ocloc.build_native(b"spirv", "bmg", 1024, grf_mode="256")
+    with pytest.raises(ValueError, match="must be one of"):
+        ocloc.build_native(b"spirv", "bmg", 256, grf_mode="192")
+
+
 def test_xpu_shared_memory_codegen():
     src = _lower_source(_gemm(128, 128, 64, 64, 64, 32, T.float16))
     assert "group_local_memory_for_overwrite<tl::slm_word<" in src
@@ -758,6 +796,71 @@ def test_xpu_disk_cache_reuses_native_binary(tmp_path):
         assert run.returncode == 0, run.stderr[-2000:]
         counts.append(int(run.stdout.split("CALLS")[-1].split()[0]))
     assert counts[0] >= 1 and counts[1] == 0
+
+
+def _causal_attention(S, D, BM, BN, threads, dtype=T.float16):
+    """Causal flash attention over [1, 2, S, D], as in examples/flash_attention."""
+    scale = (1.0 / D) ** 0.5 * 1.44269504
+    shape = (1, 2, S, D)
+
+    @T.prim_func
+    def main(Q: T.Tensor(shape, dtype), K: T.Tensor(shape, dtype), V: T.Tensor(shape, dtype), O: T.Tensor(shape, dtype)):
+        with T.Kernel(T.ceildiv(S, BM), 2, 1, threads=threads) as (bx, by, bz):
+            Q_shared = T.alloc_shared([BM, D], dtype)
+            K_shared = T.alloc_shared([BN, D], dtype)
+            V_shared = T.alloc_shared([BN, D], dtype)
+            acc_s = T.alloc_fragment([BM, BN], T.float32)
+            acc_s_cast = T.alloc_fragment([BM, BN], dtype)
+            acc_o = T.alloc_fragment([BM, D], T.float32)
+            m = T.alloc_fragment([BM], T.float32)
+            m_prev = T.alloc_fragment([BM], T.float32)
+            rescale = T.alloc_fragment([BM], T.float32)
+            row_sum = T.alloc_fragment([BM], T.float32)
+            logsum = T.alloc_fragment([BM], T.float32)
+            T.copy(Q[bz, by, bx * BM : (bx + 1) * BM, :], Q_shared)
+            T.fill(acc_o, 0)
+            T.fill(logsum, 0)
+            T.fill(m, -T.infinity(T.float32))
+            for k in T.Pipelined(T.ceildiv((bx + 1) * BM, BN), num_stages=1):
+                T.copy(K[bz, by, k * BN : (k + 1) * BN, :], K_shared)
+                for i, j in T.Parallel(BM, BN):
+                    acc_s[i, j] = T.if_then_else(bx * BM + i >= k * BN + j, 0, -T.infinity(T.float32))
+                T.gemm(Q_shared, K_shared, acc_s, transpose_B=True, policy=T.GemmWarpPolicy.FullRow)
+                T.copy(m, m_prev)
+                T.fill(m, -T.infinity(T.float32))
+                T.reduce_max(acc_s, m, dim=1, clear=False)
+                for i in T.Parallel(BM):
+                    m[i] = T.max(m[i], m_prev[i])
+                for i in T.Parallel(BM):
+                    rescale[i] = T.exp2(m_prev[i] * scale - m[i] * scale)
+                for i, j in T.Parallel(BM, BN):
+                    acc_s[i, j] = T.exp2(acc_s[i, j] * scale - m[i] * scale)
+                T.reduce_sum(acc_s, row_sum, dim=1)
+                for i in T.Parallel(BM):
+                    logsum[i] = logsum[i] * rescale[i] + row_sum[i]
+                T.copy(acc_s, acc_s_cast)
+                for i, j in T.Parallel(BM, D):
+                    acc_o[i, j] *= rescale[i]
+                T.copy(V[bz, by, k * BN : (k + 1) * BN, :], V_shared)
+                T.gemm(acc_s_cast, V_shared, acc_o, policy=T.GemmWarpPolicy.FullRow)
+            for i, j in T.Parallel(BM, D):
+                acc_o[i, j] /= logsum[i]
+            T.copy(acc_o, O[bz, by, bx * BM : (bx + 1) * BM, :])
+
+    return main
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_causal_attention_small_spill():
+    # At 128 registers this kernel spilled 192 bytes and IGC produced NaN for
+    # row 1 of every sub-group's 8 rows; the build now avoids any spill.
+    S, D = 128, 128
+    kernel = tilelang.compile(
+        _causal_attention(S, D, 64, 32, 128), target="xpu", out_idx=[3], pass_configs={"tl.xpu_gemm_global_operands": True}
+    )
+    q, k, v = (torch.randn(1, 2, S, D, dtype=torch.float16, device="xpu") for _ in range(3))
+    ref = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True)
+    torch.testing.assert_close(kernel(q, k, v), ref, atol=2e-2, rtol=2e-2)
 
 
 @tilelang.testing.requires_xpu
