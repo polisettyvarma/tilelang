@@ -396,6 +396,29 @@ bool HasBarrierInLoop(const Stmt &body) {
   return found;
 }
 
+/*!
+ * \brief Whether \p body allocates a shared.dyn buffer of symbolic size.
+ *
+ * Such a buffer is sized at launch, through a trailing work_group_memory
+ * kernel argument. MergeSharedMemoryAllocations leaves at most one.
+ */
+bool HasLaunchSizedSharedBuffer(const Stmt &body) {
+  int count = 0;
+  PostOrderVisit(body, [&count](const ffi::ObjectRef &node) {
+    if (const auto *alloc = node.as<AllocBufferNode>()) {
+      if (GetPtrStorageScope(alloc->buffer->data) == "shared.dyn" &&
+          !ffi::GetRef<AllocBuffer>(alloc).ConstantAllocationSize()) {
+        ++count;
+      }
+    }
+  });
+  TVM_FFI_CHECK(count <= 1, ValueError)
+      << "XPU backend supports one launch-sized shared.dyn buffer per kernel, "
+         "found "
+      << count;
+  return count == 1;
+}
+
 } // namespace
 
 CodeGenTileLangXPU::CodeGenTileLangXPU(Target target)
@@ -414,6 +437,9 @@ void CodeGenTileLangXPU::EmitPreamble_(std::ostream &os) const {
     os << "#define TL_XPU_BROADCAST_SUBGROUP_MAX 1\n";
   }
   os << "#include <tl_templates/xpu/common.h>\n";
+  if (any_dyn_local_) {
+    os << "#include <sycl/ext/oneapi/experimental/work_group_memory.hpp>\n";
+  }
   os << "#include <tl_templates/xpu/reduce.h>\n";
   os << "#include <tl_templates/xpu/atomic.h>\n";
   os << "#include <tl_templates/xpu/scan.h>\n";
@@ -456,6 +482,8 @@ void CodeGenTileLangXPU::AddFunction(const GlobalVar &gvar, const PrimFunc &f) {
   linear_group_.clear();
   block_idx_vars_[0] = block_idx_vars_[1] = std::nullopt;
   kernel_name_ = static_cast<std::string>(global_symbol.value());
+  dyn_local_ = HasLaunchSizedSharedBuffer(f->body);
+  any_dyn_local_ = any_dyn_local_ || dyn_local_;
 
   PrintFuncPrefix(stream);
   stream << "void " << static_cast<std::string>(global_symbol.value()) << "(";
@@ -484,6 +512,13 @@ void CodeGenTileLangXPU::AddFunction(const GlobalVar &gvar, const PrimFunc &f) {
       CodeGenC::PrintType(GetType(v), stream);
     }
     stream << ' ' << vid;
+  }
+  if (dyn_local_) {
+    // Sized at launch from the dynamic shared memory size; see
+    // tl_xpu_rt_launch.
+    stream << (f->params.empty() ? "" : ", ")
+           << "sycl::ext::oneapi::experimental::work_group_memory<"
+              "unsigned char[]> __tl_dyn_smem";
   }
   stream << ") {\n";
   int func_scope = BeginScope();
@@ -1086,10 +1121,18 @@ void CodeGenTileLangXPU::VisitStmt_(const AllocBufferNode *op) {
 
   auto opt_size = ffi::GetRef<AllocBuffer>(op).ConstantAllocationSize();
   PrintIndent();
-  if (scope == "shared" || scope == "shared.dyn") {
+  if (scope == "shared.dyn" && !opt_size.has_value()) {
+    // The one launch-sized buffer lives in the kernel's work_group_memory
+    // argument (HasLaunchSizedSharedBuffer).
+    PrintType(dtype, stream);
+    stream << "* " << vid << " = (";
+    PrintType(dtype, stream);
+    stream << "*)(&__tl_dyn_smem[0]);\n";
+  } else if (scope == "shared" || scope == "shared.dyn") {
     TVM_FFI_CHECK(opt_size.has_value() && opt_size.value() > 0, ValueError)
         << "XPU backend requires a compile-time shared memory size for "
-        << op->buffer->name;
+        << op->buffer->name << " (only shared.dyn buffers may be sized at "
+        << "launch)";
     int64_t bytes = opt_size.value() * dtype.bytes();
     int64_t words = (bytes + 15) / 16;
     // Over the limit, the driver only reports a module build failure at

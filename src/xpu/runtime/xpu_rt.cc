@@ -13,6 +13,7 @@
 #include <sycl/ext/oneapi/backend/level_zero.hpp>
 #include <sycl/sycl.hpp>
 
+#include <algorithm>
 #include <cstring>
 #include <exception>
 #include <map>
@@ -57,10 +58,17 @@ std::string ZeError(const char *what, ze_result_t r) {
          ")";
 }
 
+struct Kernel {
+  sycl::kernel kernel;
+  // Level Zero argument count; one more than the caller's arguments when the
+  // kernel takes a launch-sized local memory argument.
+  uint32_t num_args;
+};
+
 struct DeviceProgram {
   ze_module_handle_t module{nullptr};
   std::unique_ptr<sycl::kernel_bundle<sycl::bundle_state::executable>> bundle;
-  std::map<std::string, std::unique_ptr<sycl::kernel>> kernels;
+  std::map<std::string, std::unique_ptr<Kernel>> kernels;
 };
 
 struct Program {
@@ -182,11 +190,20 @@ TL_XPU_RT_EXPORT int tl_xpu_rt_get_kernel(void *program, void *queue,
       if (r != ZE_RESULT_SUCCESS) {
         return Fail(ZeError("zeKernelCreate", r) + " for " + kernel_name);
       }
-      auto kernel = std::make_unique<sycl::kernel>(
-          sycl::make_kernel<sycl::backend::ext_oneapi_level_zero>(
-              {*dp.bundle, zk,
-               sycl::ext::oneapi::level_zero::ownership::transfer},
-              ctx));
+      ze_kernel_properties_t props = {};
+      props.stype = ZE_STRUCTURE_TYPE_KERNEL_PROPERTIES;
+      r = zeKernelGetProperties(zk, &props);
+      if (r != ZE_RESULT_SUCCESS) {
+        zeKernelDestroy(zk);
+        return Fail(ZeError("zeKernelGetProperties", r) + " for " +
+                    kernel_name);
+      }
+      auto kernel = std::make_unique<Kernel>(
+          Kernel{sycl::make_kernel<sycl::backend::ext_oneapi_level_zero>(
+                     {*dp.bundle, zk,
+                      sycl::ext::oneapi::level_zero::ownership::transfer},
+                     ctx),
+                 props.numKernelArgs});
       it = dp.kernels.emplace(kernel_name, std::move(kernel)).first;
     }
     *out_kernel = it->second.get();
@@ -196,13 +213,61 @@ TL_XPU_RT_EXPORT int tl_xpu_rt_get_kernel(void *program, void *queue,
   }
 }
 
+TL_XPU_RT_EXPORT int tl_xpu_rt_default_queue(int device_id, void **out_queue) {
+  try {
+    static std::mutex mutex;
+    // Never destroyed: kernels may still be queued at process exit.
+    static auto *queues = new std::map<int, std::unique_ptr<sycl::queue>>();
+    std::lock_guard<std::mutex> lock(mutex);
+    auto it = queues->find(device_id);
+    if (it == queues->end()) {
+      // PyTorch numbers XPU devices as the Level Zero GPUs in platform order.
+      std::vector<sycl::device> gpus;
+      for (const sycl::platform &p : sycl::platform::get_platforms()) {
+        if (p.get_backend() != sycl::backend::ext_oneapi_level_zero) {
+          continue;
+        }
+        for (const sycl::device &d :
+             p.get_devices(sycl::info::device_type::gpu)) {
+          gpus.push_back(d);
+        }
+      }
+      if (device_id < 0 || device_id >= static_cast<int>(gpus.size())) {
+        return Fail("XPU device " + std::to_string(device_id) +
+                    " does not exist (" + std::to_string(gpus.size()) +
+                    " Level Zero GPUs)");
+      }
+      const sycl::device &dev = gpus[device_id];
+      sycl::context ctx = dev.get_platform().ext_oneapi_get_default_context();
+      it = queues
+               ->emplace(device_id,
+                         std::make_unique<sycl::queue>(
+                             ctx, dev, sycl::property::queue::in_order()))
+               .first;
+    }
+    *out_queue = it->second.get();
+    return 0;
+  } catch (const std::exception &e) {
+    return Fail(e.what());
+  }
+}
+
 TL_XPU_RT_EXPORT int
 tl_xpu_rt_launch(void *queue, void *kernel, const size_t global[3],
                  const size_t local[3], int num_args, void *const *arg_values,
-                 const size_t *arg_sizes, const int *arg_is_pointer) {
+                 const size_t *arg_sizes, const int *arg_is_pointer,
+                 size_t dyn_local_bytes) {
   try {
     auto *q = static_cast<sycl::queue *>(queue);
-    auto *k = static_cast<sycl::kernel *>(kernel);
+    auto *kern = static_cast<Kernel *>(kernel);
+    sycl::kernel *k = &kern->kernel;
+    const bool dyn_local =
+        kern->num_args == static_cast<uint32_t>(num_args) + 1;
+    if (!dyn_local && kern->num_args != static_cast<uint32_t>(num_args)) {
+      return Fail("kernel takes " + std::to_string(kern->num_args) +
+                  " arguments, but " + std::to_string(num_args) +
+                  " were passed");
+    }
     sycl::nd_range<3> range(sycl::range<3>(global[0], global[1], global[2]),
                             sycl::range<3>(local[0], local[1], local[2]));
     q->submit([&](sycl::handler &h) {
@@ -228,6 +293,12 @@ tl_xpu_rt_launch(void *queue, void *kernel, const size_t global[3],
           throw std::runtime_error("unsupported kernel argument size " +
                                    std::to_string(arg_sizes[i]));
         }
+      }
+      if (dyn_local) {
+        // The kernel's trailing work_group_memory<unsigned char[]> argument.
+        h.set_arg(num_args,
+                  sycl::local_accessor<unsigned char, 1>(
+                      sycl::range<1>(std::max<size_t>(dyn_local_bytes, 1)), h));
       }
       h.parallel_for(range, *k);
     });

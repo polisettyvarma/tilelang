@@ -55,6 +55,7 @@ struct XPURuntimeLib {
   tl_xpu_rt_program_destroy_t program_destroy{nullptr};
   tl_xpu_rt_get_kernel_t get_kernel{nullptr};
   tl_xpu_rt_launch_t launch{nullptr};
+  tl_xpu_rt_default_queue_t default_queue{nullptr};
 
   std::string Error() const {
     const char *msg = last_error ? last_error() : nullptr;
@@ -129,6 +130,8 @@ const XPURuntimeLib &GetXPURuntimeLib() {
     lib.get_kernel =
         LoadSymbol<tl_xpu_rt_get_kernel_t>(handle, "tl_xpu_rt_get_kernel");
     lib.launch = LoadSymbol<tl_xpu_rt_launch_t>(handle, "tl_xpu_rt_launch");
+    lib.default_queue = LoadSymbol<tl_xpu_rt_default_queue_t>(
+        handle, "tl_xpu_rt_default_queue");
   });
   TVM_FFI_CHECK(load_error.empty(), RuntimeError) << load_error;
   return lib;
@@ -292,15 +295,18 @@ public:
     ThreadWorkLoad wl = launch_param_config_.Extract(args);
     TVM_FFI_CHECK(!wl.use_cluster_launch(), RuntimeError)
         << "XPU backend does not support cluster launch (" << name_ << ")";
-    // wl.dyn_shmem_size is ignored: the codegen materializes shared.dyn as a
-    // fixed-size SLM allocation inside the kernel.
+    // wl.dyn_shmem_size sizes the local memory argument of kernels whose
+    // shared memory size is symbolic; fixed-size shared memory is allocated
+    // inside the kernel.
     int device_id = current_device_id;
     void *queue = TVMFFIEnvGetStream(kDLOneAPI, device_id);
-    TVM_FFI_CHECK(queue != nullptr, RuntimeError)
-        << "No sycl::queue is installed for XPU device " << device_id
-        << " when launching " << name_
-        << ". Launch XPU kernels with PyTorch XPU tensors so TVM-FFI "
-           "captures the current torch.xpu stream.";
+    const XPURuntimeLib &lib = GetXPURuntimeLib();
+    if (queue == nullptr) {
+      // No XPU tensor argument, so TVM-FFI captured no torch.xpu stream.
+      TVM_FFI_CHECK(lib.default_queue(device_id, &queue) == 0, RuntimeError)
+          << "No sycl::queue for XPU device " << device_id << " to launch "
+          << name_ << ": " << lib.Error();
+    }
     void *kernel = module_->GetKernel(queue, name_);
     // CUDA-style x/y/z extents map to SYCL dimensions 2/1/0.
     std::array<size_t, 3> local = {wl.block_dim(2), wl.block_dim(1),
@@ -313,10 +319,10 @@ public:
         return;
       }
     }
-    const XPURuntimeLib &lib = GetXPURuntimeLib();
     if (lib.launch(queue, kernel, global.data(), local.data(),
                    static_cast<int>(arg_sizes_.size()), void_args,
-                   arg_sizes_.data(), arg_is_pointer_.data()) != 0) {
+                   arg_sizes_.data(), arg_is_pointer_.data(),
+                   wl.dyn_shmem_size) != 0) {
       TVM_FFI_THROW(RuntimeError)
           << "Failed to launch XPU kernel " << name_ << " with grid=("
           << wl.grid_dim(0) << ", " << wl.grid_dim(1) << ", " << wl.grid_dim(2)

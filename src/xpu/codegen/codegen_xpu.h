@@ -95,6 +95,11 @@ private:
   // Whether some kernel of the module has a work-group barrier in a loop:
   // the preamble then defines TL_XPU_BROADCAST_SUBGROUP_MAX (reduce.h).
   bool broadcast_subgroup_max_{false};
+  // The kernel being emitted has a shared buffer whose size is only known at
+  // launch; it takes a trailing work_group_memory argument for it, and some
+  // kernel of the module does (the preamble then includes its header).
+  bool dyn_local_{false};
+  bool any_dyn_local_{false};
   // Whether the kernel being emitted numbers its work-groups blockIdx.y
   // first (WorkGroupOrderAnalyzer in codegen_xpu.cc), and the variable
   // holding its linear work-group id.

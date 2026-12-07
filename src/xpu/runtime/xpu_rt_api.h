@@ -23,7 +23,7 @@ extern "C" {
 #endif
 
 /*! \brief Bumped whenever a signature below changes. */
-#define TL_XPU_RT_ABI_VERSION 1
+#define TL_XPU_RT_ABI_VERSION 2
 
 /*! \brief Device binary formats accepted by tl_xpu_rt_program_create. */
 enum TLXPUBinaryFormat {
@@ -50,18 +50,31 @@ typedef int (*tl_xpu_rt_get_kernel_t)(void *program, void *queue,
                                       void **out_kernel);
 
 /*!
+ * \brief A queue for device \p device_id when the caller installed none.
+ *
+ * TVM-FFI installs the current torch.xpu stream only when a kernel receives an
+ * XPU tensor. A kernel without one cannot touch PyTorch memory, so it runs on
+ * this cached in-order queue on the device's default context instead.
+ */
+typedef int (*tl_xpu_rt_default_queue_t)(int device_id, void **out_queue);
+
+/*!
  * \brief Enqueue \p kernel on \p queue with an nd_range<3>.
  * \param global SYCL global range in SYCL dimension order (dim 2 fastest).
  * \param local SYCL work-group range in the same order.
  * \param arg_values Address of each argument value.
  * \param arg_sizes Size in bytes of each argument value.
  * \param arg_is_pointer Nonzero when the argument is a USM pointer.
+ * \param dyn_local_bytes Size of the work-group local memory argument that
+ * follows the \p num_args arguments in a kernel whose shared memory size is
+ * only known at launch. Ignored for kernels without that argument.
  */
 typedef int (*tl_xpu_rt_launch_t)(void *queue, void *kernel,
                                   const size_t global[3], const size_t local[3],
                                   int num_args, void *const *arg_values,
                                   const size_t *arg_sizes,
-                                  const int *arg_is_pointer);
+                                  const int *arg_is_pointer,
+                                  size_t dyn_local_bytes);
 
 #ifdef __cplusplus
 } // extern "C"

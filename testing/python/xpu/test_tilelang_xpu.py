@@ -1858,5 +1858,53 @@ def test_xpu_atomic_addx_return_prev(lanes, dtype):
     torch.testing.assert_close(dst, expected_dst)
 
 
+def _launch_sized_shared():
+    length = T.dynamic("len", dtype=T.int32)
+
+    @T.prim_func
+    def main(A: T.Tensor[(length,), T.int32], B: T.Tensor[(length,), T.int32]):
+        with T.Kernel(1, threads=64):
+            S = T.alloc_shared((length,), T.int32, scope="shared.dyn")
+            T.copy(A, S)
+            for i in T.Parallel(length):
+                B[i] = S[length - 1 - i]
+
+    return main
+
+
+def test_xpu_launch_sized_shared_memory_codegen():
+    # The buffer comes from a trailing work_group_memory argument.
+    src = _lower_source(_launch_sized_shared())
+    assert "work_group_memory<unsigned char[]> __tl_dyn_smem) {" in src
+    assert "(&__tl_dyn_smem[0])" in src and "group_local_memory" not in src
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_launch_sized_shared_memory():
+    # Each launch sizes the shared buffer anew, larger and smaller again.
+    kernel = tilelang.compile(_launch_sized_shared(), target="xpu")
+    for n in (100, 6000, 200, 100):
+        a = torch.randint(0, 1000, (n,), dtype=torch.int32, device="xpu")
+        b = torch.empty_like(a)
+        kernel(a, b)
+        torch.testing.assert_close(b, a.flip(0))
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_kernel_without_tensor_arguments():
+    # No XPU tensor means no torch.xpu stream: the runtime's own queue runs it.
+    import tilelang.language as TL  # T.device_assert comes from the default facade.
+
+    @T.prim_func
+    def main():
+        with T.Kernel(1, threads=128):
+            tid = T.get_thread_binding()
+            TL.device_assert(tid == tid)
+
+    kernel = tilelang.compile(main, target="xpu")
+    kernel()
+    kernel()
+
+
 if __name__ == "__main__":
     tilelang.testing.main()
