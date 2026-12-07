@@ -956,7 +956,7 @@ a CRI host (and oneAPI ≥ 2026.2 for SYCL-side enum use) is needed for those te
 | | `tilelang/jit/kernel.py:582` | `get_kernel_source` for xpu |
 | Profiler | `tilelang/profiler/__init__.py:29,310`, `bench.py:29,86` | accept `xpu`; `torch.xpu.Event` timing; no cupti/cudagraph |
 | Autotuner | `tilelang/autotuner/tuner.py:500-600,767` | `torch.xpu.set_device`, multi-device |
-| Carver | `tilelang/carver/arch/` | `XPU` arch class (sub-group size, SLM, XVE count, DPAS shapes) + `get_arch` |
+| Carver | (removed upstream, #5303) | no longer applies: the legacy carver package is gone |
 | Testing | `tilelang/testing/__init__.py` | `requires_xpu` Feature (torch-based check, like `requires_ascend`), `set_random_seed` |
 | Utils | `tilelang/utils/tensor.py` | tensor supply on xpu device |
 | Docs | `docs/get_started/targets.md`, `Installation.md` | XPU target + oneAPI prerequisites |
@@ -1024,7 +1024,7 @@ Left for Phase 3: 2D block loads and prefetch (step 1 done, 9.4), shared-memory 
 
 ### 9.3 Profiling and autotuning (2026-12-05)
 
-`tilelang.utils.device` reports XPU (`IS_XPU`, `torch.xpu.Event`, synchronization), and its current device is `torch.device("xpu", i)`, so generated inputs land on the XPU. `Profiler.do_bench` accepts XPU devices with the `"event"` and `"wall"` backends; `"cupti"` and `"cudagraph"` stay CUDA-only and raise a clear error. The autotuner binds its compile and benchmark worker threads to the caller's XPU device, as it does for CUDA. Multi-GPU benchmarking stays CUDA-only and falls back to one device. The carver's architecture model for XPU came with Phase 3's tile tuning (9.4).
+`tilelang.utils.device` reports XPU (`IS_XPU`, `torch.xpu.Event`, synchronization), and its current device is `torch.device("xpu", i)`, so generated inputs land on the XPU. `Profiler.do_bench` accepts XPU devices with the `"event"` and `"wall"` backends; `"cupti"` and `"cudagraph"` stay CUDA-only and raise a clear error. The autotuner binds its compile and benchmark worker threads to the caller's XPU device, as it does for CUDA. Multi-GPU benchmarking stays CUDA-only and falls back to one device. The carver's architecture model for XPU came with Phase 3's tile tuning (9.4); upstream has since removed the carver (#5303).
 
 ---
 
@@ -1289,7 +1289,7 @@ Gradients match float32 SDPA to within 1e-3 relative in both orders. Non-causal 
 
 With 64-column K/V tiles, 16 rows per sub-group still spills 11 KB, which looks like a genuine budget: `acc_s` (64 registers), `acc_o` (128), P (32) and the operands. The 16-row 256x32 tile is the fastest for fixed-length bhsd (42.5 fp16, 42.0 bf16), but 128x64 with 256 threads stays the most even choice across layouts, causal masks and GQA (38.9–41.7 TFLOPS, 69–82% of SDPA). Choosing between them per kernel is tile-tuning work.
 
-**Carver and tile tuning.** `tilelang/carver/arch/xpu.py` models the device for the roller: sub-group size 16, SLM and Xe-core count from the target and the local device (bmg defaults: 128 KB, 20 cores, 18 MB L2), and the 8x16 DPAS output tile. `get_arch` returns it for the `xpu` kind, and `auto_infer_current_arch` falls back to it when `torch.xpu` is available. Matmul analysis tensorizes for XPU when the dtypes have a DPAS form (fp16 and bf16 into fp32 or themselves, int8 into int32); other dtypes get SIMT hints. Hints compile and run as written, with `threads = (block_M / warp_M) * (block_N / warp_N) * arch.warp_size`. The examples' `* 32` is CUDA's warp size.
+**Carver and tile tuning.** *Upstream removed the legacy carver package (#5303, December 2026), and with it this XPU device model and these ranking rules. The measurements below still describe good BMG tiles.* `tilelang/carver/arch/xpu.py` modeled the device for the roller: sub-group size 16, SLM and Xe-core count from the target and the local device (bmg defaults: 128 KB, 20 cores, 18 MB L2), and the 8x16 DPAS output tile. `get_arch` returns it for the `xpu` kind, and `auto_infer_current_arch` falls back to it when `torch.xpu` is available. Matmul analysis tensorizes for XPU when the dtypes have a DPAS form (fp16 and bf16 into fp32 or themselves, int8 into int32); other dtypes get SIMT hints. Hints compile and run as written, with `threads = (block_M / warp_M) * (block_N / warp_N) * arch.warp_size`. The examples' `* 32` is CUDA's warp size.
 
 The CUDA-tuned ranking does badly on XPU. Its best hint for fp16 4096³ ran at 53 TFLOPS, and every hint used 8 sub-groups. Its 128x256 tile ran at 5.5, because each sub-group held 64x64 fp32 accumulators (4096) and spilled. A sweep over tiles of 64–256, BK 32/64 (int8 64/128), and 1024, 2048 or 4096 accumulators per sub-group gave the XPU rules (`roller/policy/tensorcore.py`):
 - **Sub-group size.** A sub-group holds at most 2048 32-bit accumulators, half of the 256-register file; 4096 spills (4 TFLOPS). A work-group has at most 32 sub-groups. The first hint gives each sub-group 1024 accumulators where the work-group then stays at 512 threads or fewer, so it can use 256 registers (below); otherwise 2048. At 2048³, 128x128 tiles run at 77.7 TFLOPS with 256 threads and 66.5 with 128. 256x256 tiles run at 69.1 with 512 threads and 54.8 with 1024.
@@ -1311,7 +1311,7 @@ First hint against the best tile of the sweep, fp16 A·Bᵀ unless noted, global
 
 A note on measuring: the B60 lowers its clock in the idle gaps between benchmarks. One warm-up at the start of a run is not enough for kernels of tens of microseconds; at 1024³, every kernel after the first read about 32 instead of 66 TFLOPS. The numbers here run each kernel for 0.3 s right before timing it.
 
-*Rasterization.* `T.use_swizzle` now works on XPU. The codegen emits the same panel walks as CUDA (`tl_templates/xpu/threadblock_swizzle.h`) and remaps the work-group indices used below the attribute. It matters most once the operands exceed the 18 MB L2. With 256x256x32 tiles and 512 threads, panel 4 takes 8192x8192x4096 from 79.4 to 87.7 TFLOPS (94% of torch) and 4096³ from 84 to 87. Panels of 8 and 10 come within 1–2% of panel 4. The carver's rasterization plan already gives panel 4 for 20 Xe-cores.
+*Rasterization.* `T.use_swizzle` now works on XPU. The codegen emits the same panel walks as CUDA (`tl_templates/xpu/threadblock_swizzle.h`) and remaps the work-group indices used below the attribute. It matters most once the operands exceed the 18 MB L2. With 256x256x32 tiles and 512 threads, panel 4 takes 8192x8192x4096 from 79.4 to 87.7 TFLOPS (94% of torch) and 4096³ from 84 to 87. Panels of 8 and 10 come within 1–2% of panel 4. The carver's rasterization plan gave panel 4 for 20 Xe-cores (the carver has since been removed upstream).
 
 **Register file and attention tiles.** A causal attention sweep (bhsd, D = 128, block_N = 32, 8 rows per sub-group: 64x32 with 128 threads, 128x32/256, 256x32/512) returned NaN rows. Only row 1 of each sub-group's 8 rows was affected, and only with global operands. Deleting the V prefetch, or prefetching the same rows for every sub-group, hid it. So did 256 registers per thread: at 128, the kernel spilled 192 bytes. Prefetches cannot change results, so this looks like an IGC miscompile around small spills. ocloc rebuilt with 256 registers only from 1024 spilled bytes, Triton's threshold.
 
@@ -1825,7 +1825,7 @@ template API so the codegen does not change:
 
 These come from sgl-kernel-xpu's tuned instances (`src/GroupGemmXe20.cmake:28-45`,
 `src/sycl/kernels/flash_attention_v2/xe20/fmha_tile_dispatch.h`) and should seed
-the carver/autotuner defaults:
+the autotuner defaults:
 
 | Kernel | Work-group tile (M×N×K) | Sub-group layout | Threads |
 | --- | --- | --- | --- |
