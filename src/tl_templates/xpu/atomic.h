@@ -165,6 +165,28 @@ TL_DEVICE void AtomicAddx4(T1 *address, T2 *val, int memory_order = 0) {
   }
 }
 
+// Vector adds that return the previous values as V (float2, half4, ...).
+// Each element is its own atomic, as in AtomicAddx2 / AtomicAddx4.
+template <typename V, int N, typename T1, typename T2>
+TL_DEVICE V AtomicAddxNRet(T1 *address, T2 *val, int memory_order) {
+  V prev;
+#pragma unroll
+  for (int i = 0; i < N; ++i) {
+    prev[i] = AtomicAddRet(address + i, val[i], memory_order);
+  }
+  return prev;
+}
+
+template <typename V, typename T1, typename T2>
+TL_DEVICE V AtomicAddx2Ret(T1 *address, T2 *val, int memory_order = 0) {
+  return AtomicAddxNRet<V, 2>(address, val, memory_order);
+}
+
+template <typename V, typename T1, typename T2>
+TL_DEVICE V AtomicAddx4Ret(T1 *address, T2 *val, int memory_order = 0) {
+  return AtomicAddxNRet<V, 4>(address, val, memory_order);
+}
+
 template <typename T> TL_DEVICE T AtomicLoad(T *address, int memory_order) {
   if constexpr (tl::detail::is_native_atomic_v<T>) {
     return tl::detail::atomic_ref_t<T>(*address).load(

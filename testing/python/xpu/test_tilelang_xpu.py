@@ -1829,5 +1829,34 @@ def test_xpu_bf16_vector_convert():
     assert torch.equal(to_f32(b), b.float())
 
 
+def _addx_return_prev(lanes, dtype):
+    atomic = T.atomic_addx2 if lanes == 2 else T.atomic_addx4
+
+    @T.prim_func
+    def main(Dst: T.Tensor((lanes,), dtype), Val: T.Tensor((lanes,), dtype), Prev: T.Tensor((lanes,), dtype)):
+        with T.Kernel(1, threads=1):
+            Prev[0:lanes] = atomic(Dst[0:lanes], Val[0:lanes], return_prev=True)
+
+    return main
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize(
+    "lanes,dtype",
+    [(2, T.float32), (4, T.float32), (2, T.float16), (2, T.bfloat16), (4, T.float16), (4, T.bfloat16)],
+)
+def test_xpu_atomic_addx_return_prev(lanes, dtype):
+    kernel = tilelang.compile(_addx_return_prev(lanes, dtype), target="xpu")
+    assert f"AtomicAddx{lanes}Ret<" in kernel.get_kernel_source()
+    tdtype = getattr(torch, str(dtype))
+    dst = torch.arange(1, lanes + 1, dtype=tdtype, device="xpu")
+    val = 10 * dst
+    expected_prev, expected_dst = dst.clone(), dst + val
+    prev = torch.zeros_like(dst)
+    kernel(dst, val, prev)
+    torch.testing.assert_close(prev, expected_prev)
+    torch.testing.assert_close(dst, expected_dst)
+
+
 if __name__ == "__main__":
     tilelang.testing.main()

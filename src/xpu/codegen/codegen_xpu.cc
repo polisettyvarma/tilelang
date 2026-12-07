@@ -1018,6 +1018,14 @@ void CodeGenTileLangXPU::VisitExpr_(const CallNode *op, std::ostream &os) {
     print_call_stmt("AtomicAddx2");
   } else if (op->op.same_as(tl::atomic_addx4_elem_op())) {
     print_call_stmt("AtomicAddx4");
+  } else if (op->op.same_as(tl::atomic_addx2_ret_elem_op()) ||
+             op->op.same_as(tl::atomic_addx4_ret_elem_op())) {
+    // The previous values come back as the call's vector type.
+    std::ostringstream vec;
+    PrintType(op->dtype, vec);
+    bool x2 = op->op.same_as(tl::atomic_addx2_ret_elem_op());
+    print_call(std::string(x2 ? "AtomicAddx2Ret<" : "AtomicAddx4Ret<") +
+               vec.str() + ">");
   } else if (op->op.same_as(tl::atomic_load_elem_op())) {
     print_call("AtomicLoad");
   } else if (op->op.same_as(tl::atomic_store_elem_op())) {
