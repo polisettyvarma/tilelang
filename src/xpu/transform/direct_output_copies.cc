@@ -12,26 +12,38 @@
  * On Intel Xe2, L1 cache and shared local memory (SLM) share one array per
  * Xe core, so a kernel's SLM is carved out of the L1 for its whole run. Once
  * GemmGlobalOperands feeds the GEMMs from global memory, such a staging
- * buffer is often the kernel's only SLM. It is used once, after the main
- * loop, but the main loop runs with a smaller L1 under its 2D block loads.
- * On BMG, storing the fragment directly is faster in every case measured:
- * flash attention 128x128 tiles 40.5 -> 52.2 TFLOPS, fp16 GEMM 256x128
- * tiles 55.6 -> 81.3 TFLOPS (docs/compiler_internals/xpu_backend_design.md).
+ * buffer is often most or all of the kernel's SLM. It is used once, after
+ * the main loop, but the main loop runs with a smaller L1 under its 2D block
+ * loads. On BMG, storing the fragment directly makes:
+ *  - flash attention with 128x128 tiles go from 40.5 to 52.2 TFLOPS;
+ *  - a fp16 GEMM with 256x128 tiles go from 55.6 to 81.3 TFLOPS;
+ *  - the attention backward kernel 9% faster. It keeps 4 KB of other SLM
+ *    beside 32 KB of dK and dV staging.
+ * See docs/compiler_internals/xpu_backend_design.md.
  *
- * The pass rewrites the pair into T.copy(acc_o, Output[...]) and drops the
- * shared buffer. It fires only when the result is the same and no SLM is
- * left that the staging buffer could share the cost with:
+ * The pass rewrites the pair into T.copy(acc_o, Output[...]), or
+ * T.atomic_add(Output[...], acc_o), and drops the shared buffer. It fires
+ * only when the result is the same and the staging buffers make up most of
+ * the kernel's SLM:
  *
  *  - a T.copy writes the whole shared buffer from a fragment of the same
- *    shape, and a later T.copy in the same statement sequence reads the
- *    whole buffer into a global tensor of the buffer's element type;
+ *    shape, and a later T.copy or T.atomic_add in the same statement
+ *    sequence reads the whole buffer into a global tensor of the buffer's
+ *    element type;
  *  - nothing else uses the shared buffer, and nothing between the copies
  *    uses the fragment or the global tensor;
- *  - every shared buffer of the kernel is such a staging buffer. Kernels
- *    that keep SLM for other work (the shared-operand GEMM path, reductions)
- *    are left alone; there the staged store measured faster.
+ *  - the kernel's staging buffers are at least kMinStagingShare times the
+ *    size of its other shared buffers. A staging buffer is live only after
+ *    the main loop, so shared-memory merging can place it over buffers that
+ *    are dead by then: it grows the kernel's SLM only by how much it is
+ *    larger. With shared GEMM operands (other SLM 0.75x the staging), the
+ *    staged store measured faster: fp16 GEMM 71.7 vs 58.7 TFLOPS.
+ *
+ * It runs after software pipelining, so the other buffers' sizes include
+ * their pipeline stages.
  */
 
+#include "op/atomic_add.h"
 #include "op/builtin.h"
 #include "op/copy.h"
 #include "op/utils.h"
@@ -55,6 +67,10 @@ namespace {
 
 using xpu::AsTileCall;
 using xpu::BufferUseCounter;
+
+// The staging buffers must be at least this many times the size of the
+// kernel's other shared buffers (see the file comment).
+constexpr int64_t kMinStagingShare = 4;
 
 // A staging pair: the copy into the shared buffer and the copy out of it.
 struct StagedStore {
@@ -95,23 +111,36 @@ public:
       : uses_(std::move(uses)) {}
 
   std::unordered_map<const VarNode *, StagedStore> staged;
-  std::unordered_set<const VarNode *> shared;
+  // Bytes of each shared buffer, or -1 if its shape is not static.
+  std::unordered_map<const VarNode *, int64_t> shared;
 
 private:
   void VisitStmt_(const SBlockNode *op) final {
     for (const Buffer &buf : op->alloc_buffers) {
-      if (IsSharedBuffer(buf)) {
-        shared.insert(buf->data.get());
-      }
+      AddShared(buf);
     }
     StmtVisitor::VisitStmt_(op);
   }
 
   void VisitStmt_(const AllocBufferNode *op) final {
-    if (IsSharedBuffer(op->buffer)) {
-      shared.insert(op->buffer->data.get());
-    }
+    AddShared(op->buffer);
     StmtVisitor::VisitStmt_(op);
+  }
+
+  void AddShared(const Buffer &buf) {
+    if (!IsSharedBuffer(buf)) {
+      return;
+    }
+    int64_t bytes = buf->dtype.bytes() * buf->dtype.lanes();
+    for (const PrimExpr &dim : buf->shape) {
+      const auto *imm = dim.as<IntImmNode>();
+      if (imm == nullptr) {
+        bytes = -1;
+        break;
+      }
+      bytes *= imm->value;
+    }
+    shared[buf->data.get()] = bytes;
   }
 
   void VisitStmt_(const SeqStmtNode *op) final {
@@ -145,7 +174,12 @@ private:
     if (j == seq.size()) {
       return;
     }
+    // The copy out, or an atomic add of the buffer into the output (as in
+    // GQA backward's dK and dV); either takes (src, dst).
     auto load = AsTileCall(seq[j], Copy::Get());
+    if (!load) {
+      load = AsTileCall(seq[j], AtomicAdd::Get());
+    }
     if (!load || load.value()->args.size() < 2) {
       return;
     }
@@ -174,13 +208,19 @@ public:
   static PrimFunc Rewrite(PrimFunc func) {
     StagedStoreFinder finder(BufferUseCounter::Count(func->body));
     finder(func->body);
-    if (finder.staged.empty() || finder.staged.size() != finder.shared.size()) {
+    if (finder.staged.empty()) {
       return func;
     }
-    for (const VarNode *var : finder.shared) {
-      if (!finder.staged.count(var)) {
+    int64_t staging = 0;
+    int64_t other = 0;
+    for (const auto &[var, bytes] : finder.shared) {
+      if (bytes < 0) {
         return func;
       }
+      (finder.staged.count(var) ? staging : other) += bytes;
+    }
+    if (staging < kMinStagingShare * other) {
+      return func;
     }
     DirectOutputCopyRewriter rewriter;
     for (const auto &[var, pair] : finder.staged) {
@@ -201,12 +241,11 @@ private:
     if (it == loads_.end()) {
       return StmtExprMutator::VisitStmt_(op);
     }
-    // T.copy(fragment, global), keeping the outgoing copy's options.
-    Call load = AsTileCall(GetRef<Stmt>(op), Copy::Get()).value();
+    // The outgoing copy or atomic add, with its options, now reading the
+    // fragment the incoming copy read.
+    Call load = Downcast<Call>(op->value);
     Call store =
-        AsTileCall(GetRef<Stmt>(static_cast<const EvaluateNode *>(it->second)),
-                   Copy::Get())
-            .value();
+        Downcast<Call>(static_cast<const EvaluateNode *>(it->second)->value);
     load.CopyOnWrite()->args.Set(0, store->args[0]);
     return Evaluate(load);
   }

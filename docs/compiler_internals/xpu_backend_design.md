@@ -1454,7 +1454,7 @@ The rewrite fires only when it is exact. Tests that cover the shared path set th
 
 **Output stores without SLM (2026-12-07).** With global operands, forward attention at the examples' tiles ran at 77–78% of SDPA, while 256x32/512 ran at 99%. The main loops are not the reason: per DPAS, the bn=64 loop issues fewer instructions than the bn=32 one, and none spill. The reason is the epilogue's shared buffer. The examples write `T.copy(acc_o, O_shared)` and then `T.copy(O_shared, Output[...])`, and once GemmGlobalOperands has removed Q, K and V from SLM, `O_shared` (BM × D × 2 bytes) is the kernel's only SLM. An Xe core's L1 cache and SLM share one array, so that buffer shrinks the L1 for the whole kernel, and the main loop's 2D block loads of K and V go through that L1. Padding the SLM of 128x64/256 from 32 to 33 KB, with the same two work-groups per core, drops it from 82% to 68% of SDPA. GEMMs whose kernels stage C the same way lose as much.
 
-The new XPU pass `DirectOutputCopies` (`src/xpu/transform/direct_output_copies.cc`, right after GemmGlobalOperands) turns such a pair into `T.copy(acc_o, Output[...])` and drops the buffer. It fires only when the result is the same and every shared buffer left in the kernel is such a staging buffer. Kernels that use SLM for other work keep the staged store, which is faster there (the epilogue study above). That includes the shared-operand path. Warmed medians, B60, B1 H32 S4096 D128, fast math, TFLOPS (percent of SDPA in the same run):
+The new XPU pass `DirectOutputCopies` (`src/xpu/transform/direct_output_copies.cc`) turns such a pair into `T.copy(acc_o, Output[...])` and drops the buffer. It runs after software pipelining, just before layout inference. It fires only when the result is the same and the kernel's staging buffers are at least 4x the size of its other shared buffers (the rule is explained in "Backward and the size rule" below). Warmed medians, B60, B1 H32 S4096 D128, fast math, TFLOPS (percent of SDPA in the same run):
 
 | bhsd fp16 tile | non-causal, staged | non-causal, direct | causal, staged | causal, direct |
 | --- | --- | --- | --- | --- |
@@ -1477,7 +1477,30 @@ With the change, the example kernels (`bench_ex` tiles) run at 78–118% of SDPA
 | 256x128, bf16 | 57.1 | 84.3 | ≈ 89.5 |
 | 128x128 (128 threads), bf16 | 50.7 | 60.7 | ≈ 89.5 |
 
-The direct copy stores each fragment element on its own, 32 contiguous bytes per sub-group. Attention backward, which keeps SLM, is unchanged (29.1, 33.1 and 33.1 ms for the bhsd, bshd and GQA examples).
+The direct copy stores each fragment element on its own, 32 contiguous bytes per sub-group.
+
+*Backward and the size rule.* A first version fired only when the staging buffers were all of the kernel's SLM. That left the attention backward kernel alone: besides 32 KB of dK and dV staging, it keeps 4.3 KB of real SLM (dS for the dQ GEMM, plus the lse and Δ rows). Storing dK and dV directly shrinks its SLM to 4.3 KB and makes it 9% faster (28.4 → 25.8 ms at 64x32/128, fp16 and bf16 alike). The cost depends on how much SLM the staging adds. A staging buffer is live only after the main loop, so shared-memory merging places it over buffers that are dead by then, and it grows the kernel's SLM only by how much it is larger. On the shared-operand path, where the A and B stages are about as large as C, the staged store wins. Same run, warmed, TFLOPS:
+
+| shared-operand kernel | staged | direct |
+| --- | --- | --- |
+| fp16 GEMM 4096³, 256x128/256, 2 stages | 71.7 | 58.7 |
+| bf16 GEMM, same | 73.4 | 58.8 |
+| fp16 GEMM, 128x128/128 | 60.3 | 57.4 |
+| fp16 attention, 128x64/256 | 20.3 | 20.5 |
+| bf16 attention, 128x32/256, 2 stages | 25.7 | 26.8 |
+
+So the pass fires when the staging buffers are at least 4x the other shared buffers. The measured cases are 0 (global-operand forward and GEMMs) and 0.13 (backward) on the direct side, and 0.75 (shared GEMM) and 2–3 (shared attention) on the staged side. The outgoing operation may also be a `T.atomic_add` of the buffer into the output, as in the GQA backward's dK and dV; it then reads the fragment. The backward examples end to end, B1 H32 S4096 D128 (GQA: 8 KV heads), same run, ms (percent of SDPA):
+
+| example | fp16 staged | fp16 direct | bf16 staged | bf16 direct |
+| --- | --- | --- | --- | --- |
+| bhsd | 29.0 (60%) | 26.2 (67%) | 29.1 (61%) | 26.5 (68%) |
+| bshd | 32.2 (57%) | 29.3 (63%) | 32.1 (59%) | 29.7 (63%) |
+| GQA | 32.3 (59%) | 29.2 (65%) | 32.1 (60%) | 29.6 (65%) |
+| bhsd, causal | 16.0 (118%) | 14.6 (130%) | 15.9 (122%) | 16.2 (120%) |
+| bshd, causal | 18.5 (108%) | 16.9 (118%) | 18.5 (110%) | 17.1 (121%) |
+| GQA, causal | 18.4 (111%) | 16.6 (123%) | 18.4 (113%) | 16.9 (123%) |
+
+Errors against an fp32 reference are unchanged (at most 1e-3 for fp16, 6e-3 for bf16). The one loss, bf16 causal bhsd (+2%), is in the main loop rather than the epilogue: the two dtypes emit the same epilogue, register allocation is the same (256 GRF, 1.7 KB spill), and fp16 gains 9% on the same tile.
 
 Two smaller findings from the same study:
 - In Q·Kᵀ with bn ≥ 64, the emitter staged B per group of two block loads and reused one register slice for every group, although the array has room for all of them. The next group's loads then waited for the previous DPAS. Block-load groups now get their own slots (`slot` in `ldmatrix_b` and `b_slot` in `dpas`). The per-element fallback still reuses the first one. Same run, before → after: the example's default 64x64/128 goes from 44.3 to 47.3 TFLOPS (84% → 90% of SDPA), causal from 35.0 to 36.4 (80% → 83%), and 128x64/256 from 48.5 to 49.2. Other attention tiles and the 4096³ GEMMs (fp16, bf16 and int8, B and Bᵀ) are unchanged within 1%.

@@ -16,11 +16,11 @@ def GemmGlobalOperands():
 
 
 def DirectOutputCopies():
-    """Store output fragments straight to global memory instead of through a
-    shared staging buffer, when that buffer would be the kernel's only shared
-    memory (src/xpu/transform/direct_output_copies.cc lists the conditions).
-    On Xe2, shared local memory is carved out of the L1 cache, so the buffer
-    would shrink the cache for the whole kernel.
+    """Store output fragments straight to global memory instead of through
+    shared staging buffers, when those buffers are most of the kernel's
+    shared memory (src/xpu/transform/direct_output_copies.cc lists the
+    conditions). On Xe2, shared local memory is carved out of the L1 cache,
+    so the buffers would shrink the cache for the whole kernel.
 
     Returns
     -------

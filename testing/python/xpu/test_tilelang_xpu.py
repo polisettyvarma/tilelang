@@ -728,35 +728,69 @@ def test_xpu_direct_output_copies():
     assert "void* Cs = " in src
 
 
-@pytest.mark.parametrize("case", ["other_shared", "second_reader", "cast_out"])
-def test_xpu_direct_output_copies_declines(case):
+def _staged_epilogue(case):
     M = N = K = 256
     BM = BN = 64
     out_dtype = T.float16 if case == "cast_out" else T.float32
+    bias_cols = 2048 if case == "large_other_shared" else BN
 
     @T.prim_func
     def main(
         A: T.Tensor((M, K), T.float16),
         B: T.Tensor((K, N), T.float16),
-        Bias: T.Tensor((N,), T.float32),
+        Bias: T.Tensor((N // BN, bias_cols), T.float32),
         C: T.Tensor((M, N), out_dtype),
         D: T.Tensor((M, N), T.float32),
     ):
         with T.Kernel(N // BN, M // BM, threads=128) as (bx, by):
-            bias = T.alloc_shared((BN,), T.float32)
+            bias = T.alloc_shared((bias_cols,), T.float32)
             Cl = T.alloc_fragment((BM, BN), T.float32)
             Cs = T.alloc_shared((BM, BN), T.float32)
             T.gemm(A[by * BM : (by + 1) * BM, 0:K], B[0:K, bx * BN : (bx + 1) * BN], Cl, clear_accum=True)
-            if case == "other_shared":  # shared memory used for more than staging
-                T.copy(Bias[bx * BN : (bx + 1) * BN], bias)
-                for i, j in T.Parallel(BM, BN):
-                    Cl[i, j] += bias[j]
+            # Shared memory for more than staging: 256 B, or 8 KB beside the 16 KB staging buffer.
+            T.copy(Bias[bx, 0:bias_cols], bias)
+            for i, j in T.Parallel(BM, BN):
+                Cl[i, j] += bias[j]
             T.copy(Cl, Cs)
-            T.copy(Cs, C[by * BM, bx * BN])  # float32 -> float16 for cast_out
+            if case == "atomic_out":
+                T.atomic_add(C[by * BM : (by + 1) * BM, bx * BN : (bx + 1) * BN], Cs)
+            else:
+                T.copy(Cs, C[by * BM, bx * BN])  # float32 -> float16 for cast_out
             if case == "second_reader":
                 T.copy(Cs, D[by * BM, bx * BN])
 
-    assert "group_local_memory" in _lower_source(main)
+    return main
+
+
+@pytest.mark.parametrize("case", ["small_other_shared", "atomic_out"])
+def test_xpu_direct_output_copies_beside_small_shared(case):
+    # The staging buffer is most of the kernel's shared memory: it goes, the
+    # 256-byte bias buffer stays (as dK/dV staging beside dS in attention
+    # backward). An atomic add out of the buffer (GQA backward) reads the
+    # fragment instead.
+    src = _lower_source(_staged_epilogue(case))
+    assert "void* Cs = " not in src and "bias" in src and "group_local_memory" in src
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_direct_output_copies_atomic_add():
+    kernel = tilelang.compile(_staged_epilogue("atomic_out"), target="xpu")
+    assert "Cs" not in kernel.get_kernel_source()
+    a = torch.randn(256, 256, device="xpu", dtype=torch.float16)
+    b = torch.randn(256, 256, device="xpu", dtype=torch.float16)
+    bias = torch.randn(4, 64, device="xpu", dtype=torch.float32)
+    c = torch.ones(256, 256, device="xpu", dtype=torch.float32)
+    d = torch.zeros(256, 256, device="xpu", dtype=torch.float32)
+    kernel(a, b, bias, c, d)
+    # Column n of tile bx = n // 64 adds Bias[bx, n % 64]; C starts at 1, so the add accumulates.
+    ref = 1 + a.float() @ b.float() + bias.flatten()[None, :]
+    torch.testing.assert_close(c, ref, atol=0.5, rtol=1e-2)
+
+
+@pytest.mark.parametrize("case", ["large_other_shared", "second_reader", "cast_out"])
+def test_xpu_direct_output_copies_declines(case):
+    src = _lower_source(_staged_epilogue(case))
+    assert "Cs" in src
 
 
 @tilelang.testing.requires_xpu
