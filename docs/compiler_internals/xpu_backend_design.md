@@ -1531,7 +1531,13 @@ The rule, the default when `tl.xpu_dpas_software_pipeline` is unset (True or Fal
 | bshd, causal | 16.9 (118%) | 16.3 (122%) | 17.1 (119%) | 16.1 (129%) |
 | GQA, causal | 16.8 (122%) | 16.2 (127%) | 16.8 (124%) | 16.1 (129%) |
 
-Errors against the fp32 reference are unchanged. bf16 causal bhsd, the one case that lost with direct output copies, now gains 15%. Stall sampling (`unitrace --stall-sampling`), which would show the waiting instructions, hangs in `zeInit` on this driver: the Xe observation ioctl does not return.
+Errors against the fp32 reference are unchanged. bf16 causal bhsd, the one case that lost with direct output copies, now gains 15%.
+
+**Where the non-causal backward time goes (2026-12-07).** Per-kernel counters on the bhsd backward kernel (64x32/128, fp16 / bf16, unitrace `-q`), with one part removed at a time in the source. The base runs at 25.1 / 25.2 ms. Without the dQ atomics it takes 18.0 / 17.8 ms; IGC then drops the dQ GEMM too, and the dQ GEMM alone costs about 1.4 ms. The atomics are 235M of the kernel's 522M sends, and without them the L1 hit rate goes from 80% to 89%. The rest of the kernel, four GEMMs and the softmax gradient, takes about as long as SDPA's whole backward (17.2 ms). So the gap to SDPA is mostly the cost of accumulating dQ with atomics. Each call adds 64 times into the 64 MB fp32 dQ, about 4.2 GB of atomic traffic. Two backend-side ways to cheapen the atomics did not help:
+- *One cache line per atomic.* The example's dQ layout (built for an 8x8 MMA fragment) makes each 16-lane atomic touch four lines with 16 bytes each. Regrouping the values with sub-group shuffles, so that each atomic writes one line, is correct but makes the kernel 1.8x slower. With line-contiguous addresses and no shuffles (wrong values, timing only), it is still 5% slower than the base. Lines per message are not the cost.
+- *Less contention.* Starting each work-group's loop at a different query block, so that the 64 work-groups of a head do not add into the same rows at once: fp16 −1.5%, bf16 +19% (IGC spills more).
+
+The atomics already are native relaxed `atomic_fadd` with no return value. Closing the gap needs fewer atomics, for example dQ in a separate pass, which is a change to the example's algorithm. Stall sampling (`unitrace --stall-sampling`), which would show the waiting instructions, hangs in `zeInit` on this driver: the Xe observation ioctl does not return.
 
 ## 10. Risks & Open Questions
 
