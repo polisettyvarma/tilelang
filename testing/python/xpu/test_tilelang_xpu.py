@@ -2268,5 +2268,155 @@ def test_xpu_misaligned_arguments_never_corrupt(name, dtype, offset_bytes, which
         torch.testing.assert_close(got.float(), want.float(), atol=tol, rtol=tol)
 
 
+# Partial tiles. Shapes that are not multiples of the kernel's tiles leave the
+# last tiles partly outside the tensors: those reads must give zeros (or be
+# skipped) and those writes must be dropped. Each output sits between guard
+# bands holding a sentinel, so a write past the tensor is caught as well as a
+# wrong value.
+
+_GUARD_ELEMS = 256
+_SENTINEL = 777.0
+
+
+def _edge_copy(dtype, M, N, BM=32, BN=64):
+    @T.prim_func
+    def main(A: T.Tensor((M, N), dtype), Out: T.Tensor((M, N), dtype)):
+        with T.Kernel(T.ceildiv(N, BN), T.ceildiv(M, BM), threads=128) as (bx, by):
+            F = T.alloc_fragment((BM, BN), dtype)
+            T.copy(A[by * BM, bx * BN], F)
+            for i, j in T.Parallel(BM, BN):
+                F[i, j] = F[i, j] * 2
+            T.copy(F, Out[by * BM, bx * BN])
+
+    return main, lambda a: [a * 2]
+
+
+def _edge_shared_copy(dtype, M, N, BM=32, BN=64):
+    @T.prim_func
+    def main(A: T.Tensor((M, N), dtype), Out: T.Tensor((M, N), dtype)):
+        with T.Kernel(T.ceildiv(N, BN), T.ceildiv(M, BM), threads=128) as (bx, by):
+            S = T.alloc_shared((BM, BN), dtype)
+            T.copy(A[by * BM, bx * BN], S)
+            T.copy(S, Out[by * BM, bx * BN])
+
+    return main, lambda a: [a]
+
+
+def _edge_row_sum(dtype, M, N, BM=4, BN=128):
+    @T.prim_func
+    def main(A: T.Tensor((M, N), dtype), Out: T.Tensor((M,), T.float32)):
+        with T.Kernel(T.ceildiv(M, BM), threads=128) as bx:
+            F = T.alloc_fragment((BM, BN), T.float32)
+            s = T.alloc_fragment((BM,), T.float32)
+            T.clear(s)
+            for n in T.serial(T.ceildiv(N, BN)):
+                T.copy(A[bx * BM, n * BN], F)
+                T.reduce_sum(F, s, dim=1, clear=False)
+            T.copy(s, Out[bx * BM])
+
+    return main, lambda a: [a.float().sum(1)]
+
+
+def _edge_cumsum(dtype, M, N, BM=4, BN=128):
+    @T.prim_func
+    def main(A: T.Tensor((M, N), dtype), Out: T.Tensor((M, N), T.float32)):
+        with T.Kernel(T.ceildiv(M, BM), threads=128) as bx:
+            S = T.alloc_shared((BM, BN), T.float32)
+            T.copy(A[bx * BM, 0], S)
+            T.cumsum(src=S, dim=1)
+            T.copy(S, Out[bx * BM, 0])
+
+    return main, lambda a: [a.float().cumsum(1)]
+
+
+def _edge_atomic(dtype, M, N, BM=16, BN=64):
+    @T.prim_func
+    def main(A: T.Tensor((M, N), dtype), Out: T.Tensor((N,), T.float32)):
+        with T.Kernel(T.ceildiv(N, BN), T.ceildiv(M, BM), threads=128) as (bx, by):
+            F = T.alloc_fragment((BM, BN), T.float32)
+            T.copy(A[by * BM, bx * BN], F)
+            for i, j in T.Parallel(BM, BN):
+                if by * BM + i < M and bx * BN + j < N:
+                    T.atomic_add(Out[bx * BN + j], F[i, j])
+
+    return main, lambda a: [a.float().sum(0)]
+
+
+def _edge_gemm(staged_out=False):
+    def make(dtype, M, N, K):
+        func = _gemm(M, N, K, 64, 64, 32, dtype, threads=128, staged_out=staged_out)
+        return func, lambda a, b: [a.float() @ b.float()]
+
+    return make
+
+
+# name: (kernel, shapes as (M, N) or (M, N, K), output dtype, pass configs)
+_EDGE_KERNELS = {
+    "copy": (_edge_copy, [(70, 64), (70, 100)], None, {}),
+    "shared_copy": (_edge_shared_copy, [(70, 64), (70, 100)], None, {}),
+    "row_sum": (_edge_row_sum, [(70, 256), (70, 300)], torch.float32, {}),
+    "cumsum": (_edge_cumsum, [(70, 128), (70, 100)], torch.float32, {}),
+    "atomic": (_edge_atomic, [(70, 64), (70, 100)], torch.float32, {}),
+    "gemm_shared": (_edge_gemm(), [(200, 128, 64), (200, 136, 72)], torch.float32, SHARED_OPERANDS),
+    "gemm_global": (_edge_gemm(), [(200, 128, 64), (200, 136, 72)], torch.float32, GLOBAL_OPERANDS),
+    "gemm_staged_out": (_edge_gemm(staged_out=True), [(200, 128, 64), (200, 136, 72)], torch.float32, {}),
+}
+
+
+def _guarded(shape, dtype):
+    """A zeroed tensor of `shape` between two bands of _SENTINEL, and the storage."""
+    numel = 1
+    for extent in shape:
+        numel *= extent
+    storage = torch.full((numel + 2 * _GUARD_ELEMS,), _SENTINEL, dtype=dtype, device="xpu")
+    view = storage[_GUARD_ELEMS : _GUARD_ELEMS + numel].view(shape)
+    view.zero_()
+    return view, storage
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("name", list(_EDGE_KERNELS))
+@pytest.mark.parametrize("dtype", [T.float16, T.bfloat16, T.float32])
+@pytest.mark.parametrize("shape_index", [0, 1], ids=["rows_partial", "all_partial"])
+def test_xpu_partial_tiles_stay_inside_tensors(name, dtype, shape_index):
+    make, shapes, out_dtype, pass_configs = _EDGE_KERNELS[name]
+    if name.startswith("gemm") and dtype == T.float32:
+        pytest.skip("fp32 GEMMs use FMA, which the copy kernels cover")
+    tdtype = _TORCH_DTYPES[dtype]
+    out_dtype = out_dtype or tdtype
+    shape = shapes[shape_index]
+    func, reference = make(dtype, *shape)
+    kernel = tilelang.compile(func, target="xpu", pass_configs=pass_configs)
+    if name.startswith("gemm"):
+        M, N, K = shape
+        inputs = [torch.randn(M, K, device="xpu").to(tdtype), torch.randn(K, N, device="xpu").to(tdtype)]
+        out_shapes = [(M, N)]
+    else:
+        M, N = shape
+        inputs = [torch.randn(M, N, device="xpu").to(tdtype)]
+        out_shapes = {"row_sum": [(M,)], "atomic": [(N,)]}.get(name, [(M, N)])
+    outputs = [_guarded(s, out_dtype) for s in out_shapes]
+    kernel(*inputs, *[view for view, _ in outputs])
+    torch.xpu.synchronize()
+    for (view, storage), want in zip(outputs, reference(*inputs)):
+        guards = torch.cat([storage[:_GUARD_ELEMS], storage[-_GUARD_ELEMS:]])
+        assert bool((guards == _SENTINEL).all()), "the kernel wrote outside its output"
+        tol = 1e-2 if tdtype == torch.float32 and not name.startswith("gemm") else 5e-2
+        torch.testing.assert_close(view.float(), want.float(), atol=tol, rtol=tol)
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("view", ["transposed", "every_other_column", "column_slice"])
+def test_xpu_strided_views_are_rejected(view):
+    # Kernels take packed tensors; a strided view must fail at the call, not
+    # be read as if it were packed.
+    func, _ = _edge_copy(T.float16, 64, 64)
+    kernel = tilelang.compile(func, target="xpu")
+    base = torch.randn(64, 128, device="xpu").half()
+    a = {"transposed": base[:, :64].t(), "every_other_column": base[:, ::2], "column_slice": base[:, :64]}[view]
+    with pytest.raises(RuntimeError, match="strides"):
+        kernel(a, torch.zeros(64, 64, device="xpu").half())
+
+
 if __name__ == "__main__":
     tilelang.testing.main()
