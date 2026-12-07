@@ -94,6 +94,7 @@ jobs:
               - '!requirements-test-cutedsl.txt'
               - '!requirements-test-rocm.txt'
               - '!requirements-test-metal.txt'
+              - '!requirements-test-xpu.txt'
             run-cutedsl:
               - *default
               - '!examples/ascend/**'
@@ -108,6 +109,7 @@ jobs:
               # so keep requirements-test-cuda.txt enabled for CuTeDSL.
               - '!requirements-test-rocm.txt'
               - '!requirements-test-metal.txt'
+              - '!requirements-test-xpu.txt'
             run-rocm:
               - *default
               - '!examples/!(amd|common|conftest.py|deepseek_v32|grouped_gemm|pytest.ini|seer_attention|topk)/**'
@@ -119,6 +121,7 @@ jobs:
               - '!requirements-test-cuda.txt'
               - '!requirements-test-cutedsl.txt'
               - '!requirements-test-metal.txt'
+              - '!requirements-test-xpu.txt'
             run-metal:
               - *default
               - '!examples/**'
@@ -131,6 +134,7 @@ jobs:
               - '!requirements-test-cuda.txt'
               - '!requirements-test-cutedsl.txt'
               - '!requirements-test-rocm.txt'
+              - '!requirements-test-xpu.txt'
             run-ascend:
               - *default
               - '!examples/!(ascend|conftest.py|pytest.ini)/**'
@@ -141,6 +145,7 @@ jobs:
               - '!requirements-test-cutedsl.txt'
               - '!requirements-test-rocm.txt'
               - '!requirements-test-metal.txt'
+              - '!requirements-test-xpu.txt'
 
       - name: Build test runner matrix
         id: changes

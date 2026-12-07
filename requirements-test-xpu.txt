@@ -1,0 +1,11 @@
+# Lint requirements
+--requirement requirements-lint.txt
+
+# Common test requirements
+--requirement requirements-test.txt
+
+# XPU specific requirements
+# Currently: none. Install an XPU build of PyTorch first, for example
+#   pip install torch --index-url https://download.pytorch.org/whl/xpu
+# The oneAPI DPC++ compiler (icpx) and ocloc come from the oneAPI Base Toolkit,
+# not from pip.
