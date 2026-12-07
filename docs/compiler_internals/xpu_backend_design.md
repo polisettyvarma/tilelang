@@ -1464,6 +1464,8 @@ The new XPU pass `DirectOutputCopies` (`src/xpu/transform/direct_output_copies.c
 | 128x32/256 | 48.9 (93%) | 54.9 (104%) | 35.2 (80%) | 48.8 (111%) |
 | 256x32/512 | 52.1 (99%) | 52.2 (99%) | 46.6 (106%) | 46.7 (107%) |
 
+bf16, same tiles and run (percent of bf16 SDPA): non-causal 64x64/128 goes from 77% to 85%, 128x128/256 from 73% to 94% and 128x32/256 from 72% to 97%; causal from 55% to 81%, 76% to 84% and 77% to 109%. Errors are unchanged.
+
 With the change, the example kernels (`bench_ex` tiles) run at 78–118% of SDPA for bhsd, bshd and GQA, fp16 and bf16, causal and not, for example 62.6 TFLOPS (118%) for bhsd fp16 at 256x32/256. A 4096³ fp16 GEMM that stages C, with 256 threads:
 
 | tile, output | staged | direct | torch |
@@ -1472,6 +1474,8 @@ With the change, the example kernels (`bench_ex` tiles) run at 78–118% of SDPA
 | 256x128, fp32 | 59.9 | 82.4 | 93.4 |
 | 128x128 (128 threads), fp16 | 48.9 | 60.6 | 93.4 |
 | 256x256 (512 threads), fp16 | 68.9 | 81.6 | 93.4 |
+| 256x128, bf16 | 57.1 | 84.3 | ≈ 89.5 |
+| 128x128 (128 threads), bf16 | 50.7 | 60.7 | ≈ 89.5 |
 
 The direct copy stores each fragment element on its own, 32 contiguous bytes per sub-group. Attention backward, which keeps SLM, is unchanged (29.1, 33.1 and 33.1 ms for the bhsd, bshd and GQA examples).
 
