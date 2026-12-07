@@ -15,6 +15,20 @@ def GemmGlobalOperands():
     return _ffi_api.GemmGlobalOperands()  # type: ignore
 
 
+def DirectOutputCopies():
+    """Store output fragments straight to global memory instead of through a
+    shared staging buffer, when that buffer would be the kernel's only shared
+    memory (src/xpu/transform/direct_output_copies.cc lists the conditions).
+    On Xe2, shared local memory is carved out of the L1 cache, so the buffer
+    would shrink the cache for the whole kernel.
+
+    Returns
+    -------
+    fpass : tvm.transform.Pass
+    """
+    return _ffi_api.DirectOutputCopies()  # type: ignore
+
+
 def StagePipelinedCopies():
     """Load a pipelined loop's next stage into registers where its
     ``T.copy(global -> shared)`` was, and store it to shared memory at the end

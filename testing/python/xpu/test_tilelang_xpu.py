@@ -47,8 +47,25 @@ def _softmax(M=64, N=1024, BM=4, threads=256):
     return main
 
 
-def _gemm(M, N, K, BM, BN, BK, dtype, stages=2, threads=128, trans_A=False, trans_B=False, a_regs=False, b_regs=False, accum=T.float32):
-    """C = A @ B; ``a_regs``/``b_regs`` keep that operand in registers instead of shared memory."""
+def _gemm(
+    M,
+    N,
+    K,
+    BM,
+    BN,
+    BK,
+    dtype,
+    stages=2,
+    threads=128,
+    trans_A=False,
+    trans_B=False,
+    a_regs=False,
+    b_regs=False,
+    accum=T.float32,
+    staged_out=False,
+):
+    """C = A @ B; ``a_regs``/``b_regs`` keep that operand in registers instead of shared memory,
+    ``staged_out`` stores C through a shared buffer."""
     a_shape, a_tile = ((K, M), (BK, BM)) if trans_A else ((M, K), (BM, BK))
     b_shape, b_tile = ((N, K), (BN, BK)) if trans_B else ((K, N), (BK, BN))
 
@@ -69,7 +86,12 @@ def _gemm(M, N, K, BM, BN, BK, dtype, stages=2, threads=128, trans_A=False, tran
                 else:
                     T.copy(B[k * BK, bx * BN], Bs)
                 T.gemm(As, Bs, Cl, transpose_A=trans_A, transpose_B=trans_B)
-            T.copy(Cl, C[by * BM, bx * BN])
+            if staged_out:
+                Cs = T.alloc_shared((BM, BN), accum)
+                T.copy(Cl, Cs)
+                T.copy(Cs, C[by * BM, bx * BN])
+            else:
+                T.copy(Cl, C[by * BM, bx * BN])
 
     return main
 
@@ -693,6 +715,60 @@ def test_xpu_gemm_global_operands_pass():
     assert "group_local_memory" not in src
     assert "tl::block_load_2d<2, 16, 32, 1>(A_local" in src and "tl::block_load_2d_vnni<2, 16, 16, 1>(B_local" in src
     assert _lower_source(func) == src
+
+
+def test_xpu_direct_output_copies():
+    # Once the operands come from global memory, the C staging buffer is the
+    # only shared memory left: C is stored straight from the fragment.
+    src = _lower_source(_gemm(256, 256, 256, 64, 64, 32, T.float16, staged_out=True))
+    assert "group_local_memory" not in src
+    assert src == _lower_source(_gemm(256, 256, 256, 64, 64, 32, T.float16))
+    # With shared operands the kernel has shared memory anyway: C stays staged.
+    src = _lower_source(_gemm(256, 256, 256, 64, 64, 32, T.float16, staged_out=True), SHARED_OPERANDS)
+    assert "void* Cs = " in src
+
+
+@pytest.mark.parametrize("case", ["other_shared", "second_reader", "cast_out"])
+def test_xpu_direct_output_copies_declines(case):
+    M = N = K = 256
+    BM = BN = 64
+    out_dtype = T.float16 if case == "cast_out" else T.float32
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, K), T.float16),
+        B: T.Tensor((K, N), T.float16),
+        Bias: T.Tensor((N,), T.float32),
+        C: T.Tensor((M, N), out_dtype),
+        D: T.Tensor((M, N), T.float32),
+    ):
+        with T.Kernel(N // BN, M // BM, threads=128) as (bx, by):
+            bias = T.alloc_shared((BN,), T.float32)
+            Cl = T.alloc_fragment((BM, BN), T.float32)
+            Cs = T.alloc_shared((BM, BN), T.float32)
+            T.gemm(A[by * BM : (by + 1) * BM, 0:K], B[0:K, bx * BN : (bx + 1) * BN], Cl, clear_accum=True)
+            if case == "other_shared":  # shared memory used for more than staging
+                T.copy(Bias[bx * BN : (bx + 1) * BN], bias)
+                for i, j in T.Parallel(BM, BN):
+                    Cl[i, j] += bias[j]
+            T.copy(Cl, Cs)
+            T.copy(Cs, C[by * BM, bx * BN])  # float32 -> float16 for cast_out
+            if case == "second_reader":
+                T.copy(Cs, D[by * BM, bx * BN])
+
+    assert "group_local_memory" in _lower_source(main)
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_direct_output_copies_partial_tile():
+    # 200 rows: the last row tile stores past the end of C only if the
+    # direct copy loses the staged copy's bounds checks.
+    M, N, K = 200, 256, 256
+    kernel = tilelang.compile(_gemm(M, N, K, 64, 64, 32, T.float16, staged_out=True), target="xpu", out_idx=[2])
+    assert "group_local_memory" not in kernel.get_kernel_source()
+    a = torch.randn(M, K, device="xpu", dtype=torch.float16)
+    b = torch.randn(K, N, device="xpu", dtype=torch.float16)
+    torch.testing.assert_close(kernel(a, b), a.float() @ b.float(), atol=0.5, rtol=1e-2)
 
 
 @pytest.mark.parametrize(

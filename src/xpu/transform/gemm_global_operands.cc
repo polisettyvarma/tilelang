@@ -54,6 +54,7 @@
 #include "op/operator.h"
 #include "op/utils.h"
 #include "xpu/op/gemm.h"
+#include "xpu/transform/tile_call_utils.h"
 
 #include <tvm/arith/analyzer.h>
 #include <tvm/ffi/reflection/registry.h>
@@ -74,64 +75,8 @@ using namespace tirx;
 
 namespace {
 
-// References to each buffer's data variable: loads, stores, bare uses (such
-// as access pointers) and mentions in block metadata.
-class BufferUseCounter : public StmtExprVisitor {
-public:
-  static std::unordered_map<const VarNode *, int> Count(const Stmt &stmt) {
-    BufferUseCounter counter;
-    counter(stmt);
-    return std::move(counter.counts_);
-  }
-
-private:
-  void VisitExpr_(const VarNode *op) final { ++counts_[op]; }
-  void VisitExpr_(const BufferLoadNode *op) final {
-    ++counts_[op->buffer->data.get()];
-    StmtExprVisitor::VisitExpr_(op);
-  }
-  void VisitStmt_(const BufferStoreNode *op) final {
-    ++counts_[op->buffer->data.get()];
-    StmtExprVisitor::VisitStmt_(op);
-  }
-  void VisitStmt_(const SBlockNode *op) final {
-    for (const auto &regions : {op->reads, op->writes}) {
-      for (const BufferRegion &region : regions) {
-        ++counts_[region->buffer->data.get()];
-      }
-    }
-    for (const MatchBufferRegion &match : op->match_buffers) {
-      ++counts_[match->source->buffer->data.get()];
-    }
-    // Layout annotations and the like are keyed by buffer or data variable.
-    for (const auto &[key, value] : op->annotations) {
-      if (auto map = value.as<ffi::Map<ffi::Any, ffi::Any>>()) {
-        for (const auto &[k, v] : map.value()) {
-          if (auto buf = k.as<Buffer>()) {
-            ++counts_[buf.value()->data.get()];
-          } else if (auto var = k.as<Var>()) {
-            ++counts_[var.value().get()];
-          }
-        }
-      }
-    }
-    StmtExprVisitor::VisitStmt_(op);
-  }
-
-  std::unordered_map<const VarNode *, int> counts_;
-};
-
-// The tile-op call of `stmt` if it is `Evaluate(op(...))`.
-std::optional<Call> AsTileCall(const Stmt &stmt, const Op &op) {
-  if (const auto *eval = stmt.as<EvaluateNode>()) {
-    if (const auto *call = eval->value.as<CallNode>()) {
-      if (call->op.same_as(op)) {
-        return GetRef<Call>(call);
-      }
-    }
-  }
-  return std::nullopt;
-}
+using xpu::AsTileCall;
+using xpu::BufferUseCounter;
 
 bool ReadsMemory(const PrimExpr &expr) {
   bool reads = false;

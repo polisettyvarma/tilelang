@@ -1145,7 +1145,7 @@ Transposed A trails plain A (62 vs 77 TFLOPS), because each transposed load read
 | stage the tile in SLM, then contiguous 16 B stores | **436** |
 | reference: plain contiguous fp16 writes | 465 |
 
-A 32-wide 16-bit block store gives lane l columns 2l and 2l+1 (probed), not the two DPAS tiles' columns l and l + 16, so full lines need data to move across lanes. Shuffles cost more than they save. The fix is SLM staging, which kernels can already express as `T.copy(C_local, C_shared)` followed by `T.copy(C_shared, C[...])`. In the K = 128 GEMM this cuts the fp16 epilogue from 151 to 99 µs. It needs BM × BN × 2 bytes of SLM, which is 128 KB, all of BMG's, for a 256x256 tile. Doing it automatically is a candidate for a later opt-in pass. The XPU codegen now rejects kernels whose shared memory exceeds the target's `max_shared_memory_per_block` with a clear error. Previously, the driver only reported a module build failure at load time.
+A 32-wide 16-bit block store gives lane l columns 2l and 2l+1 (probed), not the two DPAS tiles' columns l and l + 16, so full lines need data to move across lanes. Shuffles cost more than they save. The fix is SLM staging, which kernels can already express as `T.copy(C_local, C_shared)` followed by `T.copy(C_shared, C[...])`. In the K = 128 GEMM this cuts the fp16 epilogue from 151 to 99 µs. It needs BM × BN × 2 bytes of SLM, which is 128 KB, all of BMG's, for a 256x256 tile. This measures the epilogue alone, with shared operands. Once the operands come from global memory, the staging buffer costs the main loop more than it saves: see "Output stores without SLM" below. The XPU codegen now rejects kernels whose shared memory exceeds the target's `max_shared_memory_per_block` with a clear error. Previously, the driver only reported a module build failure at load time.
 
 **Flash attention (in progress).** The kernel from `examples/flash_attention/example_mha_fwd_bhsd.py`, compiled for XPU without changes, gives correct results on the B60. Measured at B = 1, H = 32, S = 4096, D = 128, fp16, non-causal, against `torch.nn.functional.scaled_dot_product_attention` (52.7 TFLOPS), best tile shown:
 
@@ -1451,6 +1451,33 @@ The shared path spills 2–16 KB at 256 registers, and the global one does not s
 | bf16, Bᵀ | 68.0 | 73.7 | 94.0 |
 
 The rewrite fires only when it is exact. Tests that cover the shared path set the flag to False (`SHARED_OPERANDS` in `testing/python/xpu/test_tilelang_xpu.py`). Attention tiles are fixed by the examples' configs: the roller does not model attention, so there is no tile ranking to tune for them.
+
+**Output stores without SLM (2026-12-07).** With global operands, forward attention at the examples' tiles ran at 77–78% of SDPA, while 256x32/512 ran at 99%. The main loops are not the reason: per DPAS, the bn=64 loop issues fewer instructions than the bn=32 one, and none spill. The reason is the epilogue's shared buffer. The examples write `T.copy(acc_o, O_shared)` and then `T.copy(O_shared, Output[...])`, and once GemmGlobalOperands has removed Q, K and V from SLM, `O_shared` (BM × D × 2 bytes) is the kernel's only SLM. An Xe core's L1 cache and SLM share one array, so that buffer shrinks the L1 for the whole kernel, and the main loop's 2D block loads of K and V go through that L1. Padding the SLM of 128x64/256 from 32 to 33 KB, with the same two work-groups per core, drops it from 82% to 68% of SDPA. GEMMs whose kernels stage C the same way lose as much.
+
+The new XPU pass `DirectOutputCopies` (`src/xpu/transform/direct_output_copies.cc`, right after GemmGlobalOperands) turns such a pair into `T.copy(acc_o, Output[...])` and drops the buffer. It fires only when the result is the same and every shared buffer left in the kernel is such a staging buffer. Kernels that use SLM for other work keep the staged store, which is faster there (the epilogue study above). That includes the shared-operand path. Warmed medians, B60, B1 H32 S4096 D128, fast math, TFLOPS (percent of SDPA in the same run):
+
+| bhsd fp16 tile | non-causal, staged | non-causal, direct | causal, staged | causal, direct |
+| --- | --- | --- | --- | --- |
+| 64x64/128 (the example's default) | 40.8 (77%) | 44.3 (84%) | 25.5 (58%) | 35.0 (80%) |
+| 128x128/256, 2 stages (its autotune config) | 40.5 (77%) | 52.2 (99%) | 34.2 (78%) | 38.1 (87%) |
+| 128x64/256 | 41.2 (78%) | 48.5 (92%) | 35.9 (82%) | 39.5 (90%) |
+| 128x32/256 | 48.9 (93%) | 54.9 (104%) | 35.2 (80%) | 48.8 (111%) |
+| 256x32/512 | 52.1 (99%) | 52.2 (99%) | 46.6 (106%) | 46.7 (107%) |
+
+With the change, the example kernels (`bench_ex` tiles) run at 78–118% of SDPA for bhsd, bshd and GQA, fp16 and bf16, causal and not, for example 62.6 TFLOPS (118%) for bhsd fp16 at 256x32/256. A 4096³ fp16 GEMM that stages C, with 256 threads:
+
+| tile, output | staged | direct | torch |
+| --- | --- | --- | --- |
+| 256x128, fp16 | 55.6 | 81.3 | 93.4 |
+| 256x128, fp32 | 59.9 | 82.4 | 93.4 |
+| 128x128 (128 threads), fp16 | 48.9 | 60.6 | 93.4 |
+| 256x256 (512 threads), fp16 | 68.9 | 81.6 | 93.4 |
+
+The direct copy stores each fragment element on its own, 32 contiguous bytes per sub-group. Attention backward, which keeps SLM, is unchanged (29.1, 33.1 and 33.1 ms for the bhsd, bshd and GQA examples).
+
+Two smaller findings from the same study:
+- In Q·Kᵀ with bn ≥ 64, the emitter stages B per group of two block loads and reuses one register slice for every group, although the array has room for all of them. The next group's loads then wait for the previous DPAS. Separate slices gain 5% at bn=64 (scratch edit of the generated source).
+- Reordering P·V's V loads in the source is fragile under IGC. Loading the first two K steps of V before the softmax gains 17% at 128x64/256 but loses 38% at 64x64/128, with the same per-sub-group code: four work-groups per core instead of two put twice the K/V tiles in L1.
 
 ## 10. Risks & Open Questions
 
