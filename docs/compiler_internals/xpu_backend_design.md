@@ -1269,6 +1269,20 @@ The XPU codegen now unrolls a serial loop of at most 8 iterations whose variable
 
 dQ, dK and dV still match float32 SDPA gradients to within 5e-4 relative.
 
+*Work-group order (2026-12-07).* The backward kernels launch `T.Kernel(heads, ceildiv(S, block_M), batch)`. The device dispatches work-groups with SYCL dimension 2 (`blockIdx.x`) varying fastest, so the 40-odd work-groups resident at once belong to different heads. Each streams its own head's Q and dO, 64 MB at S = 4096 for 32 heads, through an 18 MB L2. Forward attention launches row blocks first and shares one head's K and V instead.
+
+The XPU codegen now numbers work-groups `blockIdx.y` first in that case: `wg = group(2) + group(1) * range(2)`, `bx = wg / range(1)`, `by = wg % range(1)`. Work-groups have no ordering guarantee, so any numbering is valid. `WorkGroupOrderAnalyzer` (`codegen_xpu.cc`) looks at the global accesses whose address uses a long serial loop's variable: the streamed operands, including 2D block loads and atomics. It chooses y-first when some of them depend on `blockIdx.x` and none on `blockIdx.y`. Forward attention and GEMMs keep the launch order: none of the 115 kernels in the survey above changed. Kernels with `T.use_swizzle` and 1-D grids are left alone.
+
+The examples' full backward pass, through their `attention` autograd function: example configs (64x32 tiles, 128 threads), global operands, register-loop unrolling in both columns, B1 H32 S4096 D128, fp16, GQA with 4 query heads per KV head:
+
+| example | non-causal, launch order | y-first | SDPA | causal, launch order | y-first | SDPA |
+| --- | --- | --- | --- | --- | --- | --- |
+| MHA bhsd | 60.3 ms | 29.2 ms | 17.4 ms | 27.7 ms | 16.0 ms | 18.8 ms |
+| MHA bshd | 57.1 ms | 33.1 ms | 18.4 ms | 25.2 ms | 18.8 ms | 19.9 ms |
+| GQA bshd | 53.2 ms | 33.0 ms | 18.9 ms | 21.7 ms | 18.6 ms | 20.4 ms |
+
+Gradients match float32 SDPA to within 1e-3 relative in both orders. Non-causal backward is at 56–60% of SDPA, and causal backward is now faster than SDPA in all three examples. The main kernel alone, at 128x32 with 256 threads, takes 28.3 ms non-causal (61% of SDPA) and 15.0 ms causal (126%).
+
 *Row statistics.* Each `[block_M]` fragment (row max, sum, scale) holds the same values in all 16 lanes of a sub-group. Two codegen changes let IGC keep them compactly, and with them 16 rows per sub-group stops spilling:
 - **Uniform reductions.** `tl::AllReduce` over exactly one sub-group now uses `sycl::reduce_over_group` for sum, max and min of 32- and 64-bit values, instead of a shuffle butterfly (`reduce.h`). IGC knows the group instruction's result is uniform and stores it as a scalar, 16 per register, instead of one copy per lane. Everything computed from such values stays uniform. With 8 rows per sub-group, the last 128 bytes of spill go, and attention goes from 38.7 to 41.3 TFLOPS. With 16 rows, the spill stayed.
 - **Element-wise stores into register arrays.** At 16 rows, the spill came entirely from the rescale `acc_o *= scores_scale`: without it, nothing spilled. Writing its `float4` results as four scalar stores removed the spill: 256x32 with 256 threads went from 20.7 to 42.5 TFLOPS. Through a vector pointer, IGC has to keep the 128-element accumulator in a memory-like layout. The XPU codegen now stores vectors into 32-bit register arrays element by element. 16-bit arrays keep vector stores: for the fp16 P operand, element-wise stores cost 10%. Vector loads made no difference either way.
@@ -1414,8 +1428,6 @@ bf16 matches fp16 within 0.2. The broadcast only costs the shared 32-column tile
 Two stages win exactly where the work-groups per core stay the same. Padding a kernel's SLM allocation and changing nothing else shows the cost: 128x64 at 1 stage drops from 20.4 to 13.2 at 65 KB, 64x64 from 13.1 to 6.1, and 128x32 at 2 stages from 25.7 to 16.2. At equal occupancy the second stage still pays: 128x64 at 2 stages (96 KB, 17.5) beats 1 stage padded to 96 KB (13.2). Spills are not the limit: 128x64 and 64x64 at 1 stage spill 14 KB at 256 registers, more than at 2 stages (1.2 and 4 KB), and are still faster.
 
 Getting the overlap without the SLM would mean loading the next K/V tile into registers and storing it to the single stage behind an extra barrier after the GEMM. That is a variant of StagePipelinedCopies for one-stage loops. It is not done: the global-operand path (`tl.xpu_gemm_global_operands`) needs no SLM for Q, K or V and runs these tiles at 38–52 TFLOPS. With shared operands, choose tiles whose stages fit in 64 KB, such as 128x32/256 at 2 stages.
-
-**Later in Phase 3:** the flash-attention items above (causal block_M = 64, backward).
 
 ## 10. Risks & Open Questions
 

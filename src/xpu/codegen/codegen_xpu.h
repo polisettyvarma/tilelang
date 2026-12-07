@@ -95,6 +95,11 @@ private:
   // Whether some kernel of the module has a work-group barrier in a loop:
   // the preamble then defines TL_XPU_BROADCAST_SUBGROUP_MAX (reduce.h).
   bool broadcast_subgroup_max_{false};
+  // Whether the kernel being emitted numbers its work-groups blockIdx.y
+  // first (WorkGroupOrderAnalyzer in codegen_xpu.cc), and the variable
+  // holding its linear work-group id.
+  bool y_first_{false};
+  std::string linear_group_;
   // blockIdx.x and blockIdx.y of the kernel being emitted, for T.use_swizzle.
   ffi::Optional<Var> block_idx_vars_[2];
 };

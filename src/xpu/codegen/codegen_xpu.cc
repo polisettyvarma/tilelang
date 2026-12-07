@@ -247,6 +247,131 @@ private:
   std::unordered_set<const VarNode *> unknown_;
 };
 
+// Whether work-groups launched together should differ in blockIdx.y rather
+// than blockIdx.x. The device dispatches work-groups with SYCL dimension 2
+// (blockIdx.x) varying fastest, and those running together share the L2 cache
+// only if they stream the same data. Attention backward iterates over Q and
+// dO tiles of one head (blockIdx.x), and its row blocks are blockIdx.y:
+// launched x-first, the 40-odd resident work-groups stream 32 heads' Q and
+// dO (64 MB at S = 4096) through an 18 MB L2; y-first, they share one head's.
+//
+// "Streamed" accesses are global loads, stores and calls (2D block loads,
+// atomics) whose address uses the variable of a long serial loop (more than
+// 8 iterations, or a dynamic count): the K/V or Q loop, not a prologue or
+// epilogue copy. y-first is chosen when some streamed access depends on
+// blockIdx.x and none on blockIdx.y. Forward attention streams K/V by head
+// (blockIdx.y) and a GEMM streams A by blockIdx.y and B by blockIdx.x, so
+// both keep x-first. Kernels with T.use_swizzle choose their own order, and
+// 1-D grids are left alone.
+class WorkGroupOrderAnalyzer : public StmtExprVisitor {
+public:
+  static bool PreferYFirst(const PrimFunc &f) {
+    WorkGroupOrderAnalyzer analyzer;
+    for (const tirx::Var &param : f->params) {
+      if (param.dtype().is_handle()) {
+        analyzer.globals_.insert(param.get());
+      }
+    }
+    analyzer(f->body);
+    return !analyzer.swizzled_ && analyzer.grid_y_ != 1 &&
+           analyzer.streamed_x_ && !analyzer.streamed_y_;
+  }
+
+private:
+  void VisitStmt_(const AttrStmtNode *op) final {
+    if (op->attr_key == "threadblock_swizzle_pattern") {
+      swizzled_ = true;
+    } else if (op->attr_key == tirx::attr::thread_extent) {
+      const IterVar iv = Downcast<IterVar>(op->node);
+      if (iv->thread_tag == "blockIdx.x") {
+        bx_ = iv->var.get();
+      } else if (iv->thread_tag == "blockIdx.y") {
+        by_ = iv->var.get();
+        const auto *extent = op->value.as<IntImmNode>();
+        grid_y_ = extent != nullptr ? extent->value : -1;
+      }
+    }
+    StmtExprVisitor::VisitStmt_(op);
+  }
+
+  void VisitStmt_(const ForNode *op) final {
+    const auto *extent = op->extent.as<IntImmNode>();
+    const bool long_loop = op->kind == ForKind::kSerial &&
+                           (extent == nullptr || extent->value > 8);
+    if (long_loop) {
+      loops_.insert(op->loop_var.get());
+    }
+    StmtExprVisitor::VisitStmt_(op);
+    if (long_loop) {
+      loops_.erase(op->loop_var.get());
+    }
+  }
+
+  void VisitExpr_(const CallNode *op) final {
+    // A call naming a global buffer (a block load's base pointer, an
+    // atomic's address) is one access over all of its arguments.
+    bool global = false;
+    for (const PrimExpr &arg : op->args) {
+      PostOrderVisit(arg, [&](const ffi::ObjectRef &node) {
+        const auto *var = node.as<VarNode>();
+        global = global || (var != nullptr && globals_.count(var));
+      });
+    }
+    if (global) {
+      Record(ffi::GetRef<PrimExpr>(op));
+      return;
+    }
+    StmtExprVisitor::VisitExpr_(op);
+  }
+
+  void VisitExpr_(const BufferLoadNode *op) final {
+    if (globals_.count(op->buffer->data.get())) {
+      for (const PrimExpr &index : op->indices) {
+        Record(index);
+      }
+    }
+    StmtExprVisitor::VisitExpr_(op);
+  }
+
+  void VisitStmt_(const BufferStoreNode *op) final {
+    if (globals_.count(op->buffer->data.get())) {
+      for (const PrimExpr &index : op->indices) {
+        Record(index);
+      }
+    }
+    StmtExprVisitor::VisitStmt_(op);
+  }
+
+  void Record(const PrimExpr &address) {
+    if (loops_.empty()) {
+      return;
+    }
+    bool streamed = false;
+    bool uses_x = false;
+    bool uses_y = false;
+    PostOrderVisit(address, [&](const ffi::ObjectRef &node) {
+      if (const auto *var = node.as<VarNode>()) {
+        streamed = streamed || loops_.count(var);
+        uses_x = uses_x || var == bx_;
+        uses_y = uses_y || var == by_;
+      }
+    });
+    if (streamed) {
+      streamed_x_ = streamed_x_ || uses_x;
+      streamed_y_ = streamed_y_ || uses_y;
+    }
+  }
+
+  std::unordered_set<const VarNode *> globals_;
+  std::unordered_set<const VarNode *> loops_;
+  const VarNode *bx_{nullptr};
+  const VarNode *by_{nullptr};
+  int64_t grid_y_{1};
+  bool swizzled_{false};
+  bool streamed_x_{false};
+  bool streamed_y_{false};
+};
+
 // Whether a work-group barrier runs inside a loop of `body`, as in a K/V
 // loop over shared-memory tiles (see TL_XPU_BROADCAST_SUBGROUP_MAX in
 // reduce.h).
@@ -326,6 +451,8 @@ void CodeGenTileLangXPU::AddFunction(const GlobalVar &gvar, const PrimFunc &f) {
       GlobalOrderingAnalyzer::NeedsGlobalFence(f, non_restrict);
   broadcast_subgroup_max_ =
       broadcast_subgroup_max_ || HasBarrierInLoop(f->body);
+  y_first_ = WorkGroupOrderAnalyzer::PreferYFirst(f);
+  linear_group_.clear();
   block_idx_vars_[0] = block_idx_vars_[1] = std::nullopt;
   kernel_name_ = static_cast<std::string>(global_symbol.value());
 
@@ -378,10 +505,27 @@ void CodeGenTileLangXPU::BindThreadIndex(const IterVar &iv) {
   if (tag.compare(0, 10, "threadIdx.") == 0 && tag.size() == 11) {
     os << "__tl_item.get_local_id(" << SyclDim(tag[10]) << ")";
   } else if (tag.compare(0, 9, "blockIdx.") == 0 && tag.size() == 10) {
-    os << "__tl_item.get_group(" << SyclDim(tag[9]) << ")";
     if (tag[9] == 'x' || tag[9] == 'y') {
       block_idx_vars_[tag[9] - 'x'] = iv->var;
     }
+    if (y_first_ && (tag[9] == 'x' || tag[9] == 'y')) {
+      // Work-groups are dispatched with dimension 2 varying fastest; number
+      // them in that order and give consecutive ones consecutive blockIdx.y
+      // (WorkGroupOrderAnalyzer).
+      if (linear_group_.empty()) {
+        linear_group_ = name_supply_->FreshName("__tl_group");
+        PrintIndent();
+        stream << "const unsigned int " << linear_group_
+               << " = __tl_item.get_group(2) + __tl_item.get_group(1) * "
+                  "__tl_item.get_group_range(2);\n";
+      }
+      os << "(" << linear_group_ << (tag[9] == 'x' ? " / " : " % ")
+         << "__tl_item.get_group_range(1))";
+      var_idmap_[iv->var.get()] =
+          CastFromTo(os.str(), DataType::UInt(32), iv->var.dtype());
+      return;
+    }
+    os << "__tl_item.get_group(" << SyclDim(tag[9]) << ")";
   } else {
     TVM_FFI_THROW(InternalError)
         << "XPU codegen does not support thread tag " << tag;

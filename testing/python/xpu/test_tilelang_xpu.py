@@ -1120,6 +1120,45 @@ def test_xpu_gemm_k_loops_stay_rolled():
     assert k_loops and not any(k_loops)
 
 
+def _row_sums(stream_by_x, GX=3, GY=5, S=2048, threads=128):
+    """Y[g, by, t] = sum over k of X[g, k * threads + t], where the streamed row
+    g is blockIdx.x (stream_by_x) or blockIdx.y."""
+    rows = GX if stream_by_x else GY
+
+    @T.prim_func
+    def main(X: T.Tensor((rows, S), T.float32), Y: T.Tensor((GX, GY, threads), T.float32)):
+        with T.Kernel(GX, GY, threads=threads) as (bx, by):
+            tx = T.get_thread_binding()
+            acc = T.alloc_local((1,), T.float32)
+            acc[0] = 0
+            for k in T.serial(S // threads):
+                acc[0] += X[bx if stream_by_x else by, k * threads + tx]
+            Y[bx, by, tx] = acc[0]
+
+    return main
+
+
+def test_xpu_work_group_order():
+    # Work-groups that stream data selected by blockIdx.x only (attention
+    # backward's Q and dO, by head) are numbered blockIdx.y first, so that
+    # those running together share it in L2. Others keep the launch order.
+    assert "__tl_group" in _lower_source(_row_sums(True))
+    assert "__tl_group" not in _lower_source(_row_sums(False))
+    assert "__tl_group" not in _lower_source(_gemm(512, 512, 512, 128, 128, 32, T.float16))
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_work_group_order_covers_grid():
+    GX, GY, S, threads = 3, 5, 2048, 128
+    kernel = tilelang.compile(_row_sums(True, GX, GY, S, threads), target="xpu")
+    assert "__tl_group" in kernel.get_kernel_source()
+    x = torch.randn(GX, S, device="xpu")
+    y = torch.zeros(GX, GY, threads, device="xpu")
+    kernel(x, y)
+    ref = x.view(GX, S // threads, threads).sum(1)[:, None, :].expand(GX, GY, threads)
+    torch.testing.assert_close(y, ref, atol=1e-3, rtol=1e-4)
+
+
 def test_xpu_subgroup_max_broadcast_only_with_barriers_in_loops():
     # IGC miscompiles sub-group max reductions in loops over shared-memory
     # tiles behind barriers; the workaround costs kernels without them.
