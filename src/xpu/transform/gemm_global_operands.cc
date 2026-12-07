@@ -42,8 +42,10 @@
  * A pipelined loop (T.Pipelined) whose copies the pass removes loses its
  * num_stages: see VisitStmt_(const ForNode *).
  *
- * The rewrite changes what T.alloc_shared means on XPU (the buffer may no
- * longer exist), so it is off unless tl.xpu_gemm_global_operands is set.
+ * The rewrite changes what T.alloc_shared means on XPU: the buffer may no
+ * longer exist. It is on by default because it makes GEMMs up to 1.4x and
+ * flash attention 2-3x faster on BMG; tl.xpu_gemm_global_operands = False
+ * turns it off.
  */
 
 #include "op/builtin.h"

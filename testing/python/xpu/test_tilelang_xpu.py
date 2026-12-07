@@ -113,6 +113,11 @@ def test_xpu_dialect_exports():
     assert hasattr(T, "Kernel") and hasattr(T, "copy") and hasattr(T, "gemm")
 
 
+# Global operands are on by default; tests of the shared-memory path turn
+# them off.
+SHARED_OPERANDS = {"tl.xpu_gemm_global_operands": False}
+
+
 def _lower_source(func, pass_configs=None):
     target = Target({"kind": "xpu", "arch": "bmg"})
     with target, tvm.transform.PassContext(config=pass_configs or {}):
@@ -217,7 +222,7 @@ def test_xpu_grf_mode_rejects_large_work_groups():
 
 
 def test_xpu_shared_memory_codegen():
-    src = _lower_source(_gemm(128, 128, 64, 64, 64, 32, T.float16))
+    src = _lower_source(_gemm(128, 128, 64, 64, 64, 32, T.float16), SHARED_OPERANDS)
     assert "group_local_memory_for_overwrite<tl::slm_word<" in src
     # The kernel reads A and B and only writes C, so its barriers need not
     # order global memory: they fence shared local memory alone.
@@ -257,7 +262,7 @@ def _pipelined_loop_body(src):
 def test_xpu_pipelined_copies_stage_through_registers(stages):
     # The next stage's global loads go to registers before the GEMM and to
     # shared memory after it, and one barrier per iteration remains.
-    src = _lower_source(_gemm(256, 256, 288, 64, 64, 32, T.float16, stages=stages))
+    src = _lower_source(_gemm(256, 256, 288, 64, 64, 32, T.float16, stages=stages), SHARED_OPERANDS)
     body = _pipelined_loop_body(src)
     assert "As_stage" in body and "Bs_stage" in body
     assert body.index("As_stage") < body.index("tl::dpas_m8n16k16") < body.rindex("As_stage")
@@ -267,7 +272,7 @@ def test_xpu_pipelined_copies_stage_through_registers(stages):
 def test_xpu_bf16_vector_copies_print_as_bits():
     # bfloat16xN is an aggregate; register arrays copied through it ended up
     # in private memory, so plain bf16 copies move 16-bit integer vectors.
-    body = _pipelined_loop_body(_lower_source(_gemm(256, 256, 256, 64, 64, 32, T.bfloat16)))
+    body = _pipelined_loop_body(_lower_source(_gemm(256, 256, 256, 64, 64, 32, T.bfloat16), SHARED_OPERANDS))
     assert "*(ushort8*)(As_stage" in body and "bfloat16x8" not in body
 
 
@@ -277,7 +282,9 @@ def test_xpu_bf16_vector_copies_print_as_bits():
 def test_xpu_pipelined_copies_staged_gemm(stages, trans_B):
     # 9 K tiles: an odd count, so the stage parity changes over the loop.
     M, N, K = 256, 192, 288
-    kernel = tilelang.compile(_gemm(M, N, K, 64, 64, 32, T.float16, stages=stages, trans_B=trans_B), target="xpu")
+    kernel = tilelang.compile(
+        _gemm(M, N, K, 64, 64, 32, T.float16, stages=stages, trans_B=trans_B), target="xpu", pass_configs=SHARED_OPERANDS
+    )
     assert "_stage" in kernel.get_kernel_source()
     a = torch.randn(M, K, device="xpu", dtype=torch.float16)
     b = torch.randn(N, K, device="xpu", dtype=torch.float16)
@@ -302,7 +309,7 @@ def test_xpu_pipelined_copies_staged_gemm(stages, trans_B):
 def test_xpu_gemm_shared_operand_reads(dtype, accum, BK, trans_A, trans_B, a_read, b_read):
     # Shared operands get tile-contiguous layouts and one SLM read per DPAS
     # tile. The reads are read-only accesses: no barrier before each one.
-    src = _lower_source(_gemm(128, 128, 128, 64, 64, BK, dtype, accum=accum, trans_A=trans_A, trans_B=trans_B))
+    src = _lower_source(_gemm(128, 128, 128, 64, 64, BK, dtype, accum=accum, trans_A=trans_A, trans_B=trans_B), SHARED_OPERANDS)
     reads = [line.strip() for line in src.splitlines() if "tl::slm_" in line and "slm_word" not in line]
     assert any(f"tl::{b_read}(B_local" in r for r in reads)
     if a_read is None:
@@ -354,7 +361,7 @@ def test_xpu_gemm_shared_operand_used_twice():
     # Xs can have only one layout: the GEMM that does not get its own reads
     # it element by element through the other's.
     N = 64
-    kernel = tilelang.compile(_shared_by_two_gemms(N), target="xpu", out_idx=[3, 4])
+    kernel = tilelang.compile(_shared_by_two_gemms(N), target="xpu", out_idx=[3, 4], pass_configs=SHARED_OPERANDS)
     src = kernel.get_kernel_source()
     assert "slm_block_read<uint16_t, 8>(A_local" in src and "slm_block_read_vnni<2, 16>(B_local" in src
     x, w1, w2 = (torch.randn(N, N, device="xpu", dtype=torch.float16) for _ in range(3))
@@ -377,7 +384,7 @@ def test_xpu_gemm_shared_operand_both_operands():
             T.gemm(Xs, Xs, Cl, transpose_B=True, clear_accum=True)
             T.copy(Cl, C)
 
-    kernel = tilelang.compile(main, target="xpu", out_idx=[1])
+    kernel = tilelang.compile(main, target="xpu", out_idx=[1], pass_configs=SHARED_OPERANDS)
     src = kernel.get_kernel_source()
     assert "slm_block_read" not in src and "slm_lane_read" not in src
     x = torch.randn(N, N, device="xpu", dtype=torch.float16)
@@ -405,7 +412,7 @@ def test_xpu_gemm_shared_operand_annotated_layout():
                 T.gemm(As, Bs, Cl)
             T.copy(Cl, C[by * BM, bx * BN])
 
-    kernel = tilelang.compile(main, target="xpu", out_idx=[2])
+    kernel = tilelang.compile(main, target="xpu", out_idx=[2], pass_configs=SHARED_OPERANDS)
     src = kernel.get_kernel_source()
     assert "(A_local" not in src and "slm_block_read_vnni<2, 16>(B_local" in src
     a = torch.randn(M, K, device="xpu", dtype=torch.float16)
@@ -678,13 +685,14 @@ GLOBAL_OPERANDS = {"tl.xpu_gemm_global_operands": True}
 
 def test_xpu_gemm_global_operands_pass():
     func = _gemm(256, 256, 256, 64, 64, 32, T.float16, stages=3)
-    # Off by default: operands go through shared memory.
-    src = _lower_source(func)
+    # Off: operands go through shared memory.
+    src = _lower_source(func, SHARED_OPERANDS)
     assert "group_local_memory" in src and "block_load_2d" not in src
-    # On: no shared memory, 2D block loads from A and B.
+    # On, the default: no shared memory, 2D block loads from A and B.
     src = _lower_source(func, GLOBAL_OPERANDS)
     assert "group_local_memory" not in src
     assert "tl::block_load_2d<2, 16, 32, 1>(A_local" in src and "tl::block_load_2d_vnni<2, 16, 16, 1>(B_local" in src
+    assert _lower_source(func) == src
 
 
 @pytest.mark.parametrize(
@@ -734,7 +742,7 @@ def test_xpu_gemm_global_operands_pass_unpipelines_loop():
                     Cl[i, j] += bias[j]
             T.copy(Cl, C[by * BM, bx * BN])
 
-    assert "(k & 1)" in _lower_source(main)
+    assert "(k & 1)" in _lower_source(main, SHARED_OPERANDS)
     src = _lower_source(main, GLOBAL_OPERANDS)
     assert "block_load_2d<" in src and "& 1)" not in src
 
@@ -1163,7 +1171,7 @@ def test_xpu_subgroup_max_broadcast_only_with_barriers_in_loops():
     # IGC miscompiles sub-group max reductions in loops over shared-memory
     # tiles behind barriers; the workaround costs kernels without them.
     define = "#define TL_XPU_BROADCAST_SUBGROUP_MAX"
-    assert define in _lower_source(_causal_attention(512, 128, 128, 32, 256, stages=2))
+    assert define in _lower_source(_causal_attention(512, 128, 128, 32, 256, stages=2), SHARED_OPERANDS)
     src = _lower_source(_causal_attention(512, 128, 128, 32, 256), pass_configs={"tl.xpu_gemm_global_operands": True})
     assert "barrier(" not in _pipelined_loop_body(src) and define not in src
 
@@ -1174,7 +1182,9 @@ def test_xpu_shared_causal_attention_row_max(dtype):
     # Shared K/V tiles, 32 columns, 2 stages: without the broadcast in
     # reduce.h, rows 1-7 of each sub-group's 8 came out NaN.
     S, D = 512, 128
-    kernel = tilelang.compile(_causal_attention(S, D, 128, 32, 256, dtype=dtype, stages=2), target="xpu", out_idx=[3])
+    kernel = tilelang.compile(
+        _causal_attention(S, D, 128, 32, 256, dtype=dtype, stages=2), target="xpu", out_idx=[3], pass_configs=SHARED_OPERANDS
+    )
     tdt = torch.float16 if dtype == T.float16 else torch.bfloat16
     q, k, v = (torch.randn(1, 2, S, D, dtype=tdt, device="xpu") for _ in range(3))
     ref = torch.nn.functional.scaled_dot_product_attention(q.float(), k.float(), v.float(), is_causal=True)
@@ -1186,7 +1196,7 @@ def test_xpu_gemm_dpas_large_grf():
     # 128 threads on a 128x128 tile spill at the default register file, so the
     # build switches to the 256-register mode; the result must stay correct.
     M = N = K = 512
-    kernel = tilelang.compile(_gemm(M, N, K, 128, 128, 32, T.float16, threads=128), target="xpu", out_idx=[2])
+    kernel = tilelang.compile(_gemm(M, N, K, 128, 128, 32, T.float16, threads=128), target="xpu", out_idx=[2], pass_configs=SHARED_OPERANDS)
     a = torch.randn(M, K, device="xpu", dtype=torch.float16)
     b = torch.randn(K, N, device="xpu", dtype=torch.float16)
     torch.testing.assert_close(kernel(a, b), a.float() @ b.float(), atol=1e-2, rtol=1e-2)

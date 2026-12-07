@@ -1070,7 +1070,7 @@ For fp16, block loads alone reach 48 TFLOPS, and prefetch adds the rest. This me
 
 **16-bit accumulators.** `xpu.dpas` also accepts an fp16 or bf16 C fragment with inputs of the same type (`fp16 += fp16 × fp16`, `bf16 += bf16 × bf16`), as Intel's Triton backend does (`FP16_FP16_FP16_FP16` and `BF16_BF16_BF16_BF16` in `third_party/intel/include/Analysis/DPAS.h`). Previously such kernels fell back to FMA. The kernel's declared accumulator type selects this; fp32 stays the norm. On the B60, a DPAS microbenchmark runs at the same 98.3 TFLOPS with any of the three accumulator types. In a GEMM (4096³, global operands, 256x256x32), the 16-bit accumulator is about 4% faster because C takes half the registers: fp16 80.0 vs 77.1 TFLOPS, bf16 81.7 vs 78.5. A bf16 accumulator travels as raw bits (`short8`) with flags `0x4 | 0x8`. Results move through `memcpy`, because icpx miscompiles element access of the `_Float16` vector the builtin returns (every element reads as element 0).
 
-**Step 2, automatic rewrite (done, off by default).** With `tl.xpu_gemm_global_operands` set, the XPU pass `GemmGlobalOperands` (`src/xpu/transform/gemm_global_operands.cc`) runs before `PipelinePlanning`. It turns `T.copy(global → shared)` followed by `T.gemm` on that shared buffer into `T.gemm` on the global region, and it deletes both the copy and the shared buffer. Unmodified GEMM kernels then reach the step 1 speeds: 4096³ fp16 goes from 24.4 to 75.4 TFLOPS with 128x256x32 and 256 threads, and from 26.4 to 77.2 with 256x256x32 and 512 threads. The pass rewrites an operand only when the result is guaranteed identical:
+**Step 2, automatic rewrite (done, on by default since 2026-12-07).** Unless `tl.xpu_gemm_global_operands` is False, the XPU pass `GemmGlobalOperands` (`src/xpu/transform/gemm_global_operands.cc`) runs before `PipelinePlanning`. It turns `T.copy(global → shared)` followed by `T.gemm` on that shared buffer into `T.gemm` on the global region, and it deletes both the copy and the shared buffer. Unmodified GEMM kernels then reach the step 1 speeds: 4096³ fp16 goes from 24.4 to 75.4 TFLOPS with 128x256x32 and 256 threads, and from 26.4 to 77.2 with 256x256x32 and 512 threads. The pass rewrites an operand only when the result is guaranteed identical:
 
 - the shared buffer has no use besides that copy and the GEMM reads that follow it in the same statement sequence, either directly or nested in a later statement such as a loop (attention copies its Q tile once, before the loop over K/V tiles);
 - nothing in between touches the source tensor, except copies that read it; for a GEMM nested in a later statement, that whole statement must not touch it either, since a later iteration could write it before the next read;
@@ -1078,7 +1078,7 @@ For fp16, block loads alone reach 48 TFLOPS, and prefetch adds the rest. This me
 - the GEMM selects DPAS, and a transposed operand can use transposed block loads (below);
 - the tensor qualifies for 2D block loads: row-major, static shape and contiguous. The copy spans the last dimension (the tile's columns) and at most one other (its rows). Every other dimension, such as batch or head, has extent 1, and its index moves the base pointer. The block load's pitch is the row dimension's stride, so in a `[batch, seq, heads, dim]` tensor a tile `Q[b, s0 : s0 + BM, h, :]` reads rows `heads × dim` elements apart.
 
-Each operand is decided separately. For example, an int8 Aᵀ keeps its shared buffer while B is rewritten. Because the rewrite removes `T.alloc_shared` buffers, it stays opt-in until maintainers review it.
+Each operand is decided separately. For example, an int8 Aᵀ keeps its shared buffer while B is rewritten. Because the rewrite removes `T.alloc_shared` buffers, it was opt-in at first. It is on by default since 2026-12-07 (*Global operands by default* below); setting the flag to False keeps every shared buffer.
 
 **Transposed operands (done).** `Subgroup2DBlockLoadTransposeINTEL` reads 32-bit elements only. With block height 16, lane l receives row y + l of the block (`dst[j] = M[y + l][x + j]`, x in words; probed on the B60). With height 32 the rows of two lanes interleave, so the emitter uses 16. Read as words, a row-major operand stored transposed lands directly in the DPAS layout, with no shuffle:
 
@@ -1344,7 +1344,7 @@ Attention at B = 1, H = 32, S = 4096, fp16, global operands, against SDPA. The b
   Taller tiles read K/V fewer times per FLOP: 256x32/512 runs at 106% of SDPA causal. Small causal tiles therefore depend on the shared path, whose cooperative copies read K/V once per work-group. That path is limited by its synchronous copies.
 - **Choosing a tile:** the roller does not model attention. Its `FlashAttentionTemplate` chains two full GEMMs. The tile, and `tl.xpu_grf_mode`, are left to each kernel's configs and the autotuner.
 
-**Shared operands.** Global operands are opt-in (`tl.xpu_gemm_global_operands`). By default, a kernel stages A and B in SLM, and the GEMM used to read them element by element. Each message moved one 16-bit value per lane, so an fp16 A tile took 8 messages and a B tile 16. At 4096³ with B^T, 256x256x32 and 512 threads, that path ran at 18 TFLOPS. With the A loads removed from the generated source it ran at 46, and with no operand loads at all at 65.
+**Shared operands.** With global operands off (`tl.xpu_gemm_global_operands = False`, the default until 2026-12-07), a kernel stages A and B in SLM, and the GEMM used to read them element by element. Each message moved one 16-bit value per lane, so an fp16 A tile took 8 messages and a B tile 16. At 4096³ with B^T, 256x256x32 and 512 threads, that path ran at 18 TFLOPS. With the A loads removed from the generated source it ran at 46, and with no operand loads at all at 65.
 
 The GEMM now gives each shared operand a layout during layout inference in which every DPAS tile is one contiguous block of SLM. Each tile is then read with one message (`DpasIntrinEmitter.make_slm_layout`, `tl::slm_*` in `tl_templates/xpu/block_io.h`):
 
@@ -1428,6 +1428,29 @@ bf16 matches fp16 within 0.2. The broadcast only costs the shared 32-column tile
 Two stages win exactly where the work-groups per core stay the same. Padding a kernel's SLM allocation and changing nothing else shows the cost: 128x64 at 1 stage drops from 20.4 to 13.2 at 65 KB, 64x64 from 13.1 to 6.1, and 128x32 at 2 stages from 25.7 to 16.2. At equal occupancy the second stage still pays: 128x64 at 2 stages (96 KB, 17.5) beats 1 stage padded to 96 KB (13.2). Spills are not the limit: 128x64 and 64x64 at 1 stage spill 14 KB at 256 registers, more than at 2 stages (1.2 and 4 KB), and are still faster.
 
 Getting the overlap without the SLM would mean loading the next K/V tile into registers and storing it to the single stage behind an extra barrier after the GEMM. That is a variant of StagePipelinedCopies for one-stage loops. It is not done: the global-operand path (`tl.xpu_gemm_global_operands`) needs no SLM for Q, K or V and runs these tiles at 38–52 TFLOPS. With shared operands, choose tiles whose stages fit in 64 KB, such as 128x32/256 at 2 stages.
+
+**Global operands by default (2026-12-07).** `tl.xpu_gemm_global_operands` now defaults to True. Forward attention, bhsd fp16, B1 H32 S4096 D128, fast math, TFLOPS (percent of SDPA: 52.7 non-causal, 43.8 causal):
+
+| tile | shared, non-causal | global, non-causal | shared, causal | global, causal |
+| --- | --- | --- | --- | --- |
+| 64x64/128 (the example's default) | 13.0 (25%) | 41.0 (78%) | 16.3 (37%) | 25.5 (58%) |
+| 128x128/256, 2 stages (its autotune config) | needs 160 KB of SLM | 40.5 (77%) | needs 160 KB of SLM | 34.2 (78%) |
+| 128x64/256 | 20.4 (39%) | 41.2 (78%) | 19.8 (45%) | 35.9 (82%) |
+| 128x32/128 | 13.5 (26%) | 38.5 (73%) | 11.6 (27%) | 36.2 (83%) |
+| 128x32/256 | 20.2 (38%) | 48.4 (92%) | 19.6 (45%) | 35.2 (80%) |
+| 256x32/512 | 21.6 (41%) | 52.1 (99%) | 19.4 (44%) | 46.6 (106%) |
+| 256x64/512 | 21.9 (42%) | 42.1 (80%) | 19.8 (45%) | 38.1 (87%) |
+
+The shared path spills 2–16 KB at 256 registers, and the global one does not spill. The spill comes mostly from reading P·V's B operand with `slm_block_read_vnni`: 16-bit block reads give each lane its column spread over registers, and all eight B tiles of a K step are read before the DPAS. Lane reads in their place, which give wrong values, cut 64x64's spill from 14 KB to 2.8 KB but gain only 11% (12.9 → 14.3 TFLOPS). The shared path is limited by SLM bandwidth, so the spill is not worth fixing. GEMMs, 4096³ with 256x128x32 tiles and 256 threads:
+
+| case | shared | global | torch |
+| --- | --- | --- | --- |
+| fp16, B | 59.0 | 81.4 | 94.0 |
+| fp16, Bᵀ | 67.8 | 72.2 | 92.8 |
+| bf16, B | 59.0 | 83.5 | 89.6 |
+| bf16, Bᵀ | 68.0 | 73.7 | 94.0 |
+
+The rewrite fires only when it is exact. Tests that cover the shared path set the flag to False (`SHARED_OPERANDS` in `testing/python/xpu/test_tilelang_xpu.py`). Attention tiles are fixed by the examples' configs: the roller does not model attention, so there is no tile ranking to tune for them.
 
 ## 10. Risks & Open Questions
 

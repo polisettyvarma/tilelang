@@ -305,12 +305,14 @@ class PassConfigKey(str, Enum):
 
     When set, ``T.copy(global -> shared)`` followed by ``T.gemm`` on that
     shared buffer becomes ``T.gemm`` on the global region, which uses 2D
-    block loads and prefetches (about 3x faster on BMG), whenever the
-    rewrite is exact: the shared buffer has no other use, the tile is
-    provably in bounds, and the GEMM selects DPAS with an untransposed
-    operand. The shared buffer is then not allocated, and a ``T.Pipelined``
+    block loads and prefetches, whenever the rewrite is exact: the shared
+    buffer has no other use, the tile stays inside the tensor (except along
+    its rows: rows outside the tensor read as zero either way), and the GEMM
+    selects DPAS. The shared buffer is then not allocated, and a ``T.Pipelined``
     loop whose copies were removed runs unpipelined (XPU has no asynchronous
-    copies; the GEMMs prefetch their next tiles instead). Default: False.
+    copies; the GEMMs prefetch their next tiles instead). On BMG this makes
+    GEMMs up to 1.4x and flash attention 2-3x faster. Default: True; set
+    False to keep every shared buffer and copy as written.
     """
 
     TL_CPU_PARALLEL = "tl.cpu_parallel"

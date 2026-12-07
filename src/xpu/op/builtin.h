@@ -17,7 +17,7 @@ namespace tl {
 static constexpr const char *kXPUPrefetchDistance = "tl.xpu_prefetch_distance";
 
 // Let XPUGemmGlobalOperands feed xpu.dpas operands straight from global memory
-// instead of through the shared buffers a T.copy fills. Off by default.
+// instead of through the shared buffers a T.copy fills. On by default.
 static constexpr const char *kXPUGemmGlobalOperands =
     "tl.xpu_gemm_global_operands";
 
