@@ -1,0 +1,192 @@
+# TileLang Intel XPU Backend (Experimental)
+
+This guide shows how to install TileLang and run kernels on **Intel Xe2 (BMG)
+GPUs** such as the Arc Pro B60. The XPU backend reuses TileLang's shared
+frontend and lowers kernels to SYCL, compiled to SPIR-V with the oneAPI DPC++
+compiler and, when the architecture is known, to a native GPU binary with
+ocloc. GEMMs run on the XMX units (DPAS) and read tiles with 2D block loads.
+Kernels launch on PyTorch's XPU stream and take `torch.xpu` tensors.
+
+The backend is experimental. Its design, status and measurements are in the
+[XPU backend design](../../docs/compiler_internals/xpu_backend_design.md).
+
+## Installation
+
+### Prerequisites
+
+- Linux with an Intel Xe2 (BMG) GPU and the Intel GPU driver, including the
+  Level Zero loader and its development headers (`libze-dev` or
+  `level-zero-devel`).
+- The Intel oneAPI Base Toolkit, for the DPC++ compiler `icpx`. oneAPI 2026.1
+  is the version tested.
+- `ocloc`, the Intel offline GPU compiler. The one installed with the GPU
+  driver (`/usr/bin/ocloc`) is preferred because it matches the driver that
+  loads the binaries. Without ocloc, kernels are loaded as SPIR-V and
+  compiled by the driver, and the register-file selection described below is
+  not available.
+- An XPU build of PyTorch. Check that `torch.xpu.is_available()` returns
+  `True`:
+
+  ```bash
+  python -m pip install torch --index-url https://download.pytorch.org/whl/xpu
+  python -c "import torch; print(torch.xpu.is_available(), torch.xpu.get_device_name())"
+  ```
+
+- The Python and native build prerequisites described in the
+  [installation guide](../../docs/get_started/Installation.md).
+
+Do not source oneAPI's `setvars.sh` in the environment that runs PyTorch. It
+puts oneAPI's SYCL runtime on the library path ahead of the one PyTorch
+ships, and TileLang's XPU runtime must use PyTorch's. TileLang finds `icpx`
+on its own (see [Toolchain discovery](#toolchain-discovery)).
+
+### Build from Source
+
+From the repository root:
+
+```bash
+git submodule update --init --recursive
+USE_XPU=ON USE_CUDA=OFF python -m pip install -v .
+```
+
+`USE_XPU=ON` builds `libtilelang_xpu_rt.so`, the small library that makes the
+SYCL and Level Zero calls, with `icpx`. CMake looks for `icpx` on `PATH`,
+under `$ONEAPI_ROOT` and under `/opt/intel/oneapi`. Pass `USE_XPU=<oneAPI
+root>` or `-DTILELANG_ICPX=<path to icpx>` (through `CMAKE_ARGS`) to choose
+another installation. `USE_CUDA=OFF` means no CUDA toolkit is needed.
+
+For an editable development install:
+
+```bash
+python -m pip install -r requirements-dev.txt
+USE_XPU=ON USE_CUDA=OFF python -m pip install -e . -v --no-build-isolation
+```
+
+To run the XPU tests, install `requirements-test-xpu.txt` and run:
+
+```bash
+python -m pip install -r requirements-test-xpu.txt
+python -m pytest testing/python/xpu
+```
+
+## Quick Start
+
+```python
+import torch
+import tilelang
+import tilelang.language as T
+
+
+@tilelang.jit(target="xpu")
+def matmul(M, N, K, block_M=128, block_N=128, block_K=32, dtype=T.float16, accum_dtype=T.float32):
+    @T.prim_func
+    def main(A: T.Tensor((M, K), dtype), B: T.Tensor((K, N), dtype), C: T.Tensor((M, N), dtype)):
+        with T.Kernel(T.ceildiv(N, block_N), T.ceildiv(M, block_M), threads=256) as (bx, by):
+            A_shared = T.alloc_shared((block_M, block_K), dtype)
+            B_shared = T.alloc_shared((block_K, block_N), dtype)
+            C_local = T.alloc_fragment((block_M, block_N), accum_dtype)
+            T.clear(C_local)
+            for k in T.Pipelined(T.ceildiv(K, block_K), num_stages=2):
+                T.copy(A[by * block_M, k * block_K], A_shared)
+                T.copy(B[k * block_K, bx * block_N], B_shared)
+                T.gemm(A_shared, B_shared, C_local)
+            T.copy(C_local, C[by * block_M, bx * block_N])
+
+    return main
+
+
+kernel = matmul(4096, 4096, 4096)
+a = torch.randn(4096, 4096, device="xpu", dtype=torch.float16)
+b = torch.randn(4096, 4096, device="xpu", dtype=torch.float16)
+c = torch.empty(4096, 4096, device="xpu", dtype=torch.float16)
+kernel(a, b, c)
+torch.testing.assert_close(c, a @ b, rtol=1e-2, atol=1e-2)
+
+print(kernel.get_kernel_source())  # the generated SYCL
+print(kernel.get_profiler().do_bench(backend="event"), "ms")
+```
+
+`target="auto"` also selects XPU when `torch.xpu` reports a device and no
+CUDA, HIP or other device is present.
+
+### Targets
+
+The target kind is `xpu`. Its `arch` attribute is the ocloc device name:
+`bmg` for Xe2 (BMG) and `cri` for Crescent Island. A bare `xpu` target takes
+the architecture, the shared local memory size and the largest work-group
+from the current `torch.xpu` device. Other attributes are given in the dict
+form. Without an architecture (no device and no `arch`), kernels are compiled
+to SPIR-V only.
+
+```python
+tilelang.compile(func, target="xpu")  # detect from torch.xpu
+tilelang.compile(func, target={"kind": "xpu", "arch": "bmg"})  # explicit
+```
+
+### Toolchain discovery
+
+| Tool | Order searched |
+| --- | --- |
+| `icpx` | `$TILELANG_ICPX`, `PATH`, `$ONEAPI_ROOT/compiler/latest/bin`, `/opt/intel/oneapi/compiler/latest/bin` |
+| `ocloc` | `$TILELANG_OCLOC`, `PATH`, `/usr/bin` |
+
+Compiled kernels are cached under `TILELANG_CACHE_DIR` (default
+`~/.tilelang/cache`). The cache key includes the `icpx` and `ocloc`
+versions, so a toolchain upgrade rebuilds the kernels. Compiling a kernel
+takes about a second, most of it in `icpx`.
+
+## Writing XPU Kernels
+
+Most TileLang programs written for CUDA compile unchanged. The differences:
+
+- **Sub-groups are 16 work-items.** A warp in TileLang terms is a 16-lane
+  sub-group on XPU, which DPAS and 2D block I/O require. Warp-level code
+  that assumes 32 lanes (`T.shfl_*` widths, `T.warp_reduce_*`, lane
+  arithmetic) needs adjusting. Choose `threads` as a multiple of 16.
+- **GEMMs.** `T.gemm` uses DPAS for fp16, bf16 and int8 inputs. Other dtypes
+  use FMA. By default, a `T.copy` from global to shared memory that only
+  feeds a `T.gemm` is removed and the GEMM reads the global tile with 2D
+  block loads and prefetches (`tl.xpu_gemm_global_operands`). A
+  `T.Pipelined` loop whose copies were all removed runs unpipelined: XPU has
+  no asynchronous copies, and the GEMM prefetches its next tiles instead.
+- **Shared memory** is the work-group's shared local memory (SLM), 128 KB on
+  BMG. `T.alloc_shared` buffers of symbolic size are sized at launch.
+- **`T.print`** uses the SYCL device printf. The output appears when the
+  queue is synchronized, for example by
+  `torch.xpu.current_stream().synchronize()`.
+- **Not supported:** fp8 GEMMs, Hopper and Blackwell features (TMA, WGMMA,
+  TCGEN05, `gemm_sp`, block-scaled GEMMs), host-mapped tensors, and the
+  `cupti` and `cudagraph` profiler backends. Use `backend="event"` or
+  `backend="wall"` with `do_bench`. nvcc-only compile flags passed in
+  `compile_flags` are dropped with a warning.
+
+### Pass configurations
+
+Set these through `pass_configs` in `tilelang.jit` or `tilelang.compile`.
+Their docstrings in `tilelang/transform/pass_config.py` give the details and
+the measurements behind the defaults.
+
+| Key | Default | Effect |
+| --- | --- | --- |
+| `tl.xpu_gemm_global_operands` | `True` | GEMMs read global tiles directly instead of through shared memory, where that is exact. |
+| `tl.xpu_prefetch_distance` | `1` | K tiles ahead that a GEMM prefetches its global operands; `0` turns prefetching off. |
+| `tl.xpu_dpas_software_pipeline` | unset | Overlap each GEMM's loads with the previous K step's DPAS. Unset chooses by the loop's L1 footprint. |
+| `tl.xpu_grf_mode` | `"auto"` | Registers per hardware thread: `"auto"`, `"128"` or `"256"`. `"auto"` rebuilds with 256 when a build spills and the work-group has at most 512 work-items. |
+| `tl.xpu_longest_work_groups_first` | `True` | Launch the work-groups with the most loop iterations first, as in causal attention. |
+
+`tl.xpu_grf_mode` and the tile sizes are worth autotuning: neither register
+file size is best for every attention tile.
+
+## Examples
+
+The kernels of these examples compile unchanged for XPU and are tested in
+fp16 and bf16:
+
+- `examples/gemm/example_gemm.py`
+- `examples/flash_attention`: `example_mha_fwd_bhsd`, `example_mha_fwd_bshd`,
+  `example_gqa_fwd_bshd`, `example_mha_fwd_varlen`, `example_gqa_fwd_varlen`,
+  `example_mha_bwd_bhsd`, `example_mha_bwd_bshd` and `example_gqa_bwd`.
+
+Their drivers allocate CUDA tensors, so to run them on XPU, create the inputs
+with `device="xpu"`. The design document has the measured performance of
+each against PyTorch.

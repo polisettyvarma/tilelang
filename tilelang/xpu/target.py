@@ -2,7 +2,7 @@
 
 The TVM target kind ``xpu`` is registered by TileLang (``src/xpu/target.cc``)
 with DLPack device type kDLOneAPI. ``arch`` holds the ocloc device name of the
-GPU, for example ``xpu -arch=bmg``.
+GPU, for example ``{"kind": "xpu", "arch": "bmg"}``.
 """
 
 from __future__ import annotations
