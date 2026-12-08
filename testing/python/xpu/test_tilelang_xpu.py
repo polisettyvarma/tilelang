@@ -2430,5 +2430,149 @@ def test_xpu_argument_mismatch_messages():
         kernel(torch.zeros(64, 128, device="xpu").half()[:, :64], out)
 
 
+# Dynamic shapes. The same kernel runs at sizes that are whole tiles, partial
+# tiles, less than one tile and a single element, with guard bands around the
+# outputs.
+
+
+def _dynamic_copy(dtype, BM=32, BN=64):
+    M, N = T.dynamic("M", dtype=T.int32), T.dynamic("N", dtype=T.int32)
+
+    @T.prim_func
+    def main(A: T.Tensor((M, N), dtype), Out: T.Tensor((M, N), dtype)):
+        with T.Kernel(T.ceildiv(N, BN), T.ceildiv(M, BM), threads=128) as (bx, by):
+            F = T.alloc_fragment((BM, BN), dtype)
+            T.copy(A[by * BM, bx * BN], F)
+            for i, j in T.Parallel(BM, BN):
+                F[i, j] = F[i, j] * 2
+            T.copy(F, Out[by * BM, bx * BN])
+
+    return main
+
+
+def _dynamic_row_sum(dtype, BM=4, BN=128):
+    M, N = T.dynamic("M", dtype=T.int32), T.dynamic("N", dtype=T.int32)
+
+    @T.prim_func
+    def main(A: T.Tensor((M, N), dtype), Out: T.Tensor((M,), T.float32)):
+        with T.Kernel(T.ceildiv(M, BM), threads=128) as bx:
+            F = T.alloc_fragment((BM, BN), T.float32)
+            s = T.alloc_fragment((BM,), T.float32)
+            T.clear(s)
+            for n in T.serial(T.ceildiv(N, BN)):
+                T.copy(A[bx * BM, n * BN], F)
+                T.reduce_sum(F, s, dim=1, clear=False)
+            T.copy(s, Out[bx * BM])
+
+    return main
+
+
+def _dynamic_gemm(dtype, BM=64, BN=64, BK=32, stages=2):
+    M, N, K = T.dynamic("M", dtype=T.int32), T.dynamic("N", dtype=T.int32), T.dynamic("K", dtype=T.int32)
+
+    @T.prim_func
+    def main(A: T.Tensor((M, K), dtype), B: T.Tensor((K, N), dtype), C: T.Tensor((M, N), T.float32)):
+        with T.Kernel(T.ceildiv(N, BN), T.ceildiv(M, BM), threads=128) as (bx, by):
+            As = T.alloc_shared((BM, BK), dtype)
+            Bs = T.alloc_shared((BK, BN), dtype)
+            Cl = T.alloc_fragment((BM, BN), T.float32)
+            T.clear(Cl)
+            for k in T.Pipelined(T.ceildiv(K, BK), num_stages=stages):
+                T.copy(A[by * BM, k * BK], As)
+                T.copy(B[k * BK, bx * BN], Bs)
+                T.gemm(As, Bs, Cl)
+            T.copy(Cl, C[by * BM, bx * BN])
+
+    return main
+
+
+_DYNAMIC_SIZES = {
+    "whole_tiles": (128, 256, 64),
+    "partial_tiles": (70, 100, 72),
+    "under_one_tile": (5, 7, 9),
+    "single_element": (1, 1, 1),
+}
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("dtype", [T.float16, T.bfloat16, T.float32])
+@pytest.mark.parametrize("name", ["copy", "row_sum", "gemm_shared", "gemm_global"])
+def test_xpu_dynamic_shapes_stay_inside_tensors(name, dtype):
+    if name.startswith("gemm") and dtype == T.float32:
+        pytest.skip("fp32 GEMMs use FMA, which the copy kernels cover")
+    tdtype = _TORCH_DTYPES[dtype]
+    if name == "copy":
+        func, configs = _dynamic_copy(dtype), {}
+    elif name == "row_sum":
+        func, configs = _dynamic_row_sum(dtype), {}
+    else:
+        func, configs = _dynamic_gemm(dtype), SHARED_OPERANDS if name == "gemm_shared" else GLOBAL_OPERANDS
+    kernel = tilelang.compile(func, target="xpu", pass_configs=configs)
+    for size, (M, N, K) in _DYNAMIC_SIZES.items():
+        if name.startswith("gemm"):
+            inputs = [torch.randn(M, K, device="xpu").to(tdtype), torch.randn(K, N, device="xpu").to(tdtype)]
+            want, out_shape, out_dtype = inputs[0].float() @ inputs[1].float(), (M, N), torch.float32
+        else:
+            inputs = [torch.randn(M, N, device="xpu").to(tdtype)]
+            if name == "copy":
+                want, out_shape, out_dtype = inputs[0] * 2, (M, N), tdtype
+            else:
+                want, out_shape, out_dtype = inputs[0].float().sum(1), (M,), torch.float32
+        view, storage = _guarded(out_shape, out_dtype)
+        kernel(*inputs, view)
+        torch.xpu.synchronize()
+        guards = torch.cat([storage[:_GUARD_ELEMS], storage[-_GUARD_ELEMS:]])
+        assert bool((guards == _SENTINEL).all()), f"{size}: the kernel wrote outside its output"
+        tol = 1e-2 if tdtype == torch.float32 else 5e-2
+        torch.testing.assert_close(view.float(), want.float(), atol=tol, rtol=tol, msg=lambda m, size=size: f"{size}: {m}")
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("dtype", [T.float16, T.bfloat16])
+@pytest.mark.parametrize("stages", [1, 2, 3])
+@pytest.mark.parametrize("operands", ["shared", "global"])
+@pytest.mark.parametrize("trans_B", [False, True])
+def test_xpu_pipelined_gemm_partial_tiles(dtype, stages, operands, trans_B):
+    # Pipelined K loops whose last K, M and N tiles are partial.
+    M, N, K = 200, 136, 104
+    tdtype = _TORCH_DTYPES[dtype]
+    func = _gemm(M, N, K, 64, 64, 32, dtype, stages=stages, trans_B=trans_B)
+    kernel = tilelang.compile(func, target="xpu", pass_configs=SHARED_OPERANDS if operands == "shared" else GLOBAL_OPERANDS)
+    a = torch.randn(M, K, device="xpu").to(tdtype)
+    b = torch.randn(N, K, device="xpu").to(tdtype) if trans_B else torch.randn(K, N, device="xpu").to(tdtype)
+    view, storage = _guarded((M, N), torch.float32)
+    kernel(a, b, view)
+    torch.xpu.synchronize()
+    guards = torch.cat([storage[:_GUARD_ELEMS], storage[-_GUARD_ELEMS:]])
+    assert bool((guards == _SENTINEL).all()), "the kernel wrote outside its output"
+    want = a.float() @ (b.float().t() if trans_B else b.float())
+    torch.testing.assert_close(view, want, atol=5e-2, rtol=5e-2)
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_autotune_pass_configs():
+    # Tuning over XPU pass configurations, as the user guide suggests for
+    # tl.xpu_grf_mode, must return a correct kernel and the config it used.
+    from tilelang.autotuner import autotune
+
+    M = N = K = 512
+    configs = [
+        {"BM": 128, "pass_configs": {"tl.xpu_grf_mode": "128"}},
+        {"BM": 128, "pass_configs": {"tl.xpu_grf_mode": "256"}},
+        {"BM": 64, "pass_configs": {"tl.xpu_gemm_global_operands": False}},
+    ]
+
+    @autotune(configs=configs, warmup=3, rep=5)
+    @tilelang.jit(out_idx=[2], target="xpu")
+    def tuned(BM=64):
+        return _gemm(M, N, K, BM, 128, 32, T.float16, threads=256)
+
+    result = tuned()
+    assert result.config in configs
+    a = torch.randn(M, K, device="xpu", dtype=torch.float16)
+    b = torch.randn(K, N, device="xpu", dtype=torch.float16)
+    torch.testing.assert_close(result(a, b), a.float() @ b.float(), atol=1e-2, rtol=1e-2)
+
+
 if __name__ == "__main__":
     tilelang.testing.main()
