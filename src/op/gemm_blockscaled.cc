@@ -90,9 +90,11 @@ ffi::String GemmBlockScaledNode::GetGemmInstructionKey(int block_size,
   const GemmBlockScaledImpl *impl = ResolveGemmBlockScaledImpl(target);
   if (impl == nullptr) {
     // Name the dense backend that owns this target so the message says which
-    // backend lacks block-scaled support.
-    LOG(FATAL) << "Block-scaled GEMM is not supported by the "
-               << ResolveGemmImpl(target).name
+    // backend lacks block-scaled support. Resolve it first: it fails when no
+    // backend lowers the target (CUDA in a build without it), and failing
+    // while LOG(FATAL) builds its message terminates the process.
+    const char *backend = ResolveGemmImpl(target).name;
+    LOG(FATAL) << "Block-scaled GEMM is not supported by the " << backend
                << " backend (target=" << target->str()
                << "); a dense GEMM lowering would silently drop the SFA/SFB "
                   "scale factors."

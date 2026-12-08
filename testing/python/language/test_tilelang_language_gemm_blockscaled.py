@@ -435,6 +435,14 @@ def test_mma_gemm_blockscaled_records_sf_layout():
     assert ann["sf_layout"].value == "blockscaled_chunk_kmajor"
 
 
+def test_blockscaled_gemm_on_target_without_any_gemm_raises():
+    """A target no backend lowers raises an error the caller can catch rather
+    than terminating the process while the block-scaled message is built."""
+    op = _make_blockscaled_op(c_scope="local.fragment")
+    with pytest.raises(tvm.error.InternalError, match="no gemm implementation is registered"):
+        op._select_gemm_instruction(128, tvm.target.Target({"kind": "vulkan"}))
+
+
 def test_blockscaled_gemm_rejected_by_backend_without_support():
     """The common API can express block-scaled GEMM for any backend.
 
