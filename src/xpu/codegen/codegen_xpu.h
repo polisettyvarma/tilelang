@@ -52,6 +52,7 @@ public:
   void VisitExpr_(const OrNode *op, std::ostream &os) final;
   void VisitExpr_(const MinNode *op, std::ostream &os) final;
   void VisitExpr_(const MaxNode *op, std::ostream &os) final;
+  void VisitExpr_(const BufferLoadNode *op, std::ostream &os) final;
   void VisitStmt_(const AllocBufferNode *op) final;
   void PrintVecStore(const BufferNode *buffer, DataType t, PrimExpr base,
                      const std::string &value) final;
@@ -76,6 +77,14 @@ private:
   static bool IsNativeVector(DataType t);
   void PrintMinMax(const PrimExpr &a, const PrimExpr &b, DataType t,
                    const char *name, std::ostream &os);
+  /*! \brief Whether \p buffer holds int4 / uint4 packed two per byte:
+   *  global and shared buffers do, registers and local arrays hold one
+   *  value per byte (tl_templates/xpu/common.h). */
+  bool IsPackedInt4(const BufferNode *buffer) const;
+  /*! \brief Store \p value (\p t) to elements \p index of packed int4
+   *  buffer \p buffer. */
+  void PrintPackedInt4Store(const BufferNode *buffer, DataType t,
+                            const PrimExpr &index, const PrimExpr &value);
   /*! \brief Whether the loop variable indexes a register array. */
   bool IndexesRegisterArray(const ForNode *loop) const;
 

@@ -16,6 +16,7 @@ import tilelang.testing
 from tilelang import tvm as tvm
 from tilelang.backend import create_backend_context
 from tilelang.xpu import language as T
+from tvm import tirx
 from tvm.target import Target
 
 
@@ -647,6 +648,123 @@ def test_xpu_gemm_tf32_codegen():
     src = _lower_source(_gemm(256, 256, 256, 64, 64, 32, T.tfloat32, trans_A=True))
     assert "tl::slm_block_read<uint32_t, 4>" in src and "tl::slm_block_read<uint32_t, 8>" in src
     assert "block_load_2d" not in src
+
+
+def _int4_values(packed, signed):
+    """The logical int4 / uint4 values of a packed uint8 tensor (even element
+    in the low nibble)."""
+    v = torch.stack([packed & 0xF, packed >> 4], -1).flatten(-2).to(torch.int32)
+    return torch.where(v >= 8, v - 16, v) if signed else v
+
+
+def _int4_copies(dtype, M=64, N=128):
+    @T.prim_func
+    def main(A: T.Tensor((M, N), dtype), B: T.Tensor((M, N), dtype), G: T.Tensor((M, N // 2), dtype), S: T.Tensor((M, N), dtype)):
+        with T.Kernel(1, threads=N):
+            sh = T.alloc_shared((M, N), dtype)
+            T.copy(A, sh)
+            T.copy(sh, B)
+            for i, j in T.Parallel(M, N // 2):
+                G[i, j] = A[i, 2 * j + 1]
+            # One element per thread: neighbouring threads store the two
+            # nibbles of one byte.
+            for i in T.serial(M):
+                tx = T.get_thread_binding()
+                S[i, tx] = A[i, N - 1 - tx]
+
+    return main
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("dtype", ["int4", "uint4"])
+def test_xpu_int4_copies(dtype):
+    """Packed int4 / uint4 in global and shared memory: vector copies, a
+    strided gather, and scalar stores that share bytes across threads (a
+    plain byte read-modify-write loses some of them on BMG)."""
+    M, N = 64, 128
+    kernel = tilelang.compile(_int4_copies(dtype, M, N), target="xpu")
+    a = torch.randint(0, 256, (M, N // 2), dtype=torch.uint8, device="xpu")
+    b, s = torch.zeros_like(a), torch.zeros_like(a)
+    g = torch.zeros(M, N // 4, dtype=torch.uint8, device="xpu")
+    kernel(a, b, g, s)
+    values = _int4_values(a.cpu(), dtype == "int4")
+    assert torch.equal(b.cpu(), a.cpu())
+    assert torch.equal(_int4_values(g.cpu(), dtype == "int4"), values[:, 1::2])
+    assert torch.equal(_int4_values(s.cpu(), dtype == "int4"), values.flip(1))
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("dtype", ["int4", "uint4"])
+def test_xpu_int4_compute(dtype):
+    """int4 values convert to float, compute in 8 bits and wrap to 4 bits
+    when cast back; T.fill packs a constant; a local array (one value per
+    byte) round-trips them."""
+    M, N = 64, 128
+    signed = dtype == "int4"
+    fill_value = 3 if signed else 9
+
+    @T.prim_func
+    def main(A: T.Tensor((M, N), dtype), F: T.Tensor((M, N), T.float32), W: T.Tensor((M, N), dtype), C: T.Tensor((M, N), dtype)):
+        with T.Kernel(M, threads=128) as bx:
+            for j in T.Parallel(N):
+                F[bx, j] = T.Cast(T.float32, A[bx, j]) * 0.5
+                W[bx, j] = T.Cast(dtype, T.Cast(T.int32, A[bx, j]) + 5)
+            loc = T.alloc_local((N,), dtype)
+            if T.get_thread_binding() == 0:
+                for j in T.serial(N):
+                    loc[j] = A[bx, j]
+                for j in T.serial(N):
+                    C[bx, j] = loc[N - 1 - j]
+
+    @T.prim_func
+    def fill(B: T.Tensor((M, N), dtype)):
+        with T.Kernel(1, threads=128):
+            T.fill(B, fill_value)
+
+    a = torch.randint(0, 256, (M, N // 2), dtype=torch.uint8, device="xpu")
+    f = torch.empty(M, N, device="xpu")
+    w, c, filled = torch.zeros_like(a), torch.zeros_like(a), torch.zeros_like(a)
+    tilelang.compile(main, target="xpu")(a, f, w, c)
+    tilelang.compile(fill, target="xpu")(filled)
+    values = _int4_values(a.cpu(), signed)
+    wrapped = values + 5
+    wrapped = (wrapped + 8) % 16 - 8 if signed else wrapped % 16
+    assert torch.equal(f.cpu(), values.float() * 0.5)
+    assert torch.equal(_int4_values(w.cpu(), signed), wrapped)
+    assert torch.equal(_int4_values(c.cpu(), signed), values.flip(1))
+    assert bool((_int4_values(filled.cpu(), signed) == fill_value).all())
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("dtype", ["int4", "uint4"])
+def test_xpu_int4_reinterpret(dtype):
+    """int4x8 <-> int32 reinterprets pack and unpack the nibbles."""
+
+    @T.prim_func
+    def main(A: T.Tensor((128,), dtype), W: T.Tensor((16,), T.int32), B: T.Tensor((128,), dtype)):
+        with T.Kernel(1, threads=16):
+            tx = T.get_thread_binding()
+            W[tx] = T.reinterpret(A[tirx.Ramp(tx * 8, 1, 8)], "int32")
+            B[tirx.Ramp(tx * 8, 1, 8)] = T.reinterpret(W[tx] ^ 0x11111111, f"{dtype}x8")
+
+    kernel = tilelang.compile(main, target="xpu")
+    a = torch.randint(0, 256, (64,), dtype=torch.uint8, device="xpu")
+    w = torch.zeros(16, dtype=torch.int32, device="xpu")
+    b = torch.zeros_like(a)
+    kernel(a, w, b)
+    assert torch.equal(w.cpu(), a.cpu().view(torch.int32))
+    assert torch.equal(b.cpu(), a.cpu() ^ 0x11)
+
+
+def test_xpu_int4_codegen():
+    """Packed buffers move whole bytes with aligned vector accesses and single
+    nibbles with tl::int4_load / tl::int4_store; shared buffers take half a
+    byte per value."""
+    src = _lower_source(_int4_copies("int4"))
+    assert "signed char* __restrict__ A" in src
+    assert "tl::int4_load_vec<true, 32>(" in src and "tl::int4_store_vec<32>(" in src
+    assert "tl::int4_load<true>(" in src and "tl::int4_store(" in src
+    assert "tl::slm_word<0>[256]" in src  # 64 x 128 int4 = 4 KB
 
 
 def _gemm_global(M, N, K, BM, BN, BK, dtype, accum, threads=128, trans_A=False, trans_B=False):

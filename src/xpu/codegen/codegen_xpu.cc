@@ -23,6 +23,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "arith/pattern_match.h"
 #include "cuda/op/builtin.h"
 #include "op/builtin.h"
 #include "support/check.h"
@@ -80,6 +81,7 @@ std::string ScalarTypeName(DataType t) {
   } else if (t.is_int() || t.is_uint()) {
     bool u = t.is_uint();
     switch (t.bits()) {
+    case 4: // one value per byte outside packed buffers (IsPackedInt4)
     case 8:
       return u ? "uchar" : "signed char";
     case 16:
@@ -117,6 +119,7 @@ std::string VectorTypePrefix(DataType t) {
   } else if (t.is_int() || t.is_uint()) {
     bool u = t.is_uint();
     switch (t.bits()) {
+    case 4:
     case 8:
       return u ? "uchar" : "char";
     case 16:
@@ -725,7 +728,12 @@ void CodeGenTileLangXPU::PrintType(DataType t, std::ostream &os) { // NOLINT(*)
     return;
   }
   std::string prefix = VectorTypePrefix(t);
-  TVM_FFI_CHECK(!prefix.empty() && IsSupportedLanes(lanes), ValueError)
+  // 128-bit vectors of int4 have 32 lanes, held as char32 / uchar32
+  // (common.h), which local int4 arrays also use as 8-bit vectors.
+  const bool byte_x32 =
+      (t.is_int() || t.is_uint()) && t.bits() <= 8 && lanes == 32;
+  TVM_FFI_CHECK(!prefix.empty() && (IsSupportedLanes(lanes) || byte_x32),
+                ValueError)
       << "XPU backend does not support vector data type " << t;
   os << prefix << lanes;
 }
@@ -785,8 +793,22 @@ std::string CodeGenTileLangXPU::GetBufferRef(DataType t,
   if (scope == "local.var") {
     return GetVarID(buffer_var);
   }
+  if (IsPackedInt4(buffer)) {
+    // The byte holding element `index` (address_of); loads and stores of
+    // packed elements go through tl::int4_load / tl::int4_store.
+    TVM_FFI_ICHECK_EQ(t.lanes(), 1);
+    std::ostringstream os;
+    os << "((unsigned char*)" << GetVarID(buffer_var) << ")[("
+       << PrintExpr(index) << ") >> 1]";
+    return os.str();
+  }
   if (bf16_copy_as_bits_ && t.is_bfloat16() && t.lanes() > 1) {
     t = DataType::UInt(16, t.lanes());
+  }
+  // A local int4 array holds one value per byte: index it as int8. (CodeGenC
+  // scales 4-bit indices for CUDA's packed int carriers.)
+  if (t.bits() == 4 && (t.is_int() || t.is_uint())) {
+    t = t.with_bits(8);
   }
   return CodeGenC::GetBufferRef(t, buffer, index);
 }
@@ -797,7 +819,131 @@ std::string CodeGenTileLangXPU::GetBufferRef(DataType t,
 // register-staged copies of a pipelined bf16 GEMM
 // (xpu/transform/stage_pipelined_copies.cc) took 1.5 KB and ran at 31
 // against 46 TFLOPS unstaged.
+bool CodeGenTileLangXPU::IsPackedInt4(const BufferNode *buffer) const {
+  const DataType t = buffer->dtype;
+  if (t.lanes() != 1 || t.bits() != 4 || !(t.is_int() || t.is_uint())) {
+    return false;
+  }
+  auto it = alloc_storage_scope_.find(buffer->data.get());
+  const std::string scope = it != alloc_storage_scope_.end()
+                                ? it->second
+                                : std::string(GetPtrStorageScope(buffer->data));
+  return scope != "local" && scope.rfind("local.", 0) != 0;
+}
+
+namespace {
+
+// Whether elements `index` (`lanes` of them) are one aligned run of a packed
+// int4 buffer: a unit-stride ramp from a multiple of `lanes`, so that they
+// fill whole bytes (tl::int4_load_vec / tl::int4_store_vec). *base is the
+// ramp's base.
+bool IsAlignedInt4Run(const PrimExpr &index, int lanes, PrimExpr *base) {
+  if (lanes != 2 && lanes != 4 && lanes != 8 && lanes != 16 && lanes != 32) {
+    return false;
+  }
+  arith::PVar<PrimExpr> b;
+  if (!arith::ramp(b, 1, lanes).Match(index)) {
+    return false;
+  }
+  *base = b.Eval();
+  arith::Analyzer analyzer;
+  return analyzer.CanProveEqual(floormod(*base, lanes), 0);
+}
+
+// The index of lane `i` of vector index `index` (`sindex` holds its value
+// when it is not a ramp).
+std::string LaneIndex(CodeGenTileLangXPU *cg, const PrimExpr &index, int i,
+                      const std::string &sindex) {
+  if (const auto *ramp = index.as<RampNode>()) {
+    arith::Analyzer analyzer;
+    return cg->PrintExpr(analyzer.Simplify(ramp->base + ramp->stride * i));
+  }
+  return sindex + "[" + std::to_string(i) + "]";
+}
+
+} // namespace
+
+void CodeGenTileLangXPU::VisitExpr_(const BufferLoadNode *op,
+                                    std::ostream &os) { // NOLINT(*)
+  if (!IsPackedInt4(op->buffer.get())) {
+    CodeGenC::VisitExpr_(op, os);
+    return;
+  }
+  TVM_FFI_ICHECK_EQ(op->indices.size(), 1)
+      << "Load from non-flat memory not supported.";
+  const DataType t = op->dtype;
+  const std::string sign = op->buffer->dtype.is_int() ? "true" : "false";
+  const std::string vid = GetVarID(op->buffer->data.get());
+  const PrimExpr &index = op->indices[0];
+  if (t.lanes() == 1) {
+    os << "tl::int4_load<" << sign << ">(" << vid << ", " << PrintExpr(index)
+       << ")";
+    return;
+  }
+  PrimExpr base;
+  if (IsAlignedInt4Run(index, t.lanes(), &base)) {
+    os << "tl::int4_load_vec<" << sign << ", " << t.lanes() << ">(" << vid
+       << ", " << PrintExpr(base) << ")";
+    return;
+  }
+  // Any other vector of elements, one at a time.
+  std::string sindex;
+  if (index.as<RampNode>() == nullptr) {
+    sindex = SSAGetID(PrintExpr(index), index.dtype());
+  }
+  for (int i = 0; i < t.lanes(); ++i) {
+    std::ostringstream elem;
+    elem << "tl::int4_load<" << sign << ">(" << vid << ", "
+         << LaneIndex(this, index, i, sindex) << ")";
+    PrintVecElemLoadExpr(t, i, elem.str(), os);
+  }
+}
+
+void CodeGenTileLangXPU::PrintPackedInt4Store(const BufferNode *buffer,
+                                              DataType t, const PrimExpr &index,
+                                              const PrimExpr &value) {
+  const std::string vid = GetVarID(buffer->data.get());
+  if (t.lanes() == 1) {
+    std::string idx = PrintExpr(index);
+    std::string v = PrintExpr(value);
+    PrintIndent();
+    stream << "tl::int4_store(" << vid << ", " << idx << ", " << v << ");\n";
+    return;
+  }
+  PrimExpr base;
+  if (IsAlignedInt4Run(index, t.lanes(), &base)) {
+    std::string b = PrintExpr(base);
+    std::string v = PrintExpr(value);
+    PrintIndent();
+    stream << "tl::int4_store_vec<" << t.lanes() << ">(" << vid << ", " << b
+           << ", " << v << ");\n";
+    return;
+  }
+  // Element by element: tl::int4_store leaves the other nibble of each byte
+  // alone, so this is safe however the lanes share bytes.
+  const int scope = BeginScope();
+  std::string sindex;
+  if (index.as<RampNode>() == nullptr) {
+    sindex = SSAGetID(PrintExpr(index), index.dtype());
+  }
+  const std::string v = SSAGetID(PrintExpr(value), t);
+  for (int i = 0; i < t.lanes(); ++i) {
+    std::string idx = LaneIndex(this, index, i, sindex);
+    PrintIndent();
+    stream << "tl::int4_store(" << vid << ", " << idx << ", " << v << "[" << i
+           << "]);\n";
+  }
+  EndScope(scope);
+}
+
 void CodeGenTileLangXPU::VisitStmt_(const BufferStoreNode *op) {
+  if (IsPackedInt4(op->buffer.get())) {
+    TVM_FFI_ICHECK_EQ(op->indices.size(), 1)
+        << "Store to non-flat memory not supported.";
+    PrintPackedInt4Store(op->buffer.get(), op->value.dtype(), op->indices[0],
+                         op->value);
+    return;
+  }
   const auto *load = op->value.as<BufferLoadNode>();
   const DataType t = op->value.dtype();
   if (load == nullptr || !t.is_bfloat16() || t.lanes() == 1 ||
@@ -876,6 +1022,17 @@ void CodeGenTileLangXPU::VisitExpr_(const CastNode *op, std::ostream &os) {
   DataType to = op->dtype;
   if (from == to) {
     PrintExpr(op->value, os);
+    return;
+  }
+  // int4 / uint4 values live in 8-bit registers; a cast wraps them to 4 bits.
+  if (to.bits() == 4 && (to.is_int() || to.is_uint())) {
+    const std::string sign = to.is_int() ? "true" : "false";
+    if (to.lanes() == 1) {
+      os << "tl::int4_wrap<" << sign << ">(" << PrintExpr(op->value) << ")";
+    } else {
+      os << "tl::int4_wrap_vec<" << sign << ", " << to.lanes() << ">("
+         << PrintExpr(op->value) << ")";
+    }
     return;
   }
   if (to.lanes() == 1) {
@@ -1118,11 +1275,33 @@ void CodeGenTileLangXPU::VisitExpr_(const CallNode *op, std::ostream &os) {
                       op->args[0].dtype().lanes() * op->args[0].dtype().bits())
         << "reinterpret expects source and target to have the same number of "
            "bits";
-    os << "__builtin_bit_cast(";
-    PrintType(op->dtype, os);
-    os << ", ";
-    PrintExpr(op->args[0], os);
-    os << ")";
+    // int4 / uint4 vectors hold one value per byte in registers, so their
+    // bits are packed or unpacked around the cast (common.h).
+    const DataType to = op->dtype;
+    const DataType from = op->args[0].dtype();
+    auto is_int4 = [](DataType t) {
+      return t.bits() == 4 && (t.is_int() || t.is_uint());
+    };
+    if (is_int4(to) && is_int4(from)) {
+      TVM_FFI_ICHECK_EQ(to.lanes(), 1)
+          << "reinterpret between int4 / uint4 vectors is a cast";
+      os << "tl::int4_wrap<" << (to.is_int() ? "true" : "false") << ">("
+         << PrintExpr(op->args[0]) << ")";
+    } else if (is_int4(to)) {
+      os << "tl::int4_unpack<" << (to.is_int() ? "true" : "false") << ", "
+         << to.lanes() << ">(" << PrintExpr(op->args[0]) << ")";
+    } else if (is_int4(from)) {
+      os << "__builtin_bit_cast(";
+      PrintType(to, os);
+      os << ", tl::int4_pack<" << from.lanes() << ">(" << PrintExpr(op->args[0])
+         << "))";
+    } else {
+      os << "__builtin_bit_cast(";
+      PrintType(op->dtype, os);
+      os << ", ";
+      PrintExpr(op->args[0], os);
+      os << ")";
+    }
   } else if (op->op.same_as(builtin::thread_return())) {
     os << "return";
   } else if (op->op.same_as(tl::loop_break())) {
@@ -1336,7 +1515,9 @@ void CodeGenTileLangXPU::VisitStmt_(const AllocBufferNode *op) {
         << "XPU backend requires a compile-time shared memory size for "
         << op->buffer->name << " (only shared.dyn buffers may be sized at "
         << "launch)";
-    int64_t bytes = opt_size.value() * dtype.bytes();
+    int64_t bytes = IsPackedInt4(op->buffer.get())
+                        ? (opt_size.value() + 1) / 2
+                        : opt_size.value() * dtype.bytes();
     int64_t words = (bytes + 15) / 16;
     // Over the limit, the driver only reports a module build failure at
     // load time; say what is wrong here instead.

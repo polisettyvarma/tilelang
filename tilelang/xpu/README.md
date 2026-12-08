@@ -163,6 +163,13 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
   values). A misaligned tensor, such as the view `x[1:]`, is rejected at
   launch with a `ValueError`; pass `x[1:].clone()` instead. CUDA faults in
   the same case.
+- **int4 and uint4.** Tensors hold two values per byte, the even element in
+  the low nibble, as on CUDA: pass an int8 or uint8 tensor with half the
+  columns. Shared buffers are packed the same way. Registers, local arrays
+  and `T.alloc_var` hold one value per byte, so int4 arithmetic is 8-bit
+  arithmetic; a cast to int4 or uint4 wraps the value to 4 bits. A store of
+  one element is atomic on its nibble, so threads may store the two halves
+  of a byte at once.
 - **NaN in max and min.** As on CUDA, `T.max`, `T.min` and the max / min
   reductions ignore NaN, as `fmax` does. A reduction over only NaNs gives
   its identity (-inf for max, +inf for min). `T.reduce_max`, `T.reduce_min`

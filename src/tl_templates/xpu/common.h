@@ -670,3 +670,138 @@ TL_DEVICE void DP4A(const InDatatype *a, const InDatatype *b, OutDatatype *c) {
   }
   *c = static_cast<OutDatatype>(acc);
 }
+
+// int4 / uint4. In global and shared memory two values share a byte, the
+// even element in the low nibble (as on CUDA). In registers, local arrays
+// and T.alloc_var each value is a signed char (int4) or unsigned char
+// (uint4), and an int4xN vector is a charN / ucharN: arithmetic, casts and
+// comparisons are the native 8-bit ones, and codegen_xpu.cc packs and
+// unpacks at the loads and stores of packed buffers.
+typedef signed char char32 __attribute__((ext_vector_type(32)));
+typedef unsigned char uchar32 __attribute__((ext_vector_type(32)));
+
+namespace tl {
+namespace detail {
+
+template <bool S>
+using nibble_t = std::conditional_t<S, signed char, unsigned char>;
+template <bool S, int N>
+using nibble_vec = nibble_t<S> __attribute__((ext_vector_type(N)));
+
+// N / 2 bytes as one aligned scalar or vector, for packed vector accesses.
+template <int B> struct int4_carrier;
+template <> struct int4_carrier<1> {
+  using type = unsigned char;
+};
+template <> struct int4_carrier<2> {
+  using type = unsigned short;
+};
+template <> struct int4_carrier<4> {
+  using type = unsigned int;
+};
+template <> struct int4_carrier<8> {
+  using type = uint2;
+};
+template <> struct int4_carrier<16> {
+  using type = uint4;
+};
+
+// The low four bits of v, sign-extended for int4.
+template <bool S> TL_DEVICE nibble_t<S> nibble_extend(unsigned v) {
+  if constexpr (S) {
+    return static_cast<signed char>(static_cast<signed char>(v << 4) >> 4);
+  } else {
+    return static_cast<unsigned char>(v & 0xF);
+  }
+}
+
+} // namespace detail
+
+// A value wrapped to 4 bits, as a cast to int4 / uint4 does.
+template <bool S, typename T> TL_DEVICE detail::nibble_t<S> int4_wrap(T v) {
+  return detail::nibble_extend<S>(
+      static_cast<unsigned>(static_cast<long long>(v)));
+}
+template <bool S, int N, typename V>
+TL_DEVICE detail::nibble_vec<S, N> int4_wrap_vec(V v) {
+  detail::nibble_vec<S, N> r;
+  TILELANG_PRAGMA_UNROLL
+  for (int i = 0; i < N; ++i) {
+    r[i] = detail::nibble_extend<S>(
+        static_cast<unsigned>(static_cast<long long>(v[i])));
+  }
+  return r;
+}
+
+// Element i of a packed buffer.
+template <bool S, typename I>
+TL_DEVICE detail::nibble_t<S> int4_load(const void *p, I i) {
+  const unsigned b = static_cast<const unsigned char *>(p)[i >> 1];
+  return detail::nibble_extend<S>(b >> ((i & 1) * 4));
+}
+
+// Element i of a packed buffer = v. Two threads may store the two nibbles of
+// one byte at once, so the byte is not rewritten whole: an atomic AND clears
+// the nibble and an atomic OR sets it, in the aligned 32-bit word that holds
+// it, and neither touches the other nibble's bits.
+template <typename I, typename V> TL_DEVICE void int4_store(void *p, I i, V v) {
+  const uintptr_t byte =
+      reinterpret_cast<uintptr_t>(static_cast<unsigned char *>(p) + (i >> 1));
+  auto *word = reinterpret_cast<uint32_t *>(byte & ~uintptr_t{3});
+  const int shift =
+      static_cast<int>(byte & 3) * 8 + static_cast<int>(i & 1) * 4;
+  const uint32_t bits = (static_cast<uint32_t>(v) & 0xFu) << shift;
+  sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed,
+                   sycl::memory_scope::device,
+                   sycl::access::address_space::generic_space>
+      ref(*word);
+  ref.fetch_and(~(0xFu << shift));
+  ref.fetch_or(bits);
+}
+
+// The N bytes-as-nibbles of `c` (any N / 2-byte value) as an int4xN vector.
+template <bool S, int N, typename C>
+TL_DEVICE detail::nibble_vec<S, N> int4_unpack(const C &c) {
+  static_assert(sizeof(C) * 2 == N, "N int4 values take N / 2 bytes");
+  unsigned char b[N / 2];
+  __builtin_memcpy(b, &c, sizeof(b));
+  detail::nibble_vec<S, N> r;
+  TILELANG_PRAGMA_UNROLL
+  for (int i = 0; i < N / 2; ++i) {
+    r[2 * i] = detail::nibble_extend<S>(b[i]);
+    r[2 * i + 1] = detail::nibble_extend<S>(b[i] >> 4);
+  }
+  return r;
+}
+
+// An int4xN vector packed into N / 2 bytes.
+template <int N, typename V>
+TL_DEVICE typename detail::int4_carrier<N / 2>::type int4_pack(const V &v) {
+  unsigned char b[N / 2];
+  TILELANG_PRAGMA_UNROLL
+  for (int i = 0; i < N / 2; ++i) {
+    b[i] =
+        static_cast<unsigned char>((static_cast<unsigned>(v[2 * i]) & 0xF) |
+                                   (static_cast<unsigned>(v[2 * i + 1]) << 4));
+  }
+  typename detail::int4_carrier<N / 2>::type c;
+  __builtin_memcpy(&c, b, sizeof(c));
+  return c;
+}
+
+// Elements base .. base + N - 1 of a packed buffer, base a multiple of N:
+// one aligned load or store of N / 2 bytes.
+template <bool S, int N, typename I>
+TL_DEVICE detail::nibble_vec<S, N> int4_load_vec(const void *p, I base) {
+  using C = typename detail::int4_carrier<N / 2>::type;
+  return int4_unpack<S, N>(*reinterpret_cast<const C *>(
+      static_cast<const unsigned char *>(p) + (base >> 1)));
+}
+template <int N, typename I, typename V>
+TL_DEVICE void int4_store_vec(void *p, I base, const V &v) {
+  using C = typename detail::int4_carrier<N / 2>::type;
+  *reinterpret_cast<C *>(static_cast<unsigned char *>(p) + (base >> 1)) =
+      int4_pack<N>(v);
+}
+
+} // namespace tl
