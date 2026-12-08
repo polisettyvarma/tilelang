@@ -3,6 +3,7 @@ import torch
 import tilelang
 from tilelang import language as T
 from utils import assert_tensors_similar
+from tilelang.utils.device import get_current_device
 
 
 @tilelang.jit(
@@ -203,8 +204,8 @@ def ref_sparse_mla_fwd_interface(q, kv, indices, sm_scale=None, is_casual=True):
     b, _, _, dim_v = v.shape
     g_index = g
     h_index = h // g
-    compressed_casual_mask = torch.arange(0, sq, dtype=torch.int32, device="cuda").view(-1, 1) >= torch.arange(
-        1 - 1, sk * 1, 1, dtype=torch.int32, device="cuda"
+    compressed_casual_mask = torch.arange(0, sq, dtype=torch.int32, device=get_current_device()).view(-1, 1) >= torch.arange(
+        1 - 1, sk * 1, 1, dtype=torch.int32, device=get_current_device()
     ).view(1, -1)
 
     mask = q.new_zeros(b, g_index, sq, sk + 1, dtype=torch.bool).scatter(3, indices.long(), 1)
@@ -244,11 +245,11 @@ def test_sparse_mla_fwd(
 ):
     """Validate and optionally benchmark sparse MLA forward."""
     torch.random.manual_seed(0)
-    q = torch.randn((B, S, H, DQK), dtype=dtype, device="cuda").requires_grad_(True)
-    kv = torch.randn((B, SKV, HKV, DQK), dtype=dtype, device="cuda").requires_grad_(True)
+    q = torch.randn((B, S, H, DQK), dtype=dtype, device=get_current_device()).requires_grad_(True)
+    kv = torch.randn((B, SKV, HKV, DQK), dtype=dtype, device=get_current_device()).requires_grad_(True)
 
     if indices is None:
-        indices = torch.full((B, S, HKV, topk), SKV, dtype=torch.int32, device="cuda")
+        indices = torch.full((B, S, HKV, topk), SKV, dtype=torch.int32, device=get_current_device())
         for b in range(B):
             for t in range(S):
                 for h in range(HKV):
@@ -285,10 +286,10 @@ def run_regression_perf(
     B=1, S=4096, SKV=8192, H=128, HKV=1, DQK=576, DV=512, topk=2048, dtype=torch.bfloat16, block_I=64, num_stages=2, threads=256
 ):
     torch.random.manual_seed(0)
-    q = torch.randn((B, S, H, DQK), dtype=dtype, device="cuda").requires_grad_(True)
-    kv = torch.randn((B, SKV, HKV, DQK), dtype=dtype, device="cuda").requires_grad_(True)
+    q = torch.randn((B, S, H, DQK), dtype=dtype, device=get_current_device()).requires_grad_(True)
+    kv = torch.randn((B, SKV, HKV, DQK), dtype=dtype, device=get_current_device()).requires_grad_(True)
 
-    indices = torch.full((B, S, HKV, topk), SKV, dtype=torch.int32, device="cuda")
+    indices = torch.full((B, S, HKV, topk), SKV, dtype=torch.int32, device=get_current_device())
     for b in range(B):
         for t in range(S):
             for h in range(HKV):

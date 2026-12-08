@@ -6,6 +6,7 @@ import tilelang
 import tilelang.language as T
 from tilelang.autotuner import *
 from example_fusedmoe_torch import *
+from tilelang.utils.device import get_current_device
 
 
 @tilelang.jit(pass_configs={"tl.disable_warp_specialized": True})
@@ -232,7 +233,7 @@ class Expert(nn.Module):
         self.act_fn = nn.SiLU()
         self.d_hidden: int = config["d_hidden"]
         self.d_expert: int = config["d_expert"] if d_expert is None else d_expert
-        self.device = torch.device("cuda")
+        self.device = torch.device(get_current_device())
 
         self.W_gate_weight = gate.t().contiguous().to(self.device)
         self.W_up_weight = up.t().contiguous().to(self.device)
@@ -281,7 +282,7 @@ class MoE(nn.Module):
                 for i in range(config["n_routed_experts"])
             ]
         )
-        self.device = torch.device("cuda")
+        self.device = torch.device(get_current_device())
         self.gating_network = MoEGate(config, weights).to(self.device)
         shared_expert_dim = config["d_expert"] * config["n_shared_experts"]
         self.shared_expert = Expert(
@@ -382,11 +383,12 @@ class MoE(nn.Module):
         group_idx_for_bx = torch.tensor(group_idx_for_bx, dtype=torch.int32, device=self.device)
 
         # Multi-stream execution
-        shared_stream = torch.cuda.Stream()
-        routed_stream = torch.cuda.default_stream()
-        torch.cuda.synchronize()
+        device_module = torch.get_device_module(self.device)
+        shared_stream = device_module.Stream()
+        routed_stream = device_module.current_stream()
+        device_module.synchronize()
 
-        with torch.cuda.stream(routed_stream):
+        with device_module.stream(routed_stream):
             # Tilelang version: Grouped GEMM
             self.routed_kernel(
                 self.stacked_expert_tokens,
@@ -412,7 +414,7 @@ class MoE(nn.Module):
             )
             routed_output = self.expert_cache.view(*orig_shape)
 
-        with torch.cuda.stream(shared_stream):
+        with device_module.stream(shared_stream):
             self.shared_kernel(
                 x_flat,
                 self.shared_expert.W_gate_weight,
@@ -423,7 +425,7 @@ class MoE(nn.Module):
             )
             shared_output = self.expert_output_shared.view(*orig_shape)
 
-        torch.cuda.synchronize()
+        device_module.synchronize()
 
         return shared_output + routed_output
 

@@ -14,6 +14,11 @@ if __package__:
 else:
     from deep_select_config import select_config
 
+# The kernels are written for 32-lane warps. On Intel XPUs, whose sub-groups
+# are 16 lanes by default, compile them for 32-lane sub-groups.
+ON_XPU = not torch.cuda.is_available() and hasattr(torch, "xpu") and torch.xpu.is_available()
+TARGET = {"kind": "xpu", "thread_warp_size": 32} if ON_XPU else None
+
 
 def _ordered_key(value, dtype):
     if dtype == "bfloat16":
@@ -189,7 +194,7 @@ def _output_offsets(keys, cutoff, scratch, offsets, k):
 _PASS_CONFIG = {tilelang.PassConfigKey.TL_DISABLE_THREAD_STORAGE_SYNC: True}
 
 
-@tilelang.jit(pass_configs=_PASS_CONFIG)
+@tilelang.jit(pass_configs=_PASS_CONFIG, target=TARGET)
 def _register_topk(m, n, k, dtype, index_dtype, splits=1, threads=256, indirect=False, return_values=True):
     """One register-resident tile; also used for exact hierarchical merging."""
     shard = (n + splits - 1) // splits
@@ -242,7 +247,7 @@ def _prefetch(X, scan, loaded, row, part, shard, blocks, stride, seed, step):
 
 # With automatic thread synchronization disabled, shared-memory liveness does
 # not model outstanding TMA writes. Keep the ring disjoint from radix scratch.
-@tilelang.jit(pass_configs={**_PASS_CONFIG, tilelang.PassConfigKey.TL_DISABLE_SHARED_MEMORY_REUSE: True})
+@tilelang.jit(pass_configs={**_PASS_CONFIG, tilelang.PassConfigKey.TL_DISABLE_SHARED_MEMORY_REUSE: True}, target=TARGET)
 def _stream_topk(
     m,
     n,
@@ -465,7 +470,7 @@ def _stream_topk(
     return kernel
 
 
-@tilelang.jit
+@tilelang.jit(target=TARGET)
 def _copy_all(m, n, dtype, index_dtype, threads=256, return_values=True):
     @T.prim_func
     def kernel(X: T.Tensor((m, n), dtype), Values: T.Tensor((m, n), dtype), Indices: T.Tensor((m, n), index_dtype)):
@@ -518,8 +523,8 @@ def prepare_deep_select(
     Every stage uses the same byte-radix selection. There is no compression
     algorithm switch, input-distribution detection, or approximate Top-K.
     """
-    if x.device.type != "cuda" or torch.version.hip is not None:
-        raise ValueError("This example requires an NVIDIA CUDA device")
+    if not (x.device.type == "cuda" and torch.version.hip is None or x.device.type == "xpu"):
+        raise ValueError("This example requires an NVIDIA CUDA or Intel XPU device")
     if x.ndim != 2 or not x.is_contiguous():
         raise ValueError("x must be a contiguous two-dimensional tensor")
     if x.dtype not in (torch.bfloat16, torch.float32):
@@ -539,21 +544,27 @@ def prepare_deep_select(
         raise ValueError("use_tma must be a bool")
     dtype = str(x.dtype).split(".")[-1]
     idx_dtype = str(index_dtype).split(".")[-1]
-    props = torch.cuda.get_device_properties(x.device)
+    if x.device.type == "xpu":
+        # Xe cores and shared local memory per work-group; no TMA.
+        props = torch.xpu.get_device_properties(x.device)
+        sm_count, shared_memory_limit, has_tma = props.gpu_subslice_count, props.local_mem_size, False
+    else:
+        props = torch.cuda.get_device_properties(x.device)
+        sm_count, shared_memory_limit, has_tma = props.multi_processor_count, props.shared_memory_per_block_optin, props.major >= 9
     config = select_config(
         m,
         n,
         k,
         dtype,
-        sm_count=props.multi_processor_count,
-        shared_memory_limit=props.shared_memory_per_block_optin,
+        sm_count=sm_count,
+        shared_memory_limit=shared_memory_limit,
         strategy=strategy,
         splits=splits,
         threads=threads,
         block_size=block_size,
         vector_loads=vector_loads,
         merge_fan_in=merge_fan_in,
-        use_tma=use_tma and props.major >= 9,
+        use_tma=use_tma and has_tma,
         input_aligned=x.data_ptr() % 16 == 0,
     )
     strategy, splits = config["strategy"], config["splits"]
@@ -565,7 +576,7 @@ def prepare_deep_select(
             torch.empty((rows, cols), dtype=index_dtype, device=x.device),
         )
 
-    with torch.cuda.device(x.device):
+    with torch.get_device_module(x.device).device(x.device):
         values, indices = allocate(m, splits * k)
         if m:
             if strategy == "copy":
@@ -641,7 +652,7 @@ def deep_select(x, k, **kwargs):
 
 
 if __name__ == "__main__":
-    x = torch.randn(6, 131072, dtype=torch.bfloat16, device="cuda")
+    x = torch.randn(6, 131072, dtype=torch.bfloat16, device="xpu" if ON_XPU else "cuda")
     values, indices = deep_select(x, 512)
     torch.testing.assert_close(values.sort().values, x.topk(512).values.sort().values, rtol=0, atol=0)
     print("Exact unsorted Top-K:", values.shape, indices.dtype)

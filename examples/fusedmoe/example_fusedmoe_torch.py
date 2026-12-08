@@ -2,6 +2,7 @@ import math
 import torch
 import torch.nn as nn
 from typing import Dict, Tuple, Optional
+from tilelang.utils.device import get_current_device
 
 
 # Reference code in PyTorch
@@ -156,39 +157,43 @@ def generate_input(
         "seq_len": seq_len,
     }
 
-    gen = torch.Generator(device="cuda")
+    gen = torch.Generator(device=get_current_device())
     gen.manual_seed(seed)
 
     num_experts = n_routed_experts
     expert_dim = d_expert
     weights = {}
 
-    input_tensor = torch.randn((batch_size, seq_len, d_hidden), device="cuda", dtype=torch.float16, generator=gen).contiguous()
+    input_tensor = torch.randn(
+        (batch_size, seq_len, d_hidden), device=get_current_device(), dtype=torch.float16, generator=gen
+    ).contiguous()
 
     # Initialize router weights
-    weights["router.weight"] = torch.randn((num_experts, d_hidden), device="cuda", dtype=torch.float16, generator=gen) / math.sqrt(d_hidden)
+    weights["router.weight"] = torch.randn(
+        (num_experts, d_hidden), device=get_current_device(), dtype=torch.float16, generator=gen
+    ) / math.sqrt(d_hidden)
 
     for i in range(num_experts):
         weights[f"experts.{i}.0.weight"] = torch.randn(
-            (d_hidden, expert_dim), device="cuda", dtype=torch.float16, generator=gen
+            (d_hidden, expert_dim), device=get_current_device(), dtype=torch.float16, generator=gen
         ) / math.sqrt(expert_dim)
 
         weights[f"experts.{i}.1.weight"] = torch.randn(
-            (d_hidden, expert_dim), device="cuda", dtype=torch.float16, generator=gen
+            (d_hidden, expert_dim), device=get_current_device(), dtype=torch.float16, generator=gen
         ) / math.sqrt(expert_dim)
 
         weights[f"experts.{i}.2.weight"] = torch.randn(
-            (expert_dim, d_hidden), device="cuda", dtype=torch.float16, generator=gen
+            (expert_dim, d_hidden), device=get_current_device(), dtype=torch.float16, generator=gen
         ) / math.sqrt(d_hidden)
 
     weights["shared_experts.0.weight"] = torch.randn(
-        (d_hidden, expert_dim * n_shared_experts), device="cuda", dtype=torch.float16, generator=gen
+        (d_hidden, expert_dim * n_shared_experts), device=get_current_device(), dtype=torch.float16, generator=gen
     ) / math.sqrt(expert_dim * n_shared_experts)
     weights["shared_experts.1.weight"] = torch.randn(
-        (d_hidden, expert_dim * n_shared_experts), device="cuda", dtype=torch.float16, generator=gen
+        (d_hidden, expert_dim * n_shared_experts), device=get_current_device(), dtype=torch.float16, generator=gen
     ) / math.sqrt(expert_dim * n_shared_experts)
     weights["shared_experts.2.weight"] = torch.randn(
-        (expert_dim * n_shared_experts, d_hidden), device="cuda", dtype=torch.float16, generator=gen
+        (expert_dim * n_shared_experts, d_hidden), device=get_current_device(), dtype=torch.float16, generator=gen
     ) / math.sqrt(d_hidden)
 
     return (input_tensor, weights, config)

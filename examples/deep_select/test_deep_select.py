@@ -3,8 +3,9 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 
-from example_deep_select import deep_select, prepare_deep_select, _warp_exclusive_sum
+from example_deep_select import TARGET, deep_select, prepare_deep_select, _warp_exclusive_sum
 from deep_select_config import select_config
 
 
@@ -28,22 +29,22 @@ def check_result(x, k, result):
     "shape,k",
     [((0, 123), 7), ((3, 1), 1), ((3, 33), 7), ((2, 511), 511), ((3, 4093), 512), ((1, 8192), 4096), ((2, 16387), 512), ((1, 65539), 1024)],
 )
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_shapes(dtype, strategy, shape, k):
     torch.manual_seed(17)
-    x = torch.randn(shape, device="cuda", dtype=dtype)
+    x = torch.randn(shape, device=get_current_device(), dtype=dtype)
     check_result(x, k, deep_select(x, k, strategy=strategy))
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("strategy,n", [("stream", 12289), ("stream", 32768), ("hierarchical", 12289)])
 @pytest.mark.parametrize("pattern", ["constant", "ascending", "descending", "ties", "infinities", "zeros", "subnormals"])
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_distributions(dtype, strategy, n, pattern):
     # Cover full TMA tiles as well as masked LDG with a one-element tail. In
     # particular, subnormals must survive *filtering*, not just initial loading.
     k = 257
-    x = torch.arange(n, device="cuda", dtype=torch.float32).expand(3, n).clone()
+    x = torch.arange(n, device=get_current_device(), dtype=torch.float32).expand(3, n).clone()
     if pattern == "constant":
         x.fill_(-3)
     elif pattern == "descending":
@@ -61,7 +62,7 @@ def test_distributions(dtype, strategy, n, pattern):
     x = x.to(dtype)
     if pattern == "subnormals":
         bits = torch.int16 if dtype == torch.bfloat16 else torch.int32
-        raw = torch.arange(n, device="cuda", dtype=torch.int32) % (127 if dtype == torch.bfloat16 else 8191) + 1
+        raw = torch.arange(n, device=get_current_device(), dtype=torch.int32) % (127 if dtype == torch.bfloat16 else 8191) + 1
         x = raw.to(bits).view(dtype).expand(3, n).clone()
         x[1] = -x[1]
         x[2, ::2] = -x[2, ::2]
@@ -70,9 +71,9 @@ def test_distributions(dtype, strategy, n, pattern):
 
 @pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("return_values", [False, True])
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_long_row_and_reuse(index_dtype, return_values):
-    x = torch.randn(1, 1048576, device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(1, 1048576, device=get_current_device(), dtype=torch.bfloat16)
     run = prepare_deep_select(x, 512, index_dtype=index_dtype, return_values=return_values)
     assert run.configuration["launches"] >= 3
     check_result(x, 512, run())
@@ -140,7 +141,7 @@ def test_short_k1024_dispatch(batch):
 def test_copy_all_and_replay(dtype, index_dtype, return_values):
     for n in (33, 1024, 4096):
         # Contiguous storage views need not have a vector-aligned base pointer.
-        x = torch.randn(3 * n + 1, device="cuda", dtype=dtype)[1:].reshape(3, n)
+        x = torch.randn(3 * n + 1, device=get_current_device(), dtype=dtype)[1:].reshape(3, n)
         run = prepare_deep_select(x, n, index_dtype=index_dtype, return_values=return_values)
         assert run.configuration["strategy"] == "copy"
         assert run.configuration["launches"] == 1
@@ -169,7 +170,7 @@ def test_tma_ring_and_replay(dtype, blocks, k):
         pytest.skip("TMA requires SM90+")
     # Cover prologue/drain, both parity transitions, non-power-of-two traversal
     # and independent row/shard offsets. Ordinary calls enable TMA by default.
-    x = torch.randn((3, 2 * blocks * 2048), device="cuda", dtype=dtype)
+    x = torch.randn((3, 2 * blocks * 2048), device=get_current_device(), dtype=dtype)
     run = prepare_deep_select(x, k, strategy="stream", splits=2, seed=17)
     assert run.configuration["tma_stages"] > 0
     if dtype == torch.bfloat16:
@@ -191,7 +192,7 @@ def test_tma_ring_and_replay(dtype, blocks, k):
 @tilelang.testing.requires_cuda
 def test_tma_default_and_unaligned_fallback(dtype):
     # Contiguous does not imply a 16-byte aligned base (e.g. a storage view).
-    storage = torch.randn(32 * 131072 + 1, device="cuda", dtype=dtype)
+    storage = torch.randn(32 * 131072 + 1, device=get_current_device(), dtype=dtype)
     aligned = storage[:-1].view(32, 131072)
     run = prepare_deep_select(aligned, 512)
     assert bool(run.configuration["tma_stages"]) == (torch.cuda.get_device_capability()[0] >= 9)
@@ -203,21 +204,21 @@ def test_tma_default_and_unaligned_fallback(dtype):
 
 
 @pytest.mark.parametrize("seed", [0, 17, 12345])
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_stream_multiblock_permutation(seed):
-    x = torch.arange(49157, device="cuda", dtype=torch.float32).expand(2, -1).contiguous()
+    x = torch.arange(49157, device=get_current_device(), dtype=torch.float32).expand(2, -1).contiguous()
     check_result(x, 513, deep_select(x, 513, strategy="stream", splits=2, seed=seed))
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("hit_offset", [0, 7])
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_stream_final_compaction_after_empty_rounds(dtype, hit_offset):
     # With 13 blocks and seed zero the stride is 8. Step 8 visits block 12,
     # after the fused initialization window (or the ordinary first compact).
     # Its reservation must survive four empty rounds until final compaction.
     block, k = 4096, 512
-    x = torch.full((1, 13 * block), -1.0, device="cuda", dtype=dtype)
+    x = torch.full((1, 13 * block), -1.0, device=get_current_device(), dtype=dtype)
     x[0, :k] = 10.0
     # Exercise both ends of an eight-element hit mask, including seven skipped
     # positions, before empty rounds force the final compact.
@@ -228,16 +229,16 @@ def test_stream_final_compaction_after_empty_rounds(dtype, hit_offset):
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("strategy", ["stream", "hierarchical"])
 @pytest.mark.parametrize("k", [32, 33])
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_full_selection_with_infinities(dtype, strategy, k):
     # An FP32 whole-bucket early exit must not decode its lower edge to NaN.
-    x = torch.full((3, 33), -float("inf"), device="cuda", dtype=dtype)
+    x = torch.full((3, 33), -float("inf"), device=get_current_device(), dtype=dtype)
     x[1].fill_(float("inf"))
     x[2, ::2] = float("inf")
     check_result(x, k, deep_select(x, k, strategy=strategy, splits=1))
 
 
-@tilelang.jit
+@tilelang.jit(target=TARGET)
 def _warp_prefix_kernel(max_count):
     @T.prim_func
     def kernel(X: T.Tensor((256,), "int32"), Y: T.Tensor((256,), "int32")):
@@ -249,10 +250,10 @@ def _warp_prefix_kernel(max_count):
 
 
 @pytest.mark.parametrize("max_count", [1, 3, 16, 32, 64])
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_warp_prefix_boundaries(max_count):
     # Cover zero, inclusive power-of-two bounds, mixed counts and warp isolation.
-    x = torch.arange(256, device="cuda", dtype=torch.int32) % (max_count + 1)
+    x = torch.arange(256, device=get_current_device(), dtype=torch.int32) % (max_count + 1)
     x[:32] = 0
     x[32:64] = max_count
     y = torch.empty_like(x)

@@ -2,6 +2,7 @@
 import tilelang
 import tilelang.testing
 import torch
+from tilelang.utils.device import get_current_device
 
 import topk_selector
 import fp8_lighting_indexer
@@ -30,12 +31,12 @@ def test_example_sparse_mla_fwd():
     sparse_mla_fwd.test_sparse_mla_fwd(S=256, SKV=1024, H=64, HKV=1, DQK=576, DV=512, topk=256, check_correctness=False)
 
 
-@tilelang.testing.requires_rocm
+@tilelang.testing.requires_any(tilelang.testing.requires_rocm, tilelang.testing.requires_xpu)
 def test_example_sparse_mla_fwd_rocm():
-    """Validate the bounded one-wave sparse MLA configuration on ROCm."""
+    """Validate the bounded one-wave sparse MLA configuration on ROCm (and XPU, 4 sub-groups)."""
     sequence_length = 32
     indices = (
-        torch.arange(sequence_length, device="cuda", dtype=torch.int32)
+        torch.arange(sequence_length, device=get_current_device(), dtype=torch.int32)
         .reshape(1, 1, 1, sequence_length)
         .expand(1, sequence_length, 1, sequence_length)
         .contiguous()
