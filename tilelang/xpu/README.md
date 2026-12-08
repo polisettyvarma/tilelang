@@ -155,7 +155,9 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
   GEMMs with an fp32 accumulator run on fp16 DPAS: BMG has no fp8 DPAS, so
   each tile is converted to fp16 after loading, exactly. e5m2 runs at fp16
   speed; e4m3's conversion costs ALU time, at about a quarter of it. Both A
-  and B take the same fp8 type, as on CUDA. By default, a `T.copy` from global to shared memory that only
+  and B take the same fp8 type, as on CUDA. For large GEMMs (4096 and up)
+  add `T.use_swizzle(4)`: the default row-major work-group order loses L2
+  reuse, up to 16% of fp16 and bf16 speed at 8192³. By default, a `T.copy` from global to shared memory that only
   feeds a `T.gemm` is removed and the GEMM reads the global tile with 2D
   block loads and prefetches (`tl.xpu_gemm_global_operands`). A
   `T.Pipelined` loop whose copies were all removed runs unpipelined: XPU has
