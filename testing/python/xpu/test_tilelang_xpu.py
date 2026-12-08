@@ -2418,5 +2418,17 @@ def test_xpu_strided_views_are_rejected(view):
         kernel(a, torch.zeros(64, 64, device="xpu").half())
 
 
+@tilelang.testing.requires_xpu
+def test_xpu_argument_mismatch_messages():
+    # "expected" is the kernel's declared value, "got" the tensor's.
+    func, _ = _edge_copy(T.float16, 64, 64)
+    kernel = tilelang.compile(func, target="xpu")
+    out = torch.zeros(64, 64, device="xpu").half()
+    with pytest.raises(RuntimeError, match=r"A shape\[1\] .*expected: 64, got: 32"):
+        kernel(torch.zeros(64, 32, device="xpu").half(), out)
+    with pytest.raises(RuntimeError, match=r"A strides\[0\] .*expected: 64, got: 128"):
+        kernel(torch.zeros(64, 128, device="xpu").half()[:, :64], out)
+
+
 if __name__ == "__main__":
     tilelang.testing.main()

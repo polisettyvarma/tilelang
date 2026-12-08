@@ -449,8 +449,13 @@ void CodeGenCHost::VisitStmt_(
 
         // Only print expected/got values for equality when message is available
         if (const auto *eq = op->condition.as<tvm::tirx::EQNode>()) {
-          std::string lhs = PrintExpr(eq->a);
-          std::string rhs = PrintExpr(eq->b);
+          // The constant side is the expected value. Simplify moves constants
+          // to the right (`128 == stride` becomes `stride == 128`), so the
+          // operand order does not say which side is which.
+          bool swap = eq->b->IsInstance<tvm::IntImmNode>() &&
+                      !eq->a->IsInstance<tvm::IntImmNode>();
+          std::string lhs = PrintExpr(swap ? eq->b : eq->a);
+          std::string rhs = PrintExpr(swap ? eq->a : eq->b);
           PrintIndent();
           stream << "char __tvm_assert_msg_buf[512];\n";
           PrintIndent();
