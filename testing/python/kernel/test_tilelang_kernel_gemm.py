@@ -705,7 +705,13 @@ def run_gemm(
             A = (A.view(torch.int32) - 0x1000).view(torch.float32)
             B = (B.view(torch.int32) - 0x1000).view(torch.float32)
         C = torch.matmul(A.to(torch.float), B.to(torch.float))
-        C = C.to(torch.__getattribute__(out_dtype))
+        out_torch_dtype = torch.__getattribute__(out_dtype)
+        if not out_torch_dtype.is_floating_point:
+            # Out-of-range float -> int8 is undefined in C++, and torch's cast
+            # differs by device (it wraps on CPU but saturates on XPU);
+            # int32 -> int8 wraps everywhere, as the kernel's cast does.
+            C = C.to(torch.int32)
+        C = C.to(out_torch_dtype)
         return C
 
     profiler.assert_allclose(ref_program, atol=1e-2, rtol=1e-2)
