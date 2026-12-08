@@ -24,6 +24,7 @@ __all__ = [
     "requires_cdna",
     "requires_cuda_or_cdna",
     "requires_gfx950",
+    "requires_any",
     "main",
     "ascend_backend_compiled",
     "requires_ascend",
@@ -225,6 +226,30 @@ def requires_gfx950(func):
         *requires_rocm.marks(),
     ]
     return _compose([func], marks)
+
+
+def _feature_skip_reasons(feature: Feature) -> list[str]:
+    """Reasons the feature's marks would skip a test; empty when it is available."""
+    return [mark.kwargs.get("reason", "") for mark in feature.marks() if mark.name == "skipif" and mark.args and mark.args[0]]
+
+
+def requires_any(*features: Feature):
+    """Skip the test unless at least one of the features is available.
+
+    For example code that runs on several backends, such as
+    ``requires_any(requires_cuda, requires_xpu)``. Each feature is checked as
+    its own decorator would check it.
+    """
+
+    def decorate(func):
+        reasons = [_feature_skip_reasons(feature) for feature in features]
+        if any(not r for r in reasons):
+            return func
+        names = " or ".join(feature.long_name for feature in features)
+        details = "; ".join(dict.fromkeys(r[0] for r in reasons))
+        return _compose([func], [pytest.mark.skipif(True, reason=f"Requires {names} ({details})")])
+
+    return decorate
 
 
 # pytest.main() wrapper to allow running single test file

@@ -1,5 +1,6 @@
 import tilelang
 import tilelang.language as T
+from tilelang.utils.device import get_current_device
 import torch
 import itertools
 import argparse
@@ -79,7 +80,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     M, N, topk, blk_m = args.M, args.N, args.topk, args.blk_m
 
-    logits = torch.rand((M, N), device="cuda", dtype=torch.float32)
+    logits = torch.rand((M, N), device=get_current_device(), dtype=torch.float32)
 
     validate_topk(logits, topk, blk_m)
 
@@ -100,7 +101,7 @@ def run_regression_perf(argv=None):
     args = parser.parse_args(argv or [])
     M, N, topk, blk_m = args.M, args.N, args.topk, args.blk_m
 
-    logits = torch.rand((M, N), device="cuda", dtype=torch.float32)
+    logits = torch.rand((M, N), device=get_current_device(), dtype=torch.float32)
 
     tl_gates, tl_indices = tl_topk(logits, topk, blk_m=blk_m)
 

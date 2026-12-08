@@ -4,6 +4,7 @@ import torch
 
 import tilelang
 import tilelang.language as T
+from tilelang.utils.device import get_current_device
 
 
 @tilelang.jit(
@@ -79,10 +80,12 @@ def generate_test_data(
     n: int,
     h: int,
     hc_mult: int,
-    device: str = "cuda",
+    device: str | torch.device | int | None = None,
 ) -> dict[str, torch.Tensor]:
     """Generate test data for post operator."""
     torch.random.manual_seed(42)
+    if device is None:
+        device = get_current_device()
 
     x = torch.randn((n, h), dtype=torch.bfloat16, device=device)
     residual = torch.randn((n, hc_mult, h), dtype=torch.bfloat16, device=device)

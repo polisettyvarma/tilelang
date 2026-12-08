@@ -4,6 +4,7 @@ import tilelang
 import tilelang.language as T
 import torch
 from tilelang.backend.target import determine_target
+from tilelang.utils.device import get_current_device
 
 
 @tilelang.jit(
@@ -160,6 +161,7 @@ def mhc_pre_gemm_sqrsum_tilelang(
     assert hc_hidden_size % hidden_block == 0
     target = determine_target("auto", return_object=True)
     is_hip = target.kind.name == "hip"
+    is_xpu = target.kind.name == "xpu"
     fn_dtype = T.float32 if is_hip else T.tfloat32
     gemm_dtype = T.bfloat16 if is_hip else T.tfloat32
 
@@ -200,7 +202,10 @@ def mhc_pre_gemm_sqrsum_tilelang(
 
             for jj in T.serial(hidden_block // 4):
                 for i, j in T.Parallel(token_block, 4):
-                    if is_hip:
+                    # The XPU tf32 DPAS A fragment holds column c on lane
+                    # c % 8, so like the MFMA one it cannot give
+                    # sqrsum_part[i, j] a single owner over jj.
+                    if is_hip or is_xpu:
                         x_value = T.cast(x_smem_16[i, jj * 4 + j], T.float32)
                     else:
                         x_value = x_frag[i, jj * 4 + j]
@@ -383,7 +388,7 @@ def generate_test_data(
 
     hc_mult2 = hc_mult * hc_mult
     hc_mult3 = hc_mult * 2 + hc_mult2
-    device = "cuda"
+    device = get_current_device()
 
     residual = (
         torch.randn((n, hc_mult, hidden_size), dtype=torch.float, device=device)

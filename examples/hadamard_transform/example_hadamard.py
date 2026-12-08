@@ -2,6 +2,7 @@ import tilelang
 import tilelang.language as T
 from tilelang.backend.target import determine_target
 from tilelang.cuda.intrinsics import make_mma_swizzle_layout
+from tilelang.utils.device import get_current_device
 
 import math
 import argparse
@@ -50,20 +51,23 @@ def hadamard(A, n, dtype):
     threads = [0, 1, 1, 1, 2, 4, 8, 16, 32, 32, 128, 256, 256, 256, 256, 256][logN]
     target = determine_target("auto", return_object=True)
     is_hip = target.kind.name == "hip"
-    if is_hip:
+    # XPU sub-groups are 16 lanes by default (thread_warp_size), so XPU takes
+    # the HIP path, which sizes everything by the target's warp size.
+    is_xpu = target.kind.name == "xpu"
+    if is_hip or is_xpu:
         target_warp_size = target.attrs.get("thread_warp_size")
         if target_warp_size is None:
-            raise RuntimeError(f"Cannot determine the HIP wavefront size for target {target}")
+            raise RuntimeError(f"Cannot determine the warp size for target {target}")
         hardware_warp_size = int(target_warp_size)
     else:
         hardware_warp_size = 32
-    if is_hip:
+    if is_hip or is_xpu:
         threads = max(threads, hardware_warp_size)
     thread_elem = max(1, n // threads)  # Each active thread is responsible for a chunk of elements
     thread_round = int(math.log2(thread_elem))
 
     warps = 1 if threads <= hardware_warp_size else threads // hardware_warp_size
-    warp_size = n if is_hip and n < hardware_warp_size else threads // warps
+    warp_size = n if (is_hip or is_xpu) and n < hardware_warp_size else threads // warps
     warp_round = int(math.log2(warp_size))
 
     block_round = int(math.log2(warps))
@@ -74,14 +78,14 @@ def hadamard(A, n, dtype):
     with T.Kernel(b, threads=threads) as bx:
         local = T.alloc_local((thread_elem,), dtype)
         shared = T.alloc_shared((threads, thread_elem_in_smem), dtype)
-        if is_hip:
+        if is_hip or is_xpu:
             T.annotate_layout({shared: tilelang.layout.make_swizzled_layout(shared)})
         else:
             T.annotate_layout({shared: make_mma_swizzle_layout(shared)})
         tx = T.get_thread_binding(0)
 
         # 1. Load from HBM to register
-        if is_hip and n < hardware_warp_size:
+        if (is_hip or is_xpu) and n < hardware_warp_size:
             T.fill(local, 0)
             if tx < n:
                 local[0] = A[bx, tx]
@@ -137,7 +141,7 @@ def hadamard(A, n, dtype):
                     local[exchange_base + j] = shared[src_tx, j]
 
         # 5. Write back to HBM
-        if is_hip and n < hardware_warp_size:
+        if (is_hip or is_xpu) and n < hardware_warp_size:
             if tx < n:
                 B[bx, tx] = local[0]
         else:
@@ -172,7 +176,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     B, D = args.batch, args.dim
-    x = torch.randn((B, D), device="cuda")
+    x = torch.randn((B, D), device=get_current_device())
     y = hadamard(x, D, T.float32)
     y_ref = ref_program(x)
     torch.testing.assert_close(y, y_ref, atol=1e-2, rtol=1e-2)

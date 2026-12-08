@@ -3,6 +3,7 @@ import math
 import argparse
 import tilelang
 import tilelang.language as T
+from tilelang.utils.device import get_current_device
 
 
 @tilelang.jit(pass_configs={"tl.disable_tma_lower": True, "tl.disable_warp_specialized": True})
@@ -199,7 +200,7 @@ def run_tilelang_grouped_gemm(
         raise NotImplementedError("grouped GEMM backward example does not support transposed B")
 
     padding_M = block_M
-    device = torch.device("cuda")
+    device = get_current_device()
     dtype = torch.float16
 
     A, B, C, batch_sizes, batch_offsets, batch_padded_offsets = construct_inputs(batch_sizes_list, K, M, False, padding_M, device, dtype)

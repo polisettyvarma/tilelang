@@ -65,9 +65,9 @@ def test_example_grouped_gemm_bwd_small():
     _run_grouped_gemm_bwd_small()
 
 
-@tilelang.testing.requires_rocm
+@tilelang.testing.requires_any(tilelang.testing.requires_rocm, tilelang.testing.requires_xpu)
 def test_example_grouped_gemm_rocm():
-    """Run the portable grouped GEMM validations on ROCm."""
+    """Run the portable grouped GEMM validations on ROCm and Intel XPU."""
     _run_grouped_gemm_fwd_small()
     _run_grouped_gemm_bwd_small()
 

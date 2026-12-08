@@ -8,7 +8,7 @@ import example_hadamard
 #   dim=1024  -> single shared-memory exchange across warps
 #   dim=8192  -> single exchange with full 32KB shared memory
 #   dim=32768 -> multiple shared-memory exchange rounds
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_example_hadamard():
     for batch, dim in [(8, 256), (8, 1024), (8, 8192), (8, 32768)]:
         example_hadamard.main(["--batch", str(batch), "--dim", str(dim)])
