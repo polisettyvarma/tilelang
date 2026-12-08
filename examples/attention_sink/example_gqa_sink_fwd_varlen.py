@@ -10,6 +10,7 @@ from tilelang.profiler import do_bench
 from typing import Optional
 import sys
 import os
+from tilelang.utils.device import get_current_device
 
 sys.path.append(os.path.join(os.path.dirname(__file__), "../flash_attention"))
 from varlen_utils import generate_random_padding_mask, generate_qkv
@@ -332,7 +333,7 @@ def main(
         total_flops = 2 * flops_per_matmul
 
     dtype = torch.float16
-    device = torch.device("cuda")
+    device = get_current_device()
 
     head_kv = heads // groups
     q = torch.randn(batch, q_seqlen, heads, dim, dtype=dtype, device=device)
