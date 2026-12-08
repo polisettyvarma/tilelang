@@ -854,11 +854,13 @@ private:
   bool IsWarpReduction(const std::vector<DataType> &types, int group_extent,
                        int reduce_extent, int contiguous_reduce_extent) {
     if ((target_->kind->name != "cuda") && (target_->kind->name != "rocm") &&
-        (target_->kind->name != "metal")) {
+        (target_->kind->name != "metal") && (target_->kind->name != "xpu")) {
       return false;
     }
 
-    need_warp_shuffle_mask_ = target_->kind->name != "metal";
+    // SYCL sub-group shuffles take no lane mask.
+    need_warp_shuffle_mask_ =
+        target_->kind->name != "metal" && target_->kind->name != "xpu";
 
     // rocm only supports 32 bit operands for shuffling at the moment
     if ((target_->kind->name == "rocm") &&
@@ -898,9 +900,14 @@ private:
         return false; // no need to warp reduce
       } else {
         bool is_subwarp_reduction = warp_size_ % reduce_extent == 0;
+        // The second round reduces one value per warp within one warp, so
+        // there can be at most warp_size_ warps. max_num_threads_ bounds that
+        // on CUDA and Metal (1024 = 32 x 32); 16-lane XPU sub-groups need the
+        // bound on the reduction itself.
         bool is_multiwarp_reduction =
             max_num_threads_ != -1 &&
-            max_num_threads_ <= warp_size_ * warp_size_ &&
+            (max_num_threads_ <= warp_size_ * warp_size_ ||
+             reduce_extent <= warp_size_ * warp_size_) &&
             reduce_extent % warp_size_ == 0;
         if (is_subwarp_reduction || is_multiwarp_reduction) {
           return true;

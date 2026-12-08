@@ -72,7 +72,46 @@ template <bool all> PrimExpr DispatchXPUAnyAll(const PrimExpr &e) {
       {StringImm(all ? "tl::All" : "tl::Any"), call->args[0], call->args[1]});
 }
 
+/*! \brief Lower tirx.tvm_warp_shuffle{,_down,_up}(mask, value, lane or
+ * delta, width, warp_size) to tl::shfl{,_down,_up}(value, lane or delta,
+ * width). Sub-group shuffles take no lane mask.
+ */
+PrimExpr DispatchXPUWarpShuffle(const PrimExpr &e) {
+  const CallNode *call = e.as<CallNode>();
+  TVM_FFI_ICHECK(call != nullptr && call->args.size() == 5U);
+  const char *name = "tl::shfl";
+  if (call->op.same_as(builtin::tvm_warp_shuffle_down())) {
+    name = "tl::shfl_down";
+  } else if (call->op.same_as(builtin::tvm_warp_shuffle_up())) {
+    name = "tl::shfl_up";
+  } else {
+    TVM_FFI_ICHECK(call->op.same_as(builtin::tvm_warp_shuffle()));
+  }
+  return Call(call->dtype, builtin::call_extern(),
+              {StringImm(name), call->args[1], call->args[2], call->args[3]});
+}
+
+PrimExpr DispatchXPUWarpActiveMask(const PrimExpr &e) {
+  const CallNode *call = e.as<CallNode>();
+  TVM_FFI_ICHECK(call != nullptr);
+  return Cast(call->dtype, Call(DataType::UInt(64), builtin::call_extern(),
+                                {StringImm("tl::activemask")}));
+}
+
 } // namespace
+
+TVM_REGISTER_OP("tirx.tvm_warp_shuffle")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUWarpShuffle);
+
+TVM_REGISTER_OP("tirx.tvm_warp_shuffle_down")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUWarpShuffle);
+
+TVM_REGISTER_OP("tirx.tvm_warp_shuffle_up")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUWarpShuffle);
+
+TVM_REGISTER_OP("tirx.tvm_warp_activemask")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic",
+                               DispatchXPUWarpActiveMask);
 
 TVM_REGISTER_OP("tl.any_of")
     .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUAnyAll<false>);

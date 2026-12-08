@@ -3907,5 +3907,45 @@ def test_xpu_gemms_with_different_n_share_row_layout():
     assert "xpu_full_row_split" not in str(row_sums)
 
 
+def _thread_allreduce_kernel(reduce_threads, groups, combine, init):
+    @T.prim_func
+    def kernel(X: T.Tensor((groups, reduce_threads), T.float32), Y: T.Tensor((groups,), T.float32)):
+        with T.Kernel(1, threads=(reduce_threads, groups)):
+            value = T.alloc_local((1,), T.float32)
+            result = T.alloc_local((1,), T.float32)
+            kr = T.thread_binding(0, reduce_threads, thread="threadIdx.x")
+            g = T.thread_binding(0, groups, thread="threadIdx.y")
+            value[0] = X[g, kr]
+            with T.attr(
+                T.comm_reducer(combine, [T.float32(init)]),
+                "reduce_scope",
+                T.reinterpret(T.uint64(0), dtype="handle"),
+            ):
+                T.evaluate(T.tvm_thread_allreduce(T.uint32(1), value[0], True, result[0], kr, dtype="handle"))
+            if kr == 0:
+                Y[g] = result[0]
+
+    return kernel
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("target", ["xpu", SUB_GROUP_32], ids=["sg16", "sg32"])
+@pytest.mark.parametrize("reduce_threads,groups", [(8, 4), (16, 8), (32, 4), (64, 2), (256, 1)])
+@pytest.mark.parametrize("op", ["sum", "max"])
+def test_xpu_thread_allreduce_uses_sub_group_shuffles(target, reduce_threads, groups, op):
+    # tvm_thread_allreduce lowers to sub-group shuffles (across sub-groups
+    # through a shared staging buffer) instead of the shared-memory tree,
+    # whose sub-group steps sat in a branch ThreadSync could not lower.
+    combine = (lambda x, y: x + y) if op == "sum" else (lambda x, y: T.max(x, y))
+    init = 0.0 if op == "sum" else -float("inf")
+    kernel = tilelang.compile(_thread_allreduce_kernel(reduce_threads, groups, combine, init), target=target)
+    assert "tl::shfl" in kernel.get_kernel_source()
+    x = torch.randn(groups, reduce_threads, dtype=torch.float32, device="xpu")
+    y = torch.empty(groups, dtype=torch.float32, device="xpu")
+    kernel(x, y)
+    ref = x.sum(1) if op == "sum" else x.amax(1)
+    torch.testing.assert_close(y, ref, rtol=1e-5, atol=1e-5)
+
+
 if __name__ == "__main__":
     tilelang.testing.main()
