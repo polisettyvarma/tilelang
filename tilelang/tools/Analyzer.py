@@ -7,7 +7,23 @@ import logging
 
 # Configuration for different hardware architectures.
 # Each entry contains: (cores per SM, default clock (GHz), FLOPs per cycle, max SM count)
-ARCH_CONFIGS = {"80": (128, 1.41, 2, 108), "86": (128, 1.70, 2, 84), "89": (128, 2.52, 2, 128)}
+# Intel XPU entries are keyed by TileLang's arch name: fp32 lanes per Xe core
+# (8 vector engines x 16 lanes), a default clock, and a default Xe-core count.
+# BMG products differ in Xe-core count, clock and memory bus, so
+# DeviceInfo.from_current_device reads the core count from the device and the
+# clock and bandwidth from XPU_SKUS; these defaults only cover what is missing.
+ARCH_CONFIGS = {"80": (128, 1.41, 2, 108), "86": (128, 1.70, 2, 84), "89": (128, 2.52, 2, 128), "bmg": (128, 2.4, 2, 20)}
+
+# Per-product (max graphics clock (GHz), peak DRAM bandwidth (GB/s)), keyed by
+# the model number in the device name ("Intel(R) Arc(TM) Pro B60 Graphics").
+XPU_SKUS = {
+    "B580": (2.67, 456),  # 20 Xe cores, 192-bit GDDR6 at 19 Gbps
+    "B570": (2.5, 380),  # 18 Xe cores, 160-bit GDDR6 at 19 Gbps
+    "B60": (2.4, 456),  # 20 Xe cores, 192-bit GDDR6 at 19 Gbps
+    "B50": (2.6, 224),  # 16 Xe cores, 128-bit GDDR6 at 14 Gbps
+}
+# Per-arch bandwidth (GB/s) for products missing from XPU_SKUS.
+XPU_DEFAULT_BANDWIDTH = {"bmg": 456}
 
 logger = logging.getLogger(__name__)
 
@@ -18,6 +34,10 @@ class DeviceInfo:
 
     compute_capability: str
     bandwidth: tuple[int, int] = (750, 12080)
+    # Overrides of the ARCH_CONFIGS clock (GHz) and core count, for archs whose
+    # products differ in them (Intel XPU).
+    clock_ghz: float | None = None
+    num_cores: int | None = None
 
     @classmethod
     def from_current_device(cls) -> DeviceInfo:
@@ -37,7 +57,30 @@ class DeviceInfo:
                 compute_capability=f"{major}{minor}",
                 bandwidth=(750, 12080),
             )
-        raise RuntimeError("No CUDA or HIP device is available to infer DeviceInfo.")
+        if hasattr(torch, "xpu") and torch.xpu.is_available():
+            from tilelang.xpu.target import arch_from_ip_version
+
+            props = torch.xpu.get_device_properties(torch.xpu.current_device())
+            arch = arch_from_ip_version(getattr(props, "version", None))
+            if arch is None:
+                raise RuntimeError(f"Cannot infer DeviceInfo for the Intel XPU device {props.name}: unknown architecture.")
+            return cls.for_xpu(arch, props.name, props.gpu_eu_count)
+        raise RuntimeError("No CUDA, HIP or Intel XPU device is available to infer DeviceInfo.")
+
+    @classmethod
+    def for_xpu(cls, arch: str, name: str, eu_count: int) -> DeviceInfo:
+        """Describe an Intel XPU product from its arch, device name and EU count."""
+        import re
+
+        model = re.search(r"\b([A-Z]\d{2,3})\b", name)
+        sku = XPU_SKUS.get(model.group(1)) if model else None
+        if sku is None:
+            logger.info(f"No clock / bandwidth entry for {name}; using the {arch} defaults")
+            clock, gbps = None, XPU_DEFAULT_BANDWIDTH.get(arch, 456)
+        else:
+            clock, gbps = sku
+        # Xe2 Xe cores hold 8 EUs (vector engines).
+        return cls(compute_capability=arch, bandwidth=(gbps, gbps * 1000), clock_ghz=clock, num_cores=eu_count // 8 or None)
 
 
 @dataclass(frozen=True)
@@ -212,12 +255,14 @@ class Analyzer:
             Returns:
                 float: The peak TFLOPS.
             """
-            arch_key = device.compute_capability[:2]
+            arch_key = device.compute_capability if device.compute_capability in ARCH_CONFIGS else device.compute_capability[:2]
             if arch_key not in ARCH_CONFIGS:
                 logger.info(f"Unsupported compute capability: {device.compute_capability}, theoretical peak tflops will be None")
                 return None
 
             cores_per_sm, default_clock, flops_per_cycle, compute_max_core = ARCH_CONFIGS[arch_key]
+            default_clock = device.clock_ghz or default_clock
+            compute_max_core = device.num_cores or compute_max_core
             total_cores = compute_max_core * cores_per_sm
             tflops = (total_cores * default_clock * flops_per_cycle) / 1e3
             return round(tflops, 1)

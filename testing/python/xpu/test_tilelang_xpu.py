@@ -3825,5 +3825,43 @@ def test_xpu_gemm_partitions_cover_or_raise(dtype, M, N, threads):
         assert torch.equal(kernel(a, b), a.float() @ b.float())
 
 
+def test_xpu_analyzer_device_info_per_product():
+    from tilelang.tools.Analyzer import DeviceInfo
+
+    b580 = DeviceInfo.for_xpu("bmg", "Intel(R) Arc(TM) B580 Graphics", 160)
+    assert (b580.clock_ghz, b580.num_cores, b580.bandwidth[1] / 1000) == (2.67, 20, 456)
+    b50 = DeviceInfo.for_xpu("bmg", "Intel(R) Arc(TM) Pro B50 Graphics", 128)
+    assert (b50.clock_ghz, b50.num_cores, b50.bandwidth[1] / 1000) == (2.6, 16, 224)
+    # A product without a table entry keeps its own core count.
+    other = DeviceInfo.for_xpu("bmg", "Intel(R) Arc(TM) Pro B70 Graphics", 256)
+    assert (other.clock_ghz, other.num_cores) == (None, 32)
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_analyzer_gemm():
+    from tilelang.tools.Analyzer import Analyzer, DeviceInfo
+
+    M = N = K = 1024
+
+    @T.prim_func
+    def gemm(A: T.Tensor((M, K), T.float16), B: T.Tensor((K, N), T.float16), C: T.Tensor((M, N), T.float32)):
+        with T.Kernel(N // 128, M // 128, threads=256) as (bx, by):
+            A_s = T.alloc_shared((128, 32), T.float16)
+            B_s = T.alloc_shared((32, 128), T.float16)
+            C_l = T.alloc_fragment((128, 128), T.float32)
+            T.clear(C_l)
+            for k in T.Pipelined(K // 32, num_stages=2):
+                T.copy(A[by * 128, k * 32], A_s)
+                T.copy(B[k * 32, bx * 128], B_s)
+                T.gemm(A_s, B_s, C_l)
+            T.copy(C_l, C[by * 128, bx * 128])
+
+    device = DeviceInfo.from_current_device()
+    assert device.compute_capability in ("bmg", "cri")
+    result = Analyzer.analysis(gemm, device)
+    assert result.total_flops == 2 * M * N * K
+    assert result.expected_tflops > 0 and result.expected_bandwidth_GBps == device.bandwidth[1] / 1000
+
+
 if __name__ == "__main__":
     tilelang.testing.main()
