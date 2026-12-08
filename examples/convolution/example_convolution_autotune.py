@@ -57,9 +57,11 @@ def get_configs():
 
 
 def get_heuristic_config() -> dict:
-    # Get CUDA device properties
     if not torch.cuda.is_available():
+        if torch.xpu.is_available():
+            return {"block_M": 128, "block_N": 128, "block_K": 32, "num_stages": 2, "thread_num": 256, "enable_rasteration": True}
         raise RuntimeError("CUDA is not available")
+    # Get CUDA device properties
     device = torch.cuda.current_device()
     sm_major, sm_minor = torch.cuda.get_device_capability(device)
     sm_version = sm_major * 10 + sm_minor

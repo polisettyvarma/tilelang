@@ -7,6 +7,10 @@ from fla.ops.linear_attn import fused_chunk_linear_attn  # We compare with FLA
 from fla.modules.l2norm import l2norm_fwd
 from einops import rearrange
 from typing import Optional, Tuple
+from tilelang.utils.device import get_current_device
+
+# CUPTI timing is CUDA-only; other devices time with events.
+BENCH_BACKEND = "cupti" if torch.cuda.is_available() else "event"
 
 
 @tilelang.jit(pass_configs={tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True})
@@ -151,10 +155,10 @@ def ref_program(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: Option
 
 
 def main(B=1, S=1024, H=16, D=128):
-    q = torch.randn((B, S, H, D), device="cuda", dtype=torch.float16, requires_grad=True)
-    k = torch.randn((B, S, H, D), device="cuda", dtype=torch.float16, requires_grad=True)
-    v = torch.randn((B, S, H, D), device="cuda", dtype=torch.float16, requires_grad=True)
-    do = torch.randn((B, S, H, D), device="cuda", dtype=torch.float16)
+    q = torch.randn((B, S, H, D), device=get_current_device(), dtype=torch.float16, requires_grad=True)
+    k = torch.randn((B, S, H, D), device=get_current_device(), dtype=torch.float16, requires_grad=True)
+    v = torch.randn((B, S, H, D), device=get_current_device(), dtype=torch.float16, requires_grad=True)
+    do = torch.randn((B, S, H, D), device=get_current_device(), dtype=torch.float16)
 
     # qk norm is necessary for linear attn
     q = l2norm_fwd(q)[0].requires_grad_(True)
@@ -173,18 +177,18 @@ def main(B=1, S=1024, H=16, D=128):
     # Benchmark
     q.grad = k.grad = v.grad = None
     o_ref, _ = fused_chunk_linear_attn(q, k, v, output_final_state=True, normalize=False)
-    t1 = do_bench(lambda: o_ref.backward(do, retain_graph=True), backend="cupti")
-    t2 = do_bench(lambda: tl_fused_chunk_bwd(q, k, v, do), backend="cupti")
+    t1 = do_bench(lambda: o_ref.backward(do, retain_graph=True), backend=BENCH_BACKEND)
+    t2 = do_bench(lambda: tl_fused_chunk_bwd(q, k, v, do), backend=BENCH_BACKEND)
     print(f"Triton latency: {t1:.3f} ms")
     print(f"TileLang latency: {t2:.3f} ms")
     print(f"Speedup: {t1 / t2:.3f}x")
 
 
 def run_regression_perf(B=1, S=1024, H=16, D=128):
-    q = torch.randn((B, S, H, D), device="cuda", dtype=torch.float16, requires_grad=True)
-    k = torch.randn((B, S, H, D), device="cuda", dtype=torch.float16, requires_grad=True)
-    v = torch.randn((B, S, H, D), device="cuda", dtype=torch.float16, requires_grad=True)
-    do = torch.randn((B, S, H, D), device="cuda", dtype=torch.float16)
+    q = torch.randn((B, S, H, D), device=get_current_device(), dtype=torch.float16, requires_grad=True)
+    k = torch.randn((B, S, H, D), device=get_current_device(), dtype=torch.float16, requires_grad=True)
+    v = torch.randn((B, S, H, D), device=get_current_device(), dtype=torch.float16, requires_grad=True)
+    do = torch.randn((B, S, H, D), device=get_current_device(), dtype=torch.float16)
     q = l2norm_fwd(q)[0].requires_grad_(True)
     k = l2norm_fwd(k)[0].requires_grad_(True)
     kernel = tl_fused_chunk_bwd_kernel(B, S, H, D, D)
@@ -192,7 +196,7 @@ def run_regression_perf(B=1, S=1024, H=16, D=128):
     dK = torch.zeros_like(k, dtype=torch.float32)
     dV = torch.zeros_like(v, dtype=torch.float32)
     kernel(q, k, v, do, dQ, dK, dV)
-    return do_bench(lambda: kernel(q, k, v, do, dQ, dK, dV), backend="cupti")
+    return do_bench(lambda: kernel(q, k, v, do, dQ, dK, dV), backend=BENCH_BACKEND)
 
 
 if __name__ == "__main__":

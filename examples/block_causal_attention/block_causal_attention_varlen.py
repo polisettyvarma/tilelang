@@ -403,8 +403,19 @@ class _BlockCausalAttentionVarlenTL(torch.autograd.Function):
         do, q, k, v, o = (t.contiguous() for t in (do, q, k, v, o))
         threads = min(128, 2 * ctx.block_size)  # match thread count to the tile
         prep = _bwd_preprocess_varlen_template(heads, dim, block_size=ctx.block_size, threads=threads, dtype=dtype)
+        # Three K/V stages of the 64x128 dQ tile need 128.5 KiB of shared memory,
+        # over the 128 KiB per work-group of Intel XPUs; two fit.
+        dq_stages = 2 if q.device.type == "xpu" else 3
         dq_kernel = _bwd_dq_varlen_template(
-            batch, heads, dim, ctx.dllm_block, ctx.softmax_scale, block_size=ctx.block_size, threads=threads, dtype=dtype
+            batch,
+            heads,
+            dim,
+            ctx.dllm_block,
+            ctx.softmax_scale,
+            block_size=ctx.block_size,
+            num_stages=dq_stages,
+            threads=threads,
+            dtype=dtype,
         )
         dkv_kernel = _bwd_dkv_varlen_template(
             batch, heads, dim, ctx.dllm_block, ctx.softmax_scale, block_size=ctx.block_size, threads=threads, num_stages=1, dtype=dtype

@@ -9,12 +9,14 @@ import os
 
 sys.path.append(os.path.join(os.path.dirname(__file__), "../flash_attention"))
 from varlen_utils import generate_random_padding_mask, generate_qkv
-from tilelang.utils.device import get_max_dynamic_shared_memory
+from tilelang.utils.device import get_current_device, get_max_dynamic_shared_memory
 
 
 def get_bwd_configs():
-    sm_major, sm_minor = torch.cuda.get_device_capability()
-    sm_version = sm_major * 10 + sm_minor
+    sm_version = None
+    if torch.cuda.is_available():
+        sm_major, sm_minor = torch.cuda.get_device_capability()
+        sm_version = sm_major * 10 + sm_minor
     # The 128x32 two-stage backward needs ~160 KiB of dynamic shared memory;
     # sm_86/89/120 allow about 99 KiB per block.
     optin_smem = get_max_dynamic_shared_memory()
@@ -698,7 +700,7 @@ def main(
         total_flops = 5 * flops_per_matmul
 
     dtype = torch.float16
-    device = torch.device("cuda")
+    device = get_current_device()
 
     head_kv = heads // groups
     q = torch.randn(batch, q_seqlen, heads, dim, dtype=dtype, device=device)

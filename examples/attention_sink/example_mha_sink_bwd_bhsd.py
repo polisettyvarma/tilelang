@@ -6,14 +6,16 @@ from tilelang.profiler import do_bench
 import tilelang.language as T
 import argparse
 from typing import Optional
-from tilelang.utils.device import get_max_dynamic_shared_memory
+from tilelang.utils.device import get_current_device, get_max_dynamic_shared_memory
 
 
 def get_bwd_configs():
-    sm_major, sm_minor = torch.cuda.get_device_capability()
-    sm_version = sm_major * 10 + sm_minor
-    if sm_version < 80:
-        raise ValueError(f"Unsupported SM version: {sm_version}")
+    sm_version = None
+    if torch.cuda.is_available():
+        sm_major, sm_minor = torch.cuda.get_device_capability()
+        sm_version = sm_major * 10 + sm_minor
+        if sm_version < 80:
+            raise ValueError(f"Unsupported SM version: {sm_version}")
     # The 128x32 two-stage backward needs ~105 KiB of dynamic shared memory;
     # sm_86/89/120 allow about 99 KiB per block, and Ampere runs the smaller
     # tile better even where the larger one would fit.
@@ -447,7 +449,7 @@ def main(BATCH: int = 1, H: int = 1, N_CTX: int = 512, D_HEAD: int = 128, window
         flops_per_matmul = 2.0 * BATCH * H * N_CTX * N_CTX * D_HEAD * 0.5
     total_flops = 5 * flops_per_matmul
 
-    Q = torch.randn(BATCH, H, N_CTX, D_HEAD, dtype=torch_dtype, device="cuda").requires_grad_()
+    Q = torch.randn(BATCH, H, N_CTX, D_HEAD, dtype=torch_dtype, device=get_current_device()).requires_grad_()
     K = torch.randn_like(Q).requires_grad_()
     V = torch.randn_like(Q).requires_grad_()
     sinks = torch.randn(H, dtype=torch_dtype, device=Q.device).requires_grad_()
@@ -505,7 +507,7 @@ def run_regression_perf(
 ):
     torch_dtype = {"float16": torch.float16, "bfloat16": torch.bfloat16}[dtype]
     with torch.no_grad():
-        Q = torch.randn(BATCH, H, N_CTX, D_HEAD, dtype=torch_dtype, device="cuda")
+        Q = torch.randn(BATCH, H, N_CTX, D_HEAD, dtype=torch_dtype, device=get_current_device())
         K = torch.randn_like(Q)
         V = torch.randn_like(Q)
         sinks = torch.randn(H, dtype=torch_dtype, device=Q.device)

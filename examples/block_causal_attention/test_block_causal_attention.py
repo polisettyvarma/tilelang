@@ -22,9 +22,7 @@ def test_block_causal_attention_fixed(dllm_block):
     ]
     + [
         pytest.param([128, 256], 64, 16, 32, id="tile-32"),
-        # With the 64-tile fallback below, dq_kernel's 3 K/V stages need 128.5 KiB
-        # of shared memory, over the 128 KiB per work-group of Intel XPUs.
-        pytest.param([512, 1024], 128, 64, 128, id="tile-128", marks=tilelang.testing.requires_cuda.marks()),
+        pytest.param([512, 1024], 128, 64, 128, id="tile-128"),
     ],
 )
 def test_block_causal_attention_varlen(lengths, dim, dllm_block, block_size):

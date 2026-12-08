@@ -1,5 +1,10 @@
+import torch
 import tilelang
 import tilelang.language as T
+from tilelang.utils.device import get_current_device
+
+# CUPTI timing is CUDA-only; other devices time with events.
+BENCH_BACKEND = "cupti" if torch.cuda.is_available() else "event"
 
 
 @tilelang.jit
@@ -29,10 +34,8 @@ def matmul(A, B, block_M, block_N, block_K, dtype=T.float16, accum_dtype=T.float
 def main():
     kernel = matmul.compile(M=1024, N=1024, K=1024, block_M=128, block_N=128, block_K=32)
 
-    import torch
-
-    a = torch.randn(1024, 1024).cuda().half()
-    b = torch.randn(1024, 1024).cuda().half()
+    a = torch.randn(1024, 1024).to(get_current_device()).half()
+    b = torch.randn(1024, 1024).to(get_current_device()).half()
 
     c = kernel(a, b)
 
@@ -52,7 +55,7 @@ def main():
 
     # benchmark
     profiler = kernel.get_profiler()
-    latency = profiler.do_bench(backend="cupti")
+    latency = profiler.do_bench(backend=BENCH_BACKEND)
     # latency = profiler.do_bench()
     print(f"tilelang Latency: {latency}ms")
 
@@ -60,7 +63,7 @@ def main():
 def run_regression_perf():
     kernel = matmul.compile(M=1024, N=1024, K=1024, block_M=128, block_N=128, block_K=32)
     profiler = kernel.get_profiler()
-    return profiler.do_bench(backend="cupti")
+    return profiler.do_bench(backend=BENCH_BACKEND)
 
 
 if __name__ == "__main__":

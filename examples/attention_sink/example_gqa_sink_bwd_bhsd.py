@@ -6,9 +6,13 @@ from tilelang.profiler import do_bench
 import tilelang.language as T
 import argparse
 from typing import Optional
+from tilelang.utils.device import get_current_device
 
 
 def get_bwd_configs():
+    # Devices other than CUDA/ROCm take the smaller tile.
+    if not torch.cuda.is_available():
+        return 64, 32, 1, 128
     sm_major, sm_minor = torch.cuda.get_device_capability()
     sm_version = sm_major * 10 + sm_minor
     if sm_version == 80:
@@ -444,10 +448,10 @@ def main(
         flops_per_matmul = 2.0 * BATCH * H * N_CTX * N_CTX * D_HEAD * 0.5
     total_flops = 5 * flops_per_matmul
 
-    Q = torch.randn(BATCH, H, N_CTX, D_HEAD, dtype=torch_dtype, device="cuda").requires_grad_()
-    K = torch.randn(BATCH, H // groups, N_CTX, D_HEAD, dtype=torch_dtype, device="cuda").requires_grad_()
+    Q = torch.randn(BATCH, H, N_CTX, D_HEAD, dtype=torch_dtype, device=get_current_device()).requires_grad_()
+    K = torch.randn(BATCH, H // groups, N_CTX, D_HEAD, dtype=torch_dtype, device=get_current_device()).requires_grad_()
     V = torch.randn_like(K).requires_grad_()
-    sinks = torch.randn(H, dtype=torch_dtype, device="cuda").requires_grad_()
+    sinks = torch.randn(H, dtype=torch_dtype, device=get_current_device()).requires_grad_()
     dO = torch.randn_like(Q)
 
     O = attention(Q, K, V, sinks, window_size, groups)
@@ -503,10 +507,10 @@ def run_regression_perf(
 ):
     torch_dtype = {"float16": torch.float16, "bfloat16": torch.bfloat16}[dtype]
     with torch.no_grad():
-        Q = torch.randn(BATCH, H, N_CTX, D_HEAD, dtype=torch_dtype, device="cuda")
-        K = torch.randn(BATCH, H // groups, N_CTX, D_HEAD, dtype=torch_dtype, device="cuda")
+        Q = torch.randn(BATCH, H, N_CTX, D_HEAD, dtype=torch_dtype, device=get_current_device())
+        K = torch.randn(BATCH, H // groups, N_CTX, D_HEAD, dtype=torch_dtype, device=get_current_device())
         V = torch.randn_like(K)
-        sinks = torch.randn(H, dtype=torch_dtype, device="cuda")
+        sinks = torch.randn(H, dtype=torch_dtype, device=get_current_device())
         dO = torch.randn_like(Q)
         fwd = flashattn_fwd(BATCH, H, N_CTX, D_HEAD, groups, window_size, dtype=dtype)
         O, lse = fwd(Q, K, V, sinks)
@@ -522,9 +526,9 @@ def run_regression_perf(
         q_shape = (BATCH, H, N_CTX, D_HEAD)
         head_kv = H // groups
         kv_shape = (BATCH, head_kv, N_CTX, D_HEAD)
-        dq = torch.zeros(q_shape, dtype=torch.float32, device="cuda")
-        dk = torch.zeros(kv_shape, dtype=torch.float32, device="cuda")
-        dv = torch.zeros(kv_shape, dtype=torch.float32, device="cuda")
+        dq = torch.zeros(q_shape, dtype=torch.float32, device=get_current_device())
+        dk = torch.zeros(kv_shape, dtype=torch.float32, device=get_current_device())
+        dv = torch.zeros(kv_shape, dtype=torch.float32, device=get_current_device())
         k_bwd(q, k, v, do, lse, Delta, dq, dk, dv)
         _ = k_dsink(sinks_c, Delta, lse).sum(0).sum(1)
 

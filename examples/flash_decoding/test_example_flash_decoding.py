@@ -5,7 +5,7 @@ import example_mha_inference
 import example_gqa_decode_varlen_logits
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_example_example_gqa_decode():
     example_gqa_decode.main()
 
