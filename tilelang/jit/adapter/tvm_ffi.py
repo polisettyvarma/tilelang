@@ -281,6 +281,44 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
                 expected_dtype_strs.append(None)
                 is_buffer_param.append(False)
 
+        def resolve_var(s, param_name, tensor_list):
+            for key in dynamic_symbolic_map:
+                if str(s) == str(key):
+                    ref_id, ref_tensor_idx, ref_shape_idx, stride_scale = dynamic_symbolic_map[key]
+                    # ref_tensor_idx is a PrimFunc parameter index. `inputs` holds only
+                    # the non-output parameters, so an output-before-input signature
+                    # ([out, in, n]) would read the wrong slot or run off the end;
+                    # `tensor_list` is sized and indexed by parameter position.
+                    ref_tensor = tensor_list[ref_tensor_idx]
+                    if ref_id == 2:
+                        if ref_tensor is None:
+                            raise ValueError(
+                                f"Cannot resolve symbolic dimension {s} of output parameter {param_name}: "
+                                f"it is taken from scalar parameter {ref_tensor_idx}, which has not "
+                                f"been supplied."
+                            )
+                        return ref_tensor
+                    if ref_tensor is None:
+                        raise ValueError(
+                            f"Cannot resolve symbolic dimension {s} of output parameter {param_name}: "
+                            f"it is taken from parameter {ref_tensor_idx}, which is an output that has "
+                            f"not been allocated yet."
+                        )
+                    if ref_id == 0:
+                        return ref_tensor.shape[ref_shape_idx]
+                    return ref_tensor.stride()[ref_shape_idx] * stride_scale
+            raise ValueError(f"Cannot resolve symbolic dimension {s} of output parameter {param_name}: no input defines it.")
+
+        def eval_dim(expr, param_name, tensor_list):
+            # Substitute the dimension's symbols and fold it to a constant.
+            free_vars = []
+            tirx.stmt_functor.post_order_visit(expr, lambda n: free_vars.append(n) if isinstance(n, tirx.Var) else None)
+            value_map = {v: tirx.const(int(resolve_var(v, param_name, tensor_list)), v.dtype) for v in free_vars}
+            value = tvm.arith.Analyzer().simplify(tirx.stmt_functor.substitute(expr, value_map))
+            if not isinstance(value, tirx.IntImm):
+                raise ValueError(f"Cannot evaluate dimension {expr} of output parameter {param_name}: got {value}.")
+            return int(value)
+
         def func(*inputs: torch.Tensor | Any):
             nonlocal current_device_functor
             # Validate input count strictly
@@ -316,37 +354,13 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
                     dtype = param_dtypes[i]
                     shape = []
                     # Now working with native Python list, no FFI calls needed
+                    param_name = self.params[i].name if hasattr(self.params[i], "name") else f"parameter_{i}"
                     for s in param_shapes[i]:
                         if isinstance(s, tirx.Var):
-                            for key in dynamic_symbolic_map:
-                                if str(s) == str(key):
-                                    ref_id, ref_tensor_idx, ref_shape_idx, stride_scale = dynamic_symbolic_map[key]
-                                    # ref_tensor_idx is a PrimFunc parameter index. `inputs` holds only
-                                    # the non-output parameters, so an output-before-input signature
-                                    # ([out, in, n]) would read the wrong slot or run off the end;
-                                    # `tensor_list` is sized and indexed by parameter position.
-                                    ref_tensor = tensor_list[ref_tensor_idx]
-                                    if ref_id == 2:
-                                        if ref_tensor is None:
-                                            param_name = self.params[i].name if hasattr(self.params[i], "name") else f"parameter_{i}"
-                                            raise ValueError(
-                                                f"Cannot resolve symbolic dimension {s} of output parameter {param_name}: "
-                                                f"it is taken from scalar parameter {ref_tensor_idx}, which has not "
-                                                f"been supplied."
-                                            )
-                                        shape.append(ref_tensor)
-                                        continue
-                                    if ref_tensor is None:
-                                        param_name = self.params[i].name if hasattr(self.params[i], "name") else f"parameter_{i}"
-                                        raise ValueError(
-                                            f"Cannot resolve symbolic dimension {s} of output parameter {param_name}: "
-                                            f"it is taken from parameter {ref_tensor_idx}, which is an output that has "
-                                            f"not been allocated yet."
-                                        )
-                                    if ref_id == 0:
-                                        shape.append(ref_tensor.shape[ref_shape_idx])
-                                    elif ref_id == 1:
-                                        shape.append(ref_tensor.stride()[ref_shape_idx] * stride_scale)
+                            shape.append(resolve_var(s, param_name, tensor_list))
+                        elif isinstance(s, tirx.PrimExpr):
+                            # A dimension computed from symbolic ones, e.g. T.empty([m * 2 + 1]).
+                            shape.append(eval_dim(s, param_name, tensor_list))
                         else:  # Already converted to Python int during initialization
                             shape.append(s)
 
