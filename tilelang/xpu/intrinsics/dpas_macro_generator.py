@@ -5,12 +5,15 @@ B[Kx16] on one 16-lane sub-group:
 
 * ``tl::dpas_m8n16k16``: fp16/bf16 inputs, fp32 (or same-type) accumulation,
   K = 16;
-* ``tl::dpas_m8n16k32``: int8 inputs, int32 accumulation, K = 32.
+* ``tl::dpas_m8n16k32``: int8 inputs, int32 accumulation, K = 32;
+* ``tl::dpas_m8n16k8``: tfloat32 inputs (fp32 storage), fp32 accumulation,
+  K = 8.
 
-Each lane holds ``a_pack = K // 16`` consecutive K values of every A row.
-For lane ``l``:
+For 16-bit and int8 inputs each lane holds ``a_pack = K // 16`` consecutive
+K values of every A row. For lane ``l``:
 
-* ``a[m * a_pack + t] = A[m][l * a_pack + t]`` for m in 0..7,
+* ``a[m * a_pack + t] = A[m][l * a_pack + t]`` for m in 0..7 (tfloat32:
+  ``a[j] = A[2j + l // 8][l % 8]`` for j in 0..3, two rows per 16 lanes),
 * ``b[k] = B[k][l]`` for k in 0..K-1 (the lane picks the N column),
 * ``c[m] = C[m][l]`` for m in 0..7 (the lane picks the N column).
 
@@ -57,6 +60,8 @@ class DpasIntrinEmitter:
         "float16": (("float32", "float16"), 16, "tl::dpas_m8n16k16"),
         "bfloat16": (("float32", "bfloat16"), 16, "tl::dpas_m8n16k16"),
         "int8": (("int32",), 32, "tl::dpas_m8n16k32"),
+        # T.tfloat32, a TVM custom type.
+        "custom[tfloat32]": (("float32",), 8, "tl::dpas_m8n16k8"),
     }
 
     def __init__(
@@ -74,7 +79,7 @@ class DpasIntrinEmitter:
         thread_var: Var | None = None,
     ):
         assert str(a_dtype) in self.SUPPORTED and str(a_dtype) == str(b_dtype), (
-            f"DPAS needs fp16/bf16/int8 inputs, got {a_dtype}, {b_dtype}"
+            f"DPAS needs fp16/bf16/int8/tfloat32 inputs, got {a_dtype}, {b_dtype}"
         )
         accums, k_dim, intrin = self.SUPPORTED[str(a_dtype)]
         assert str(accum_dtype) in accums, f"DPAS with {a_dtype} inputs accumulates in {' or '.join(accums)}, got {accum_dtype}"
@@ -95,8 +100,10 @@ class DpasIntrinEmitter:
 
         self.intrin = intrin
         self.micro_size_k = k_dim
-        self.a_pack = k_dim // self.SUB_GROUP_SIZE
-        self.local_size_a = self.M_DIM * self.a_pack
+        # tf32 A tiles are 8 x 8: each lane holds one K of every other row.
+        self.tf32 = str(a_dtype) == "custom[tfloat32]"
+        self.a_pack = max(1, k_dim // self.SUB_GROUP_SIZE)
+        self.local_size_a = self.M_DIM * k_dim // self.SUB_GROUP_SIZE
         self.local_size_b = k_dim
         self.local_size_out = self.M_DIM
         self.warp_rows = warp_row_tiles // self.M_DIM
@@ -109,7 +116,7 @@ class DpasIntrinEmitter:
         self.packed = str(a_dtype) == "int8"
         self.stage_a_dtype = "int16" if self.packed else str(a_dtype)
         self.stage_b_dtype = "int32" if self.packed else str(b_dtype)
-        self.stage_size_a = self.M_DIM
+        self.stage_size_a = self.local_size_a // 2 if self.packed else self.local_size_a
         self.stage_size_b = k_dim // 4 if self.packed else k_dim
 
     # Thread binding -----------------------------------------------------
@@ -222,7 +229,7 @@ class DpasIntrinEmitter:
         esize = tvm.DataType(buf.dtype).bits // 8
         rows, cols = shape[row_dim], shape[-1]
         width, pitch = cols * esize, compact[row_dim] * esize
-        if esize not in (1, 2) or width < 64 or width % 16 != 0 or pitch % 16 != 0 or pitch >= 1 << 24 or rows >= 1 << 24:
+        if esize not in (1, 2, 4) or width < 64 or width % 16 != 0 or pitch % 16 != 0 or pitch >= 1 << 24 or rows >= 1 << 24:
             return None
         if ndim == 2:
             base = buf.data
@@ -245,8 +252,9 @@ class DpasIntrinEmitter:
         if not transposed:
             return "plain"
         esize = surface[0]
-        # int8 A^T would need bytes of two K rows per word.
-        if esize == 1 and operand == "A":
+        # int8 A^T would need bytes of two K rows per word; a transposed load
+        # of fp32 A^T gives each lane 8 rows of one K, not tf32's 4 rows.
+        if esize in (1, 4) and operand == "A":
             return None
         # Transposed loads address 32-bit words: the region must start on one
         # along the contiguous dimension (src/xpu/transform/ mirrors this).
@@ -280,13 +288,15 @@ class DpasIntrinEmitter:
     #
     # * A, [M, K]: K panels, [K / kd][M][kd]. An 8 x kd tile is 8 rows of
     #   32 bytes, and a sub-group block read gives lane l word l of each row,
-    #   the DPAS register (tl::slm_block_read).
+    #   the DPAS register (tl::slm_block_read). For tf32 a word is a value,
+    #   and word l + 16 j, row 2j + l // 8, is again the register.
     # * A^T, [K, M]: 16 x 8 tiles, K-major, [K / kd][M / 8][kd][8]. Lane l
-    #   reads row k = l, 8 contiguous M values (tl::slm_lane_read). 16-bit
-    #   only: int8 would need two rows per lane.
+    #   reads row k = l, 8 contiguous M values (tl::slm_lane_read). Not for
+    #   int8, which would need two rows per lane. A tf32 A^T is stored as A
+    #   is, [K / kd][M][kd], and read the same way.
     # * B, [K, N]: kd x 16 tiles, K-major, [K / kd][N / 16][kd][16]. A block
     #   read gives lane l column l, packed into VNNI words in registers
-    #   (tl::slm_block_read_vnni).
+    #   (tl::slm_block_read_vnni; tf32 needs no packing: tl::slm_block_read).
     # * B^T, [N, K]: 16 x kd tiles, N-major, [K / kd][N / 16][16][kd]. Lane
     #   l reads row n = l, 32 contiguous bytes of K, already the VNNI words
     #   (tl::slm_lane_read).
@@ -322,6 +332,12 @@ class DpasIntrinEmitter:
             def forward(i, k):
                 return [k // kd, i, k % kd]
 
+        elif matrix == "A" and self.tf32:
+            # Stored as A is, K fastest, so one block read gives the DPAS
+            # register: tf32 takes one K per lane, not a run of M.
+            def forward(k, i):
+                return [k // kd, i, k % kd]
+
         elif matrix == "A":
 
             def forward(k, i):
@@ -348,7 +364,7 @@ class DpasIntrinEmitter:
         a software-pipelined GEMM's double-size array).
         """
         warp_rows, stage_a, m_dim, a_pack = self.warp_rows, self.stage_size_a, self.M_DIM, self.a_pack
-        packed, stage_dtype = self.packed, self.stage_a_dtype
+        packed, stage_dtype, tf32 = self.packed, self.stage_a_dtype, self.tf32
         warp_row_tiles, micro_k = self.warp_row_tiles, self.micro_size_k
         transposed = self.a_transposed
         region = self._legalize_to_buffer_region(A_shared)
@@ -366,9 +382,13 @@ class DpasIntrinEmitter:
             esize, width, height, pitch, base = self._block_io_surface(region)
         if mode == "plain":
             # Rows per load: lane l gets row r of the group at dst[r * a_pack].
+            # tf32 rows are 8 values: a load gives lane l rows 2j + l // 8,
+            # the DPAS register of each 8-row tile in turn.
             rows_per_load = self._largest_divisor(warp_row_tiles, (32, 16, 8))
             loads = warp_row_tiles // rows_per_load
-            load = f"tl::block_load_2d<{esize}, {16 * a_pack}, {rows_per_load}, 1>"
+            row_width = micro_k if self.tf32 else 16 * a_pack
+            dst_per_load = rows_per_load * stage_a // m_dim
+            load = f"tl::block_load_2d<{esize}, {row_width}, {rows_per_load}, 1>"
         elif mode == "transpose":
             # A^T is K x M: lane l reads row k = l, 8 M values per tile, i.e.
             # 4 words; two tiles (8 words) per load when they pair up.
@@ -380,9 +400,13 @@ class DpasIntrinEmitter:
         def _scalar_a(A_local_buf, thread_binding, ki):
             lane, warp_m, _ = self.extract_thread_binding(thread_binding)
             for i in T.unroll(warp_rows):
-                for m in T.unroll(m_dim):
+                for m in T.unroll(stage_a):
                     row = warp_m * warp_row_tiles + i * m_dim + m
                     col = ki * micro_k + lane * a_pack
+                    if tf32:
+                        # Lane l holds row 2m + l // 8, at K l % 8.
+                        row = warp_m * warp_row_tiles + i * m_dim + 2 * m + lane // micro_k
+                        col = ki * micro_k + lane % micro_k
                     if packed:
                         A_local_buf[base_offset + i * stage_a + m] = self._pack_bytes(
                             [element(row, col + t) for t in range(a_pack)], stage_dtype
@@ -398,7 +422,7 @@ class DpasIntrinEmitter:
                     "handle",
                     load,
                     A_local_buf.data,
-                    base_offset + c * rows_per_load,
+                    base_offset + c * dst_per_load,
                     base,
                     width,
                     height,
@@ -424,8 +448,12 @@ class DpasIntrinEmitter:
                     base0 + ki * micro_k,
                 )
 
-        # Lane l of A^T reads its row: 8 values of 16 bits.
-        slm_a = f"tl::slm_lane_read<{2 * m_dim}>" if transposed else f"tl::slm_block_read<uint16_t, {m_dim}>"
+        # Lane l of A^T reads its row: 8 values of 16 bits. A tf32 8 x 8 tile
+        # is 64 words, lane l getting words l + 16 j: row 2j + l // 8.
+        if transposed and not tf32:
+            slm_a = f"tl::slm_lane_read<{2 * m_dim}>"
+        else:
+            slm_a = f"tl::slm_block_read<{'uint32_t' if tf32 else 'uint16_t'}, {stage_a}>"
 
         @T.macro
         def _slm_a(A_local_buf, thread_binding, ki):
@@ -443,9 +471,9 @@ class DpasIntrinEmitter:
         return _scalar_a(A_local_buf, thread_binding, ki)
 
     def _plain_b_tiles_per_load(self, esize: int, n_tiles: int) -> int:
-        """B tiles one VNNI block load covers: up to 64 bytes of row, 2 tiles
-        of 16-bit or 4 of 8-bit."""
-        return self._largest_divisor(n_tiles, (4, 2, 1) if esize == 1 else (2, 1))
+        """B tiles one block load covers: up to 64 bytes of row, 4 tiles of
+        8-bit, 2 of 16-bit or 1 of 32-bit."""
+        return self._largest_divisor(n_tiles, {1: (4, 2, 1), 2: (2, 1)}.get(esize, (1,)))
 
     def block_io_bases(self, A_region, B_region) -> list:
         """Base pointers of the operands ldmatrix_a/b read with 2D block
@@ -539,9 +567,11 @@ class DpasIntrinEmitter:
             esize, width, height, pitch, base = self._block_io_surface(region)
         if mode == "plain":
             # Up to 64 bytes of row per load: 2 tiles of 16-bit, 4 of 8-bit.
+            # tf32 B needs no VNNI packing: lane l gets column l as is.
             tiles_per_load = self._plain_b_tiles_per_load(esize, warp_cols)
             loads = warp_cols // tiles_per_load
-            load = f"tl::block_load_2d_vnni<{esize}, {n_dim}, {micro_k}, {tiles_per_load}>"
+            kind = "block_load_2d" if self.tf32 else "block_load_2d_vnni"
+            load = f"tl::{kind}<{esize}, {n_dim}, {micro_k}, {tiles_per_load}>"
         elif mode == "transpose":
             # B^T is N x K: lane l reads row n = l, all K of one DPAS step as
             # 8 words (the VNNI form), one tile per load.
@@ -596,9 +626,14 @@ class DpasIntrinEmitter:
                     base0 + warp_n * warp_col_tiles + (j_start + j) * n_dim,
                 )
 
-        # One B tile per lane: micro_k values, 32 bytes for 16-bit and int8.
+        # One B tile per lane: micro_k values, 32 bytes for every input type.
         b_esize = tvm.DataType(self.b_dtype).bits // 8
-        slm_b = f"tl::slm_lane_read<{micro_k * b_esize}>" if transposed else f"tl::slm_block_read_vnni<{b_esize}, {micro_k}>"
+        if transposed:
+            slm_b = f"tl::slm_lane_read<{micro_k * b_esize}>"
+        elif self.tf32:
+            slm_b = f"tl::slm_block_read<uint32_t, {micro_k}>"
+        else:
+            slm_b = f"tl::slm_block_read_vnni<{b_esize}, {micro_k}>"
 
         @T.macro
         def _slm_b(B_local_buf, thread_binding, ki):
@@ -647,11 +682,12 @@ class DpasIntrinEmitter:
             k_on_cols = (which == "A") != transposed
             rows, cols = (tile, self.chunk) if k_on_cols else (self.chunk, tile)
             # One prefetch covers up to 32 rows x 64 bytes: 16-bit 16 x 2
-            # blocks, 8-bit 32 x 2; one block when the width needs it.
-            w_elems = 16 if esize == 2 else 32
+            # blocks, 8-bit 32 x 2, 32-bit one block of 16; one block when
+            # the width needs it.
+            w_elems = {1: 32, 2: 16, 4: 16}[esize]
             if cols % w_elems != 0:
                 continue
-            count = 2 if cols % (2 * w_elems) == 0 else 1
+            count = 2 if esize < 4 and cols % (2 * w_elems) == 0 else 1
             # Split the tile's rows among the sub-groups sharing it (as many
             # as divide the rows evenly; the rest repeat a slice).
             sharers = self.block_col_warps if which == "A" else self.block_row_warps
@@ -776,7 +812,18 @@ class DpasIntrinEmitter:
         m_dim, n_dim, k_dim, sg = self.M_DIM, self.N_DIM, self.micro_size_k, self.SUB_GROUP_SIZE
         k_tiles, block_row_warps, a_pack, la = self.k_tiles, self.block_row_warps, self.a_pack, self.local_size_a
 
-        if matrix == "A":
+        if matrix == "A" and self.tf32:
+            warp_row_tiles = self.warp_row_tiles
+            replicate = self.block_col_warps
+
+            # Lane (i % 2) * 8 + k % 8 holds row i of the tile as value i // 2.
+            def forward_thread(i, k, rep):
+                return (rep * block_row_warps + i // warp_row_tiles) * sg + (i % 2) * k_dim + k % k_dim
+
+            def forward_index(i, k):
+                return (((i % warp_row_tiles) // m_dim) * k_tiles + k // k_dim) * la + (i % m_dim) // 2
+
+        elif matrix == "A":
             warp_row_tiles = self.warp_row_tiles
             replicate = self.block_col_warps
 

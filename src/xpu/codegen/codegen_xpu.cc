@@ -59,6 +59,11 @@ std::string ScalarTypeName(DataType t) {
   if (t.is_bfloat16()) {
     return "bfloat16_t";
   }
+  // tfloat32 values live in 32-bit floats: DPAS reads them as tf32, keeping
+  // the top 19 bits (tl::dpas_m8n16k8), and everything else computes in fp32.
+  if (t.is_tfloat32()) {
+    return "float";
+  }
   if (t.is_float()) {
     switch (t.bits()) {
     case 16:
@@ -94,6 +99,9 @@ std::string ScalarTypeName(DataType t) {
 std::string VectorTypePrefix(DataType t) {
   if (t.is_bfloat16()) {
     return "bfloat16x";
+  }
+  if (t.is_tfloat32()) {
+    return "float";
   }
   if (t.is_float()) {
     switch (t.bits()) {

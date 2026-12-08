@@ -590,6 +590,65 @@ def test_xpu_gemm_int8(kw):
     assert torch.equal(kernel(a, b).cpu(), ref)
 
 
+def _tf32(x):
+    """``x`` (fp32) as DPAS reads it as tf32: the low 13 mantissa bits dropped."""
+    return (x.view(torch.int32) & ~0x1FFF).view(torch.float32)
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize(
+    "kw", [{}, {"trans_A": True}, {"trans_B": True}, {"trans_A": True, "trans_B": True}, {"a_regs": True}, {"b_regs": True}]
+)
+def test_xpu_gemm_tf32(kw):
+    """tfloat32 operands (fp32 tensors) run on DPAS, which truncates them to
+    tf32: the result matches a truncated reference far more closely than the
+    fp32 product."""
+    M, N, K = 256, 256, 256
+    kernel = tilelang.compile(_gemm(M, N, K, 64, 64, 32, T.tfloat32, **kw), target="xpu", out_idx=[2])
+    assert "tl::dpas_m8n16k8(" in kernel.get_kernel_source()
+    a = torch.randn((K, M) if kw.get("trans_A") else (M, K), device="xpu")
+    b = torch.randn((N, K) if kw.get("trans_B") else (K, N), device="xpu")
+    a_mat, b_mat = (a.t() if kw.get("trans_A") else a), (b.t() if kw.get("trans_B") else b)
+    out = kernel(a, b).double()
+    assert (out - _tf32(a_mat).double() @ _tf32(b_mat).double()).abs().max() < 1e-3
+    assert (out - a_mat.double() @ b_mat.double()).abs().max() > 1e-2
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("trans_A,trans_B", [(False, False), (False, True), (True, False), (True, True)])
+@pytest.mark.parametrize("offset", [0, 3])
+def test_xpu_gemm_tf32_global(trans_A, trans_B, offset):
+    """tfloat32 GEMM on global operands: 32-bit 2D block loads where they fit,
+    per-element loads for A^T and for a base that is not 64-byte aligned."""
+    M, N, K = 256, 256, 256
+    kernel = tilelang.compile(_gemm_global(M, N, K, 128, 64, 16, T.tfloat32, T.float32, trans_A=trans_A, trans_B=trans_B), target="xpu")
+    a = torch.randn(M * K + offset, device="xpu")[offset:].view((K, M) if trans_A else (M, K))
+    b = torch.randn((N, K) if trans_B else (K, N), device="xpu")
+    c = torch.empty(M, N, device="xpu")
+    kernel(a, b, c)
+    ref = _tf32(a.t() if trans_A else a).double() @ _tf32(b.t() if trans_B else b).double()
+    assert (c.double() - ref).abs().max() < 1e-3
+
+
+def test_xpu_gemm_tf32_codegen():
+    """A tf32 8 x 8 A tile is what a 2D block load of 8-value rows gives each
+    lane; B needs no VNNI packing. Plain float32 GEMMs keep FMA."""
+    src = _lower_source(_gemm_global(256, 256, 256, 128, 64, 16, T.tfloat32, T.float32))
+    assert "tl::dpas_m8n16k8(" in src
+    assert "tl::block_load_2d<4, 8, 16, 1>" in src and "tl::block_load_2d<4, 16, 8, 1>" in src
+    assert "block_load_2d_vnni" not in src
+    assert "float A_local[" in src and "float B_local[" in src
+    assert "tl::block_load_2d_transpose<8, 16>" in _lower_source(
+        _gemm_global(256, 256, 256, 128, 64, 16, T.tfloat32, T.float32, trans_B=True)
+    )
+    assert "tl::dpas_" not in _lower_source(_gemm_global(256, 256, 256, 128, 64, 16, T.float32, T.float32))
+    # A tf32 A^T stays in shared memory, stored K fastest so one block read
+    # gives the DPAS register; B stays there too (faster than mixing).
+    src = _lower_source(_gemm(256, 256, 256, 64, 64, 32, T.tfloat32, trans_A=True))
+    assert "tl::slm_block_read<uint32_t, 4>" in src and "tl::slm_block_read<uint32_t, 8>" in src
+    assert "block_load_2d" not in src
+
+
 def _gemm_global(M, N, K, BM, BN, BK, dtype, accum, threads=128, trans_A=False, trans_B=False):
     """T.gemm straight on global tensor regions, without staging copies."""
     a_shape = (K, M) if trans_A else (M, K)

@@ -94,7 +94,8 @@ def _whole_matrix(region) -> bool:
 
 
 class GemmXPUDpas(GemmBase):
-    """fp16/bf16 (fp32 or same-type accumulator) or int8 (int32) GEMM.
+    """fp16/bf16 (fp32 or same-type accumulator), int8 (int32) or tfloat32
+    (fp32) GEMM.
 
     A and B may each be in global memory (loaded with 2D block loads when
     possible and prefetched ahead, see ``tl.xpu_prefetch_distance``), shared

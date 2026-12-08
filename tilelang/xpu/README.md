@@ -147,8 +147,11 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
   `{"kind": "xpu", "arch": "bmg", "thread_warp_size": 32}`: on BMG that makes
   `T.cumsum` about 2x and row reductions about 8% faster. At 32, `T.gemm`
   falls back to FMA, so keep GEMM and attention kernels at 16.
-- **GEMMs.** `T.gemm` uses DPAS for fp16, bf16 and int8 inputs. Other dtypes
-  use FMA. By default, a `T.copy` from global to shared memory that only
+- **GEMMs.** `T.gemm` uses DPAS for fp16, bf16, int8 and `T.tfloat32`
+  inputs. Other dtypes use FMA, including plain `T.float32`. tfloat32
+  operands are fp32 tensors: DPAS keeps their top 19 bits, truncating, as
+  CUDA's tf32 MMA does with unrounded inputs (about 4x the FMA speed of
+  fp32, 45 of 49 TFLOPS peak on BMG). By default, a `T.copy` from global to shared memory that only
   feeds a `T.gemm` is removed and the GEMM reads the global tile with 2D
   block loads and prefetches (`tl.xpu_gemm_global_operands`). A
   `T.Pipelined` loop whose copies were all removed runs unpipelined: XPU has

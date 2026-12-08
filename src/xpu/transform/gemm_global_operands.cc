@@ -30,14 +30,15 @@
  *    A copy given another out-of-bounds value (T.annotate_safe_value) must
  *    stay in bounds;
  *  - each GEMM selects xpu.dpas, and the source tensor qualifies for 2D
- *    block loads (row-major, static shape, 8- or 16-bit elements, rows of at
- *    least 64 bytes and a multiple of 16): the copy spans the last dimension
- *    and at most one other, the tile's rows, and indexes the rest (batch,
- *    head), as in Q[b, s0 : s0 + BM, h, :] of a [batch, seq, heads, dim]
- *    tensor;
- *  - a transposed operand is 16-bit, or an int8 B, and its region starts on a
- *    32-bit word along the contiguous dimension, so transposed block loads
- *    can read it (DpasIntrinEmitter._block_io_mode).
+ *    block loads (row-major, static shape, 8-, 16- or 32-bit (tfloat32)
+ *    elements, rows of at least 64 bytes and a multiple of 16): the copy
+ *    spans the last dimension and at most one other, the tile's rows, and
+ *    indexes the rest (batch, head), as in Q[b, s0 : s0 + BM, h, :] of a
+ *    [batch, seq, heads, dim] tensor;
+ *  - a transposed operand is 16-bit, or an int8 or tfloat32 B, and its
+ *    region starts on a 32-bit word along the contiguous dimension, so
+ *    transposed block loads can read it (DpasIntrinEmitter._block_io_mode);
+ *    a GEMM with a tfloat32 A^T keeps both operands in shared memory.
  *
  * A pipelined loop (T.Pipelined) whose copies the pass removes loses its
  * num_stages: see VisitStmt_(const ForNode *).
@@ -124,8 +125,9 @@ bool QualifiesForBlockIO(const Buffer &buf, size_t row_dim) {
     pitch *= shape[d];
   }
   constexpr int64_t kLimit = int64_t{1} << 24;
-  return (esize == 1 || esize == 2) && width >= 64 && width % 16 == 0 &&
-         pitch % 16 == 0 && pitch < kLimit && shape[row_dim] < kLimit;
+  return (esize == 1 || esize == 2 || esize == 4) && width >= 64 &&
+         width % 16 == 0 && pitch % 16 == 0 && pitch < kLimit &&
+         shape[row_dim] < kLimit;
 }
 
 // Replaces operand `slot` of the GEMMs that read `shared` with `region`.
@@ -324,9 +326,13 @@ private:
         if (!a_hit && !b_hit) {
           continue;
         }
+        // A tfloat32 A^T stays in shared memory (TransposeLoadable), and so
+        // does B then: with B alone read from global memory the GEMM ran
+        // 13-30% slower than with both in SLM (BMG, 4096^3, three tiles).
+        const bool tf32_a_t = gemm->transA_ && gemm->a_->dtype.is_tfloat32();
         if ((a_hit && (!IsFull(gemm->aRegion_) ||
                        (gemm->transA_ && !TransposeLoadable(src, 0)))) ||
-            (b_hit && (!IsFull(gemm->bRegion_) ||
+            (b_hit && (!IsFull(gemm->bRegion_) || tf32_a_t ||
                        (gemm->transB_ && !TransposeLoadable(src, 1)))) ||
             !xpu::CanUseDpas(*gemm, block_size, target_)) {
           return false;
@@ -410,11 +416,12 @@ private:
   }
 
   // Whether transposed 2D block loads can read the transposed operand in
-  // `slot` (0 = A, 1 = B) from `src`. They address 32-bit words, and an int8
-  // A^T would need bytes of two K rows per word.
+  // `slot` (0 = A, 1 = B) from `src`. They address 32-bit words; an int8
+  // A^T would need bytes of two K rows per word, and a tfloat32 A^T gives
+  // each lane eight rows of one K where DPAS wants four.
   bool TransposeLoadable(const BufferRegion &src, int slot) {
     const int esize = src->buffer->dtype.bytes();
-    if (esize == 1 && slot == 0) {
+    if ((esize == 1 || esize == 4) && slot == 0) {
       return false;
     }
     return analyzer_.CanProveEqual(floormod(src->region.back()->min, 4 / esize),
