@@ -84,10 +84,13 @@ def get_max_dynamic_shared_memory(device: int | torch.device | None = None) -> i
     Kernels that request more than this fail at launch with
     ``Failed to set the allowed dynamic shared memory size to N``.
     """
-    if not IS_CUDA:
-        return _DEFAULT_OPTIN_SMEM_KIB * 1024
     if isinstance(device, torch.device):
         device = device.index
+    if not IS_CUDA:
+        if IS_XPU:
+            # Shared local memory per work-group.
+            return int(torch.xpu.get_device_properties(device).local_mem_size)
+        return _DEFAULT_OPTIN_SMEM_KIB * 1024
     props = torch.cuda.get_device_properties(device)
     limit = getattr(props, "shared_memory_per_block_optin", None)
     if limit is not None:

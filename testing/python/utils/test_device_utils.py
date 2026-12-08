@@ -186,5 +186,16 @@ def test_get_max_dynamic_shared_memory_honors_an_explicit_device(monkeypatch):
 
 def test_get_max_dynamic_shared_memory_without_cuda(monkeypatch):
     monkeypatch.setattr(device_utils, "IS_CUDA", False)
+    monkeypatch.setattr(device_utils, "IS_XPU", False)
 
     assert device_utils.get_max_dynamic_shared_memory() == 48 * 1024
+
+
+def test_get_max_dynamic_shared_memory_on_xpu(monkeypatch):
+    limits = {None: 128 * 1024, 1: 64 * 1024}
+    monkeypatch.setattr(device_utils, "IS_CUDA", False)
+    monkeypatch.setattr(device_utils, "IS_XPU", True)
+    monkeypatch.setattr(torch.xpu, "get_device_properties", lambda device: SimpleNamespace(local_mem_size=limits[device]))
+
+    assert device_utils.get_max_dynamic_shared_memory() == 128 * 1024
+    assert device_utils.get_max_dynamic_shared_memory(torch.device("xpu", 1)) == 64 * 1024
