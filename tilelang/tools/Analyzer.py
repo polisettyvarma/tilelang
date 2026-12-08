@@ -261,8 +261,9 @@ class Analyzer:
                 return None
 
             cores_per_sm, default_clock, flops_per_cycle, compute_max_core = ARCH_CONFIGS[arch_key]
-            default_clock = device.clock_ghz or default_clock
-            compute_max_core = device.num_cores or compute_max_core
+            # Devices other than DeviceInfo may lack the XPU overrides.
+            default_clock = getattr(device, "clock_ghz", None) or default_clock
+            compute_max_core = getattr(device, "num_cores", None) or compute_max_core
             total_cores = compute_max_core * cores_per_sm
             tflops = (total_cores * default_clock * flops_per_cycle) / 1e3
             return round(tflops, 1)
