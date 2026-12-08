@@ -24,7 +24,8 @@ struct Reduce : backend::ReduceLowerer<Reduce> {
     return reducing_threads > TargetXPUGetSubGroupSize(target);
   }
 
-  static bool SupportsFp16Bf16NanReduce(Target) { return false; }
+  // tl::max_nan / tl::min_nan (tl_templates/xpu/common.h).
+  static bool SupportsFp16Bf16NanReduce(Target) { return true; }
 
   static int GetPreferredVectorizedSize(const ReduceOpNode &, Target) {
     return 1;

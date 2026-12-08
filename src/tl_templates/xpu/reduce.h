@@ -24,6 +24,19 @@ struct MinOp {
   }
 };
 
+// nan_propagate=True: a NaN anywhere makes the result NaN.
+struct MaxOpNan {
+  template <typename T> TL_DEVICE T operator()(T const &x, T const &y) {
+    return tl::max_nan(x, y);
+  }
+};
+
+struct MinOpNan {
+  template <typename T> TL_DEVICE T operator()(T const &x, T const &y) {
+    return tl::min_nan(x, y);
+  }
+};
+
 struct BitAndOp {
   template <typename T> TL_DEVICE T operator()(T const &x, T const &y) {
     return x & y;
@@ -98,7 +111,7 @@ struct AllReduce {
     }
     constexpr int offset = threads / 2;
     if constexpr (offset >= TL_XPU_SUB_GROUP_SIZE) {
-      const int tid = thread_linear_id();
+      const int tid = thread_linear_id() - thread_offset;
       syncthreads();
       red_buf[tid] = x;
       syncthreads();

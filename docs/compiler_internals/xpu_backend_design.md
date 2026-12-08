@@ -847,7 +847,7 @@ sequenceDiagram
 | --- | --- | --- |
 | `copy` | `src/xpu/op/copy.cc` — SIMT vectorized (reuse `InferSIMTLayout` / `LowerNormalCopy`, as WebGPU/Metal do); later 2D block I/O | priority 100 |
 | `fill`, `transpose` | wrap `src/backend/common/op/{fill,transpose}.h` | trivial |
-| `reduce`, `finalize_reducer` | `src/backend/common/op/reduce.h` + `tl_templates/xpu/reduce.h` (`tl::AllReduce` over sub-group shuffles) | sub-group 16/32 |
+| `reduce`, `finalize_reducer` | `src/backend/common/op/reduce.h` + `tl_templates/xpu/reduce.h` (`tl::AllReduce` over sub-group shuffles) | sub-group 16/32; float max/min ignore NaN (`sycl::fmax`/`fmin`, as CUDA's `fmaxf`/`__hmax`); `nan_propagate=True` uses `tl::max_nan`/`min_nan` (fp16/bf16 only, as on CUDA) |
 | `atomic_add`, `atomic_reduce` | `atomic_simt.h` + `sycl::atomic_ref` | float atomics native |
 | `cumsum`, `cummax` | `scan.h` + `tl_templates/xpu/scan.h` | `inclusive_scan_over_group` |
 | `gemm` | `src/xpu/op/gemm.cc` `SelectInst`: `xpu.dpas` when dtypes/shapes fit DPAS (fp16/bf16/int8/tf32, M%8, N%16, K%16/32), else `xpu.fma` | |

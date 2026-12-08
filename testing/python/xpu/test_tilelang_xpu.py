@@ -2574,5 +2574,70 @@ def test_xpu_autotune_pass_configs():
     torch.testing.assert_close(result(a, b), a.float() @ b.float(), atol=1e-2, rtol=1e-2)
 
 
+def _row_max_min(dtype, width, nan_propagate=False):
+    @T.prim_func
+    def main(A: T.Tensor((4, width), dtype), Max: T.Tensor((4,), dtype), Min: T.Tensor((4,), dtype), EMax: T.Tensor((4,), dtype)):
+        with T.Kernel(1, threads=width) as _:
+            F = T.alloc_fragment((4, width), dtype)
+            mx = T.alloc_fragment((4,), dtype)
+            mn = T.alloc_fragment((4,), dtype)
+            T.copy(A, F)
+            T.reduce_max(F, mx, dim=1, nan_propagate=nan_propagate)
+            T.reduce_min(F, mn, dim=1, nan_propagate=nan_propagate)
+            T.copy(mx, Max)
+            T.copy(mn, Min)
+            for i in T.Parallel(4):
+                EMax[i] = T.max(A[i, 0], A[i, 1])
+
+    return main
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("dtype", [T.float32, T.float16, T.bfloat16])
+@pytest.mark.parametrize("width", [16, 64])
+def test_xpu_max_min_ignore_nan(dtype, width):
+    # As CUDA's fmaxf / __hmax: max and min skip NaN. Row 0 is NaN but for one
+    # 3.0. Row 3 is all NaN: T.max of two NaNs is NaN, and the reductions give
+    # their identity, -inf for max and +inf for min, as on CUDA.
+    tdtype = _TORCH_DTYPES[dtype]
+    a = torch.zeros(4, width, device="xpu")
+    a[0] = float("nan")
+    a[0, 1] = 3.0
+    a[1, 0], a[1, 1] = float("inf"), -float("inf")
+    a[2] = -0.0
+    a[3] = float("nan")
+    a = a.to(tdtype)
+    kernel = tilelang.compile(_row_max_min(dtype, width), target="xpu")
+    mx, mn, emax = (torch.empty(4, dtype=tdtype, device="xpu") for _ in range(3))
+    kernel(a, mx, mn, emax)
+    nan = float("nan")
+    torch.testing.assert_close(mx.float().cpu(), torch.tensor([3.0, float("inf"), 0.0, -float("inf")]), rtol=0, atol=0)
+    torch.testing.assert_close(mn.float().cpu(), torch.tensor([3.0, -float("inf"), 0.0, float("inf")]), equal_nan=True, rtol=0, atol=0)
+    assert bool(torch.signbit(mx[2]))  # max(-0.0, -0.0) stays -0.0
+    torch.testing.assert_close(emax.float().cpu(), torch.tensor([3.0, float("inf"), 0.0, nan]), equal_nan=True, rtol=0, atol=0)
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("dtype", [T.float16, T.bfloat16])
+def test_xpu_max_min_nan_propagate(dtype):
+    # nan_propagate=True (CUDA's __hmax_nan): any NaN makes the result NaN.
+    tdtype = _TORCH_DTYPES[dtype]
+    a = torch.randn(4, 64, device="xpu").to(tdtype)
+    a[0, 5] = float("nan")
+    kernel = tilelang.compile(_row_max_min(dtype, 64, nan_propagate=True), target="xpu")
+    mx, mn, emax = (torch.empty(4, dtype=tdtype, device="xpu") for _ in range(3))
+    kernel(a, mx, mn, emax)
+    assert bool(mx[0].isnan()) and bool(mn[0].isnan())
+    torch.testing.assert_close(mx[1:], a[1:].amax(1), rtol=0, atol=0)
+    torch.testing.assert_close(mn[1:], a[1:].amin(1), rtol=0, atol=0)
+
+
+def test_xpu_max_min_nan_propagate_needs_16bit_output():
+    # As on CUDA, only float16 / bfloat16 reductions have the NaN-propagating
+    # form; float32 is a compile error, not a silent fallback.
+    with pytest.raises(ValueError, match="requires float16 or bfloat16 output, got float32"):
+        tilelang.compile(_row_max_min(T.float32, 16, nan_propagate=True), target={"kind": "xpu", "arch": "bmg"})
+
+
 if __name__ == "__main__":
     tilelang.testing.main()

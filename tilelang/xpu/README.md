@@ -160,6 +160,11 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
   values). A misaligned tensor, such as the view `x[1:]`, is rejected at
   launch with a `ValueError`; pass `x[1:].clone()` instead. CUDA faults in
   the same case.
+- **NaN in max and min.** As on CUDA, `T.max`, `T.min` and the max / min
+  reductions ignore NaN, as `fmax` does. A reduction over only NaNs gives
+  its identity (-inf for max, +inf for min). `T.reduce_max`, `T.reduce_min`
+  and `T.reduce_absmax` take `nan_propagate=True` to make any NaN the result.
+  It requires float16 or bfloat16 output.
 - **`T.print`** uses the SYCL device printf. The output appears when the
   queue is synchronized, for example by
   `torch.xpu.current_stream().synchronize()`.

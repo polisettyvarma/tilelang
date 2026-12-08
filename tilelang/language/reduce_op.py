@@ -48,8 +48,9 @@ def reduce(
             a single pair of barriers, reducing total barrier count by batch×.
             batch must evenly divide the per-thread output element count N.
         annotations (dict, optional): Additional lowering controls. The CUDA
-            dialect exposes ``nan_propagate`` on reduce_max/min/absmax as a
-            typed keyword (lowering to __hmax_nan/__hmin_nan); it rides here
+            and XPU dialects expose ``nan_propagate`` on reduce_max/min/absmax
+            as a typed keyword (lowering to __hmax_nan/__hmin_nan on CUDA,
+            tl::max_nan/tl::min_nan on XPU); it rides here
             as the ``{"nan_propagate": True}`` annotation. On CUDA
             SM100+, FP32 sum/abssum reductions accept
             ``{"enable_fadd2": False}`` to keep the reducer scalar. Packed

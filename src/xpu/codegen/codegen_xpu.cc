@@ -22,6 +22,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "cuda/op/builtin.h"
 #include "op/builtin.h"
 #include "support/check.h"
 #include "xpu/target_utils.h"
@@ -1036,6 +1037,8 @@ void CodeGenTileLangXPU::VisitExpr_(const CallNode *op, std::ostream &os) {
   } else if (op->op.same_as(tl::add2()) || op->op.same_as(tl::sub2()) ||
              op->op.same_as(tl::mul2()) || op->op.same_as(tl::fma2()) ||
              op->op.same_as(tl::max2()) || op->op.same_as(tl::min2()) ||
+             op->op.same_as(tl::max2_nan()) || op->op.same_as(tl::min2_nan()) ||
+             op->op.same_as(tl::max_nan()) || op->op.same_as(tl::min_nan()) ||
              op->op.same_as(tl::abs2())) {
     std::string name = Downcast<Op>(op->op)->name;
     print_call("tl::" + name.substr(name.find('.') + 1));

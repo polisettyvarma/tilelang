@@ -289,26 +289,57 @@ template <typename T> TL_DEVICE bool isfinite(T x) {
 template <typename T> TL_DEVICE T clz(T x) { return sycl::clz(x); }
 template <typename T> TL_DEVICE T popcount(T x) { return sycl::popcount(x); }
 
-template <typename T> TL_DEVICE T max(T a, T b) { return a > b ? a : b; }
-template <typename T> TL_DEVICE T min(T a, T b) { return a < b ? a : b; }
+template <typename T>
+constexpr bool is_floating_v =
+    std::is_floating_point_v<T> || std::is_same_v<T, half_t> ||
+    std::is_same_v<T, bfloat16_t>;
+
+// Floating-point max and min ignore NaN, as fmax / fmin and CUDA's
+// fmaxf / __hmax do: max(NaN, x) is x, and NaN only when both are NaN.
+// T.max / T.min and the max / min reductions use them.
+template <typename T> TL_DEVICE T max(T a, T b) {
+  if constexpr (is_floating_v<T>) {
+    using C = typename math_compute_type<T>::type;
+    return static_cast<T>(sycl::fmax(static_cast<C>(a), static_cast<C>(b)));
+  } else {
+    return a > b ? a : b;
+  }
+}
+template <typename T> TL_DEVICE T min(T a, T b) {
+  if constexpr (is_floating_v<T>) {
+    using C = typename math_compute_type<T>::type;
+    return static_cast<T>(sycl::fmin(static_cast<C>(a), static_cast<C>(b)));
+  } else {
+    return a < b ? a : b;
+  }
+}
+
+// NaN-propagating max and min (CUDA's __hmax_nan / __hmin_nan), used by the
+// reductions with nan_propagate=True.
+template <typename T> TL_DEVICE T max_nan(T a, T b) {
+  return isnan(a) ? a : (isnan(b) ? b : max(a, b));
+}
+template <typename T> TL_DEVICE T min_nan(T a, T b) {
+  return isnan(a) ? a : (isnan(b) ? b : min(a, b));
+}
 
 // Packed x2 helpers used by vectorized reductions.
 template <typename V> TL_DEVICE V add2(V a, V b) { return a + b; }
 template <typename V> TL_DEVICE V sub2(V a, V b) { return a - b; }
 template <typename V> TL_DEVICE V mul2(V a, V b) { return a * b; }
 template <typename V> TL_DEVICE V fma2(V a, V b, V c) { return a * b + c; }
-template <typename V> TL_DEVICE V max2(V a, V b) {
-  V r;
-  r[0] = a[0] > b[0] ? a[0] : b[0];
-  r[1] = a[1] > b[1] ? a[1] : b[1];
-  return r;
-}
-template <typename V> TL_DEVICE V min2(V a, V b) {
-  V r;
-  r[0] = a[0] < b[0] ? a[0] : b[0];
-  r[1] = a[1] < b[1] ? a[1] : b[1];
-  return r;
-}
+#define TL_X2_ELEMENTWISE(NAME, OP)                                            \
+  template <typename V> TL_DEVICE V NAME(V a, V b) {                           \
+    V r;                                                                       \
+    r[0] = OP(a[0], b[0]);                                                     \
+    r[1] = OP(a[1], b[1]);                                                     \
+    return r;                                                                  \
+  }
+TL_X2_ELEMENTWISE(max2, max)
+TL_X2_ELEMENTWISE(min2, min)
+TL_X2_ELEMENTWISE(max2_nan, max_nan)
+TL_X2_ELEMENTWISE(min2_nan, min_nan)
+#undef TL_X2_ELEMENTWISE
 template <typename V> TL_DEVICE V abs2(V a) {
   V r;
   r[0] = a[0] < 0 ? -a[0] : a[0];
