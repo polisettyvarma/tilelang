@@ -5,7 +5,7 @@ from tilelang.utils.device import get_current_device
 import example_topk
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_topk_tilelang():
     example_topk.main(argv=[])
 

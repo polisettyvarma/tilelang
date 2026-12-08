@@ -1,6 +1,7 @@
 import torch
 import tilelang.testing
 from tilelang import language as T
+from tilelang.utils.device import get_current_device, device_synchronize
 
 B = 1
 S = 1024  # small but for test only.
@@ -51,7 +52,7 @@ def test_example_wy_fast_compilation():
     )
     print(kernel.get_kernel_source())
     W_tilelang, U_tilelang = kernel(K, V, Beta, G, A)
-    torch.cuda.synchronize()
+    device_synchronize()
 
 
 def test_example_wy_fast_bwd_split_compilation():
@@ -74,10 +75,10 @@ def test_example_wy_fast_bwd_split_compilation():
         B, S, H, DK, DV, chunk_size, getattr(torch, output_dtype), getattr(torch, gate_dtype), getattr(torch, state_dtype)
     )
     BS = chunk_size
-    dA_tilelang = torch.empty(B, S, H, BS, dtype=getattr(torch, input_dtype)).cuda()
-    dbeta_tilelang_k = torch.empty(B, S, H, dtype=getattr(torch, output_dtype)).cuda()
-    dg_tilelang_A_positive = torch.empty(B, S, H, BS, dtype=getattr(torch, gate_dtype)).cuda()
-    dg_tilelang_A_negative = torch.empty(B, S, H, BS, dtype=getattr(torch, gate_dtype)).cuda()
+    dA_tilelang = torch.empty(B, S, H, BS, dtype=getattr(torch, input_dtype)).to(get_current_device())
+    dbeta_tilelang_k = torch.empty(B, S, H, dtype=getattr(torch, output_dtype)).to(get_current_device())
+    dg_tilelang_A_positive = torch.empty(B, S, H, BS, dtype=getattr(torch, gate_dtype)).to(get_current_device())
+    dg_tilelang_A_negative = torch.empty(B, S, H, BS, dtype=getattr(torch, gate_dtype)).to(get_current_device())
 
     # tilelang
     kernel = tilelang_wy_fast_bwd(
@@ -98,7 +99,7 @@ def test_example_wy_fast_bwd_split_compilation():
         num_stages,
     )
     dA_tilelang, dk_tilelang, dv_tilelang, dbeta_tilelang, dg_tilelang = kernel(K, V, Beta, G, A, dw, du)
-    torch.cuda.synchronize()
+    device_synchronize()
     kernel_split = tilelang_wy_fast_bwd_split(
         B,
         S,
@@ -119,7 +120,7 @@ def test_example_wy_fast_bwd_split_compilation():
     kernel_split(
         K, V, Beta, G, A, dw, du, dA_tilelang, dk_tilelang, dv_tilelang, dbeta_tilelang_k, dg_tilelang_A_positive, dg_tilelang_A_negative
     )
-    torch.cuda.synchronize()
+    device_synchronize()
 
     dbeta_tilelang = dbeta_tilelang_k + dbeta_tilelang
     dg_tilelang = dg_tilelang + dg_tilelang_A_positive.sum(dim=-1) - dg_tilelang_A_negative.sum(dim=-1)
@@ -278,8 +279,8 @@ def test_example_chunk_delta_h_compilation():
     h_tilelang, final_state_tilelang, V_new_tilelang = kernel(K, W, U, G, initial_state)  # noqa: F841
 
 
-# tfloat32 is an NVIDIA-only dtype and has no CDNA lowering.
-@tilelang.testing.requires_cuda
+# tfloat32 has no CDNA lowering; NVIDIA and Intel XPU (DPAS) run it.
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_example_chunk_delta_bwd_compilation():
     from example_chunk_delta_bwd import tilelang_chunk_gated_delta_rule_bwd_dhu, prepare_input
 

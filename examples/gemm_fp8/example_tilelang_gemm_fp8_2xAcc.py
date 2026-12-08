@@ -2,6 +2,7 @@ import torch
 import tilelang
 import tilelang.language as T
 from tilelang.language.fp8 import determine_fp8_type
+from tilelang.utils.device import get_current_device
 
 
 @tilelang.jit
@@ -57,9 +58,9 @@ def calc_diff(x, y):
 def test_gemm_fp8(M, N, K, dtype):
     torch_dtype = T.dtype(dtype).as_torch()
 
-    a = torch.rand(M, K, dtype=torch.float16, device="cuda")
+    a = torch.rand(M, K, dtype=torch.float16, device=get_current_device())
     a = (100 * (2 * a - 1)).to(dtype=torch_dtype)
-    b = torch.rand(N, K, dtype=torch.float16, device="cuda")
+    b = torch.rand(N, K, dtype=torch.float16, device=get_current_device())
     b = (100 * (2 * b - 1)).to(dtype=torch_dtype)
 
     c = matmul(a, b, 128, 128, 64, dtype)

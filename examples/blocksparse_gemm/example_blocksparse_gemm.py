@@ -5,6 +5,7 @@ import tilelang.language as T
 from tilelang.utils.tensor import get_tensor_supply, TensorSupplyType
 import torch
 from tilelang.profiler import do_bench
+from tilelang.utils.device import get_current_device
 
 DEFAULT_BLOCK_M = 128
 DEFAULT_BLOCK_N = 128
@@ -106,8 +107,8 @@ def main():
     print(f"Target Block Sparsity: {sparsity}")
     print(f"Using Autotuner: {use_autotune}\n")
     # Initialize input matrices A and B on the GPU with half precision
-    a = torch.randn(M, K).cuda().half()
-    b = torch.randn(K, N).cuda().half()
+    a = torch.randn(M, K).to(get_current_device()).half()
+    b = torch.randn(K, N).to(get_current_device()).half()
 
     if args.use_autotune:
         kernel = blocksparse_matmul.compile(M=M, N=N, K=K)
@@ -136,7 +137,7 @@ def main():
 
     # Create block mask with desired sparsity
     mask_shape = (M // block_M, N // block_N, K // block_K)
-    block_mask = torch.rand(mask_shape).cuda() > sparsity
+    block_mask = torch.rand(mask_shape).to(get_current_device()) > sparsity
 
     # Run the compiled kernel (either tuned or default) with the inputs
     c = kernel(a, b, block_mask)
@@ -157,12 +158,12 @@ def run_regression_perf():
     sparsity = 0.5
     torch.manual_seed(42)
     torch.cuda.manual_seed_all(42)
-    a = torch.randn(M, K).cuda().half()
-    b = torch.randn(K, N).cuda().half()
+    a = torch.randn(M, K).to(get_current_device()).half()
+    b = torch.randn(K, N).to(get_current_device()).half()
 
     block_M, block_N, block_K = DEFAULT_BLOCK_M, DEFAULT_BLOCK_N, DEFAULT_BLOCK_K
     mask_shape = (M // block_M, N // block_N, K // block_K)
-    block_mask = torch.rand(mask_shape).cuda() > sparsity
+    block_mask = torch.rand(mask_shape).to(get_current_device()) > sparsity
 
     def run_kernel_only():
         blocksparse_matmul(

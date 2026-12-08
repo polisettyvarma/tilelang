@@ -4,6 +4,7 @@ import tilelang
 from tilelang.autotuner import *
 import tilelang.language as T
 import argparse
+from tilelang.utils.device import get_current_device
 
 
 @tilelang.jit(
@@ -306,7 +307,7 @@ def main(
     total_flops = 5 * flops_per_matmul
     if causal:
         total_flops *= 0.5
-    Q = torch.empty(BATCH, N_CTX, H, D_HEAD, dtype=torch.half, device="cuda").normal_().requires_grad_()
+    Q = torch.empty(BATCH, N_CTX, H, D_HEAD, dtype=torch.half, device=get_current_device()).normal_().requires_grad_()
     K = torch.empty_like(Q).normal_().requires_grad_()
     V = torch.empty_like(Q).normal_().requires_grad_()
     dO = torch.randn_like(Q)
@@ -349,7 +350,7 @@ def run_regression_perf():
     N_CTX = 512
     D_HEAD = 64
     causal = False
-    device = "cuda"
+    device = get_current_device()
     torch.manual_seed(42)
     block_M = 64
     block_N = 64 if D_HEAD <= 64 else 32

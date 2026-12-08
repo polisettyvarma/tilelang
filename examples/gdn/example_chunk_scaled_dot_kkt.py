@@ -3,6 +3,7 @@
 import tilelang
 import tilelang.language as T
 import sys  # noqa: F401
+from tilelang.utils.device import get_current_device
 
 # Add your fla repository path to sys.path
 # Currently we use the fla repository from the flash-linear-attention project at commit id f03cb3ae
@@ -31,9 +32,9 @@ def prepare_input(
     output_dtype,
     accum_dtype,
 ):
-    K = torch.randn(B, S, H, DK, dtype=input_dtype).cuda()
-    Beta = torch.randn(B, S, H, dtype=input_dtype).cuda()
-    G = torch.randn(B, S, H, dtype=accum_dtype).cuda()
+    K = torch.randn(B, S, H, DK, dtype=input_dtype).to(get_current_device())
+    Beta = torch.randn(B, S, H, dtype=input_dtype).to(get_current_device())
+    G = torch.randn(B, S, H, dtype=accum_dtype).to(get_current_device())
     return K, Beta, G
 
 
@@ -45,7 +46,7 @@ def prepare_output(
     dtype,
 ):
     BS = chunk_size
-    A = torch.empty(B, S, H, BS, dtype=dtype).cuda()
+    A = torch.empty(B, S, H, BS, dtype=dtype).to(get_current_device())
     return A
 
 

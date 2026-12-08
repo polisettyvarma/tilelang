@@ -1,5 +1,6 @@
 import tilelang
 import tilelang.language as T
+from tilelang.utils.device import get_current_device
 
 
 @tilelang.jit
@@ -37,9 +38,9 @@ def main():
     import torch
 
     torch.random.manual_seed(42)
-    a = torch.randn(M, K).cuda().half()
-    b = torch.randn(K, N).cuda().half()
-    c = torch.zeros(M, N).cuda().float()
+    a = torch.randn(M, K).to(get_current_device()).half()
+    b = torch.randn(K, N).to(get_current_device()).half()
+    c = torch.zeros(M, N).to(get_current_device()).float()
     matmul(a, b, c, block_M, block_N, block_K, split_k)
 
     ref_c = a @ b
@@ -59,9 +60,9 @@ def run_regression_perf():
     import torch
 
     torch.random.manual_seed(42)
-    a = torch.randn(M, K).cuda().half()
-    b = torch.randn(K, N).cuda().half()
-    c = torch.zeros(M, N).cuda().float()
+    a = torch.randn(M, K).to(get_current_device()).half()
+    b = torch.randn(K, N).to(get_current_device()).half()
+    c = torch.zeros(M, N).to(get_current_device()).float()
     from tilelang.profiler import do_bench
 
     return do_bench(lambda: matmul(a, b, c, block_M, block_N, block_K, split_k), backend="cupti")

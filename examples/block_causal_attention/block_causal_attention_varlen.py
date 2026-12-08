@@ -3,7 +3,7 @@ import itertools
 import torch
 import tilelang
 import tilelang.language as T
-from tilelang.utils.device import get_max_dynamic_shared_memory
+from tilelang.utils.device import get_current_device, get_max_dynamic_shared_memory
 
 from block_causal_attention import (
     LOG2_E,
@@ -470,9 +470,9 @@ def block_causal_attention_varlen_ref(q_unpad, k_unpad, v_unpad, cu_seqlens, dll
 
 def _run_varlen_case(lengths, heads, dim, dllm_block, block_size=64, dtype=torch.float16):
     torch.manual_seed(0)
-    cu = torch.tensor([0, *itertools.accumulate(lengths)], device="cuda", dtype=torch.int32)
+    cu = torch.tensor([0, *itertools.accumulate(lengths)], device=get_current_device(), dtype=torch.int32)
     total = int(cu[-1].item())
-    query = torch.randn(total, heads, dim, device="cuda", dtype=dtype)
+    query = torch.randn(total, heads, dim, device=get_current_device(), dtype=dtype)
     key = torch.randn_like(query)
     value = torch.randn_like(query)
     grad = torch.randn_like(query)

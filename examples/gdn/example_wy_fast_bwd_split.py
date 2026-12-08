@@ -4,6 +4,7 @@ import sys  # noqa: F401
 
 import tilelang
 import tilelang.language as T
+from tilelang.utils.device import get_current_device, device_synchronize
 
 # Add your fla repository path to sys.path
 # Currently we use the fla repository from the flash-linear-attention project at commit id 00000000
@@ -38,13 +39,13 @@ def prepare_input_fake(
     state_dtype,
 ):
     BS = chunk_size
-    K = torch.ones(B, S, H, DK, dtype=input_dtype).cuda()
-    V = torch.ones(B, S, H, DV, dtype=input_dtype).cuda()
-    Beta = torch.ones(B, S, H, dtype=input_dtype).cuda()
-    G = torch.ones(B, S, H, dtype=gate_dtype).cuda()
-    A = torch.ones(B, S, H, BS, dtype=input_dtype).cuda()
-    dw = torch.ones(B, S, H, DK, dtype=input_dtype).cuda()
-    du = torch.ones(B, S, H, DV, dtype=input_dtype).cuda()
+    K = torch.ones(B, S, H, DK, dtype=input_dtype).to(get_current_device())
+    V = torch.ones(B, S, H, DV, dtype=input_dtype).to(get_current_device())
+    Beta = torch.ones(B, S, H, dtype=input_dtype).to(get_current_device())
+    G = torch.ones(B, S, H, dtype=gate_dtype).to(get_current_device())
+    A = torch.ones(B, S, H, BS, dtype=input_dtype).to(get_current_device())
+    dw = torch.ones(B, S, H, DK, dtype=input_dtype).to(get_current_device())
+    du = torch.ones(B, S, H, DV, dtype=input_dtype).to(get_current_device())
     return K, V, Beta, G, A, dw, du
 
 
@@ -62,15 +63,15 @@ def prepare_input(
     state_dtype,
 ):
     BS = chunk_size
-    K = torch.randn(B, S, H, DK, dtype=input_dtype).cuda()
+    K = torch.randn(B, S, H, DK, dtype=input_dtype).to(get_current_device())
     K = F.normalize(K, dim=-1, p=2)
-    V = torch.randn(B, S, H, DV, dtype=input_dtype).cuda()
+    V = torch.randn(B, S, H, DV, dtype=input_dtype).to(get_current_device())
     V = F.normalize(V, dim=-1, p=2)
-    Beta = torch.randn(B, S, H, dtype=input_dtype).cuda()
-    G = torch.randn(B, S, H, dtype=gate_dtype).cuda()
-    A = torch.randn(B, S, H, BS, dtype=input_dtype).cuda()
-    dw = torch.randn(B, S, H, DK, dtype=input_dtype).cuda()
-    du = torch.randn(B, S, H, DV, dtype=input_dtype).cuda()
+    Beta = torch.randn(B, S, H, dtype=input_dtype).to(get_current_device())
+    G = torch.randn(B, S, H, dtype=gate_dtype).to(get_current_device())
+    A = torch.randn(B, S, H, BS, dtype=input_dtype).to(get_current_device())
+    dw = torch.randn(B, S, H, DK, dtype=input_dtype).to(get_current_device())
+    du = torch.randn(B, S, H, DV, dtype=input_dtype).to(get_current_device())
     return K, V, Beta, G, A, dw, du
 
 
@@ -85,10 +86,10 @@ def prepare_output(
     gate_dtype,
     state_dtype,
 ):
-    dk = torch.empty(B, S, H, DK, dtype=output_dtype).cuda()
-    dv = torch.empty(B, S, H, DV, dtype=output_dtype).cuda()
-    dbeta = torch.empty(B, S, H, dtype=output_dtype).cuda()
-    dg = torch.empty(B, S, H, dtype=gate_dtype).cuda()
+    dk = torch.empty(B, S, H, DK, dtype=output_dtype).to(get_current_device())
+    dv = torch.empty(B, S, H, DV, dtype=output_dtype).to(get_current_device())
+    dbeta = torch.empty(B, S, H, dtype=output_dtype).to(get_current_device())
+    dg = torch.empty(B, S, H, dtype=gate_dtype).to(get_current_device())
     return dk, dv, dbeta, dg
 
 
@@ -447,10 +448,10 @@ def run_test(
         B, S, H, DK, DV, chunk_size, getattr(torch, output_dtype), getattr(torch, gate_dtype), getattr(torch, state_dtype)
     )
     BS = chunk_size
-    dA_tilelang = torch.empty(B, S, H, BS, dtype=getattr(torch, input_dtype)).cuda()
-    dbeta_tilelang_k = torch.empty(B, S, H, dtype=getattr(torch, output_dtype)).cuda()
-    dg_tilelang_A_positive = torch.empty(B, S, H, BS, dtype=getattr(torch, gate_dtype)).cuda()
-    dg_tilelang_A_negative = torch.empty(B, S, H, BS, dtype=getattr(torch, gate_dtype)).cuda()
+    dA_tilelang = torch.empty(B, S, H, BS, dtype=getattr(torch, input_dtype)).to(get_current_device())
+    dbeta_tilelang_k = torch.empty(B, S, H, dtype=getattr(torch, output_dtype)).to(get_current_device())
+    dg_tilelang_A_positive = torch.empty(B, S, H, BS, dtype=getattr(torch, gate_dtype)).to(get_current_device())
+    dg_tilelang_A_negative = torch.empty(B, S, H, BS, dtype=getattr(torch, gate_dtype)).to(get_current_device())
 
     # ref
     dk_ref, dv_ref, dbeta_ref, dg_ref = bwd_prepare_wy_repr(K, V, G, Beta, A, dw, du, cu_seqlens=None)
@@ -474,7 +475,7 @@ def run_test(
         num_stages,
     )
     dA_tilelang, dk_tilelang, dv_tilelang, dbeta_tilelang, dg_tilelang = kernel(K, V, Beta, G, A, dw, du)
-    torch.cuda.synchronize()
+    device_synchronize()
     kernel_split = tilelang_wy_fast_bwd_split(
         B,
         S,
@@ -495,7 +496,7 @@ def run_test(
     kernel_split(
         K, V, Beta, G, A, dw, du, dA_tilelang, dk_tilelang, dv_tilelang, dbeta_tilelang_k, dg_tilelang_A_positive, dg_tilelang_A_negative
     )
-    torch.cuda.synchronize()
+    device_synchronize()
 
     dbeta_tilelang = dbeta_tilelang_k + dbeta_tilelang
     dg_tilelang = dg_tilelang + dg_tilelang_A_positive.sum(dim=-1) - dg_tilelang_A_negative.sum(dim=-1)

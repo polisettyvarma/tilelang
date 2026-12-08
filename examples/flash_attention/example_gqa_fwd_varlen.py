@@ -6,6 +6,7 @@ import tilelang.language as T
 import tilelang.testing
 from tilelang.profiler import do_bench
 from varlen_utils import flash_attn_varlen_supported, generate_random_padding_mask, generate_qkv, varlen_attention_ref
+from tilelang.utils.device import get_current_device
 
 
 @tilelang.jit(
@@ -142,7 +143,7 @@ def main(
     tilelang.testing.set_random_seed(0)
 
     dtype = torch.float16
-    device = torch.device("cuda")
+    device = get_current_device()
 
     head_kv = heads // groups
     q = torch.randn(batch, q_seqlen, heads, dim, dtype=dtype, device=device)

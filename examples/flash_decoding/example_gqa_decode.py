@@ -8,6 +8,7 @@ import argparse
 import itertools
 from functools import lru_cache
 from typing import Tuple, Dict
+from tilelang.utils.device import get_current_device
 
 torch.random.manual_seed(0)
 
@@ -306,16 +307,16 @@ def flash_split_ref(Q, K, V, mask):
     num_head_groups = nheads // groups
 
     scale = (1.0 / dim) ** 0.5 * 1.44269504  # log2(e)
-    acc_s = torch.empty((batch, num_head_groups, groups, block_N), device="cuda", dtype=torch.float)
-    acc_s_cast = torch.empty((batch, num_head_groups, groups, block_N), device="cuda", dtype=torch.float16)
-    acc_o = torch.empty((batch, num_head_groups, groups, dim), device="cuda", dtype=torch.float)
-    scores_max = torch.empty((batch, num_head_groups, groups), device="cuda", dtype=torch.float)
-    scores_max_prev = torch.empty((batch, num_head_groups, groups), device="cuda", dtype=torch.float)
-    scores_scale = torch.empty((batch, num_head_groups, groups), device="cuda", dtype=torch.float)
-    scores_sum = torch.empty((batch, num_head_groups, groups), device="cuda", dtype=torch.float)
-    logsum = torch.empty((batch, num_head_groups, groups), device="cuda", dtype=torch.float)
-    gacc_o = torch.empty((num_split, batch, nheads, dim), device="cuda", dtype=torch.float)
-    glogsum = torch.empty((num_split, batch, nheads), device="cuda", dtype=torch.float)
+    acc_s = torch.empty((batch, num_head_groups, groups, block_N), device=get_current_device(), dtype=torch.float)
+    acc_s_cast = torch.empty((batch, num_head_groups, groups, block_N), device=get_current_device(), dtype=torch.float16)
+    acc_o = torch.empty((batch, num_head_groups, groups, dim), device=get_current_device(), dtype=torch.float)
+    scores_max = torch.empty((batch, num_head_groups, groups), device=get_current_device(), dtype=torch.float)
+    scores_max_prev = torch.empty((batch, num_head_groups, groups), device=get_current_device(), dtype=torch.float)
+    scores_scale = torch.empty((batch, num_head_groups, groups), device=get_current_device(), dtype=torch.float)
+    scores_sum = torch.empty((batch, num_head_groups, groups), device=get_current_device(), dtype=torch.float)
+    logsum = torch.empty((batch, num_head_groups, groups), device=get_current_device(), dtype=torch.float)
+    gacc_o = torch.empty((num_split, batch, nheads, dim), device=get_current_device(), dtype=torch.float)
+    glogsum = torch.empty((num_split, batch, nheads), device=get_current_device(), dtype=torch.float)
 
     Q_ = Q * scale
     Q_ = rearrange(Q_, "b (h g) d -> b g h d", g=num_head_groups)
@@ -418,10 +419,10 @@ def main(batch: int = 1, heads: int = 32, groups: int = 8, kv_seqlen: int = 8192
         kernel = flashattn(batch, heads, groups, kv_seqlen, dim, **config)
         profiler = kernel.get_profiler(tensor_supply_type=tilelang.TensorSupplyType.Auto)
 
-        q = torch.randn(batch, heads, dim, device="cuda", dtype=torch.float16)
-        k = torch.randn(batch, kv_seqlen, groups, dim, device="cuda", dtype=torch.float16)
-        v = torch.randn(batch, kv_seqlen, groups, dim, device="cuda", dtype=torch.float16)
-        mask = torch.randint(0, 2, (batch, kv_seqlen, groups), device="cuda", dtype=torch.uint8)
+        q = torch.randn(batch, heads, dim, device=get_current_device(), dtype=torch.float16)
+        k = torch.randn(batch, kv_seqlen, groups, dim, device=get_current_device(), dtype=torch.float16)
+        v = torch.randn(batch, kv_seqlen, groups, dim, device=get_current_device(), dtype=torch.float16)
+        mask = torch.randint(0, 2, (batch, kv_seqlen, groups), device=get_current_device(), dtype=torch.uint8)
         o = kernel(q, k, v, mask)
         o_ref = ref_program(q, k, v, mask)
         o_ref_split = ref_split_program(q, k, v, mask)

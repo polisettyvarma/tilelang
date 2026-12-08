@@ -4,6 +4,7 @@ from reference import naive_nsa
 import tilelang
 from tilelang import language as T
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 
 tilelang.testing.set_random_seed(0)
 
@@ -135,15 +136,15 @@ def main():
         )
     )
     torch.random.manual_seed(0)
-    Q = torch.randn((B, SEQ_LEN, HQ, D), dtype=dtype, device="cuda").requires_grad_(True)
-    K = torch.randn((B, SEQ_LEN, H, D), dtype=dtype, device="cuda").requires_grad_(True)
-    V = torch.randn((B, SEQ_LEN, H, D), dtype=dtype, device="cuda").requires_grad_(True)
-    g_slc = torch.ones((B, SEQ_LEN, HQ), dtype=dtype, device="cuda").requires_grad_(True)
-    g_swa = torch.ones((B, SEQ_LEN, HQ), dtype=dtype, device="cuda").requires_grad_(True)
-    DO = torch.randn((B, SEQ_LEN, HQ, D), dtype=dtype, device="cuda")
+    Q = torch.randn((B, SEQ_LEN, HQ, D), dtype=dtype, device=get_current_device()).requires_grad_(True)
+    K = torch.randn((B, SEQ_LEN, H, D), dtype=dtype, device=get_current_device()).requires_grad_(True)
+    V = torch.randn((B, SEQ_LEN, H, D), dtype=dtype, device=get_current_device()).requires_grad_(True)
+    g_slc = torch.ones((B, SEQ_LEN, HQ), dtype=dtype, device=get_current_device()).requires_grad_(True)
+    g_swa = torch.ones((B, SEQ_LEN, HQ), dtype=dtype, device=get_current_device()).requires_grad_(True)
+    DO = torch.randn((B, SEQ_LEN, HQ, D), dtype=dtype, device=get_current_device())
 
-    block_indices = torch.full((B, SEQ_LEN, H, S), SEQ_LEN, dtype=torch.long, device="cuda")
-    block_counts = torch.zeros((B, SEQ_LEN, H), dtype=torch.long, device="cuda")
+    block_indices = torch.full((B, SEQ_LEN, H, S), SEQ_LEN, dtype=torch.long, device=get_current_device())
+    block_counts = torch.zeros((B, SEQ_LEN, H), dtype=torch.long, device=get_current_device())
     for b in range(B):
         for t in range(SEQ_LEN):
             for h in range(H):
@@ -185,14 +186,14 @@ def main():
 def run_regression_perf():
     B, SEQ_LEN, H, HQ, D, S, block_size, dtype, scale = 2, 64, 1, 16, 32, 1, 32, torch.float16, 0.1
     torch.random.manual_seed(0)
-    Q = torch.randn((B, SEQ_LEN, HQ, D), dtype=dtype, device="cuda").requires_grad_(True)
-    K = torch.randn((B, SEQ_LEN, H, D), dtype=dtype, device="cuda").requires_grad_(True)
-    V = torch.randn((B, SEQ_LEN, H, D), dtype=dtype, device="cuda").requires_grad_(True)
-    g_slc = torch.ones((B, SEQ_LEN, HQ), dtype=dtype, device="cuda").requires_grad_(True)
-    g_swa = torch.ones((B, SEQ_LEN, HQ), dtype=dtype, device="cuda").requires_grad_(True)
-    DO = torch.randn((B, SEQ_LEN, HQ, D), dtype=dtype, device="cuda")
-    block_indices = torch.full((B, SEQ_LEN, H, S), SEQ_LEN, dtype=torch.long, device="cuda")
-    block_counts = torch.zeros((B, SEQ_LEN, H), dtype=torch.long, device="cuda")
+    Q = torch.randn((B, SEQ_LEN, HQ, D), dtype=dtype, device=get_current_device()).requires_grad_(True)
+    K = torch.randn((B, SEQ_LEN, H, D), dtype=dtype, device=get_current_device()).requires_grad_(True)
+    V = torch.randn((B, SEQ_LEN, H, D), dtype=dtype, device=get_current_device()).requires_grad_(True)
+    g_slc = torch.ones((B, SEQ_LEN, HQ), dtype=dtype, device=get_current_device()).requires_grad_(True)
+    g_swa = torch.ones((B, SEQ_LEN, HQ), dtype=dtype, device=get_current_device()).requires_grad_(True)
+    DO = torch.randn((B, SEQ_LEN, HQ, D), dtype=dtype, device=get_current_device())
+    block_indices = torch.full((B, SEQ_LEN, H, S), SEQ_LEN, dtype=torch.long, device=get_current_device())
+    block_counts = torch.zeros((B, SEQ_LEN, H), dtype=torch.long, device=get_current_device())
     for b in range(B):
         for t in range(SEQ_LEN):
             for h in range(H):

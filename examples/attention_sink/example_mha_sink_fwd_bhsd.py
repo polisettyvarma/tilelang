@@ -8,7 +8,7 @@ import tilelang.language as T
 import itertools
 import argparse
 from typing import Optional
-from tilelang.utils.device import get_max_dynamic_shared_memory
+from tilelang.utils.device import get_current_device, get_max_dynamic_shared_memory
 
 
 def get_configs():
@@ -191,10 +191,10 @@ def ref_program(
 
 
 def gen_inputs(B, H, Sq, Skv, D, dtype=torch.float16) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    query = torch.randn([B, H, Sq, D], dtype=dtype, device="cuda")
-    key = torch.randn([B, H, Skv, D], dtype=dtype, device="cuda")
-    value = torch.randn([B, H, Skv, D], dtype=dtype, device="cuda")
-    sinks = torch.randn([H], dtype=dtype, device="cuda")
+    query = torch.randn([B, H, Sq, D], dtype=dtype, device=get_current_device())
+    key = torch.randn([B, H, Skv, D], dtype=dtype, device=get_current_device())
+    value = torch.randn([B, H, Skv, D], dtype=dtype, device=get_current_device())
+    sinks = torch.randn([H], dtype=dtype, device=get_current_device())
     return query, key, value, sinks
 
 

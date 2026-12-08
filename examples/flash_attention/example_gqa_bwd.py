@@ -3,7 +3,7 @@ import torch.nn.functional as F
 import tilelang
 import tilelang.language as T
 import argparse
-from tilelang.utils.device import get_max_dynamic_shared_memory
+from tilelang.utils.device import get_current_device, get_max_dynamic_shared_memory
 
 
 def get_fwd_configs():
@@ -460,12 +460,12 @@ def main(
     total_flops = 3 * flops_per_qk + 2 * flops_per_v
     if causal:
         total_flops *= 0.5
-    Q = torch.empty(BATCH, N_CTX, H, D_HEAD_QK, dtype=torch.half, device="cuda").normal_().requires_grad_()
+    Q = torch.empty(BATCH, N_CTX, H, D_HEAD_QK, dtype=torch.half, device=get_current_device()).normal_().requires_grad_()
 
     head_kv = H // groups
-    K = torch.empty(BATCH, N_CTX, head_kv, D_HEAD_QK, dtype=torch.half, device="cuda").normal_().requires_grad_()
-    V = torch.empty(BATCH, N_CTX, head_kv, D_HEAD_V, dtype=torch.half, device="cuda").normal_().requires_grad_()
-    dO = torch.empty(BATCH, N_CTX, H, D_HEAD_V, dtype=torch.half, device="cuda").normal_().requires_grad_()
+    K = torch.empty(BATCH, N_CTX, head_kv, D_HEAD_QK, dtype=torch.half, device=get_current_device()).normal_().requires_grad_()
+    V = torch.empty(BATCH, N_CTX, head_kv, D_HEAD_V, dtype=torch.half, device=get_current_device()).normal_().requires_grad_()
+    dO = torch.empty(BATCH, N_CTX, H, D_HEAD_V, dtype=torch.half, device=get_current_device()).normal_().requires_grad_()
     O = attention(Q, K, V, causal, groups, use_atomic)
     O.backward(dO, retain_graph=True)
     dQ, Q.grad = Q.grad.clone(), None
@@ -508,7 +508,7 @@ def run_regression_perf():
     D_HEAD_V = 128
     groups = 16
     causal = False
-    device = "cuda"
+    device = get_current_device()
     torch.manual_seed(42)
     head_kv = H // groups
     Q = torch.randn(BATCH, N_CTX, H, D_HEAD_QK, device=device, dtype=torch.half)

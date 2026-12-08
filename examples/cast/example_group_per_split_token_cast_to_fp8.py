@@ -3,6 +3,7 @@ import tilelang
 import tilelang.language as T
 from typing import Tuple
 from tilelang.utils.tensor import torch_assert_close
+from tilelang.utils.device import get_current_device
 
 # support bfloat16, float, float16
 dtype = T.bfloat16
@@ -144,8 +145,8 @@ def ref_program(x: torch.Tensor, batch_sizes: torch.Tensor) -> Tuple[torch.Tenso
     padded_x = [torch.nn.functional.pad(t, (0, 0, 0, M_max - t.shape[0])) for t in split_x]
     num_groups, m, n = batch_sizes.shape[0], M_max, x.shape[1]
     x_fp8 = (
-        torch.empty((num_groups, m, n), device="cuda", dtype=torch.float8_e4m3fn),
-        torch.empty((num_groups, m, n // 128), device="cuda", dtype=torch.float),
+        torch.empty((num_groups, m, n), device=get_current_device(), dtype=torch.float8_e4m3fn),
+        torch.empty((num_groups, m, n // 128), device=get_current_device(), dtype=torch.float),
     )
     for i in range(num_groups):
         x_fp8[0][i], x_fp8[1][i] = ref_per_token_cast_to_fp8(padded_x[i])
@@ -157,14 +158,14 @@ def main(M=8192, N=8192, BG=2, blk_m=8, batch_sizes=None):
     if batch_sizes is None:
         batch_sizes = [2048, 6144]
     if dtype == T.float:
-        x = torch.randn(M, N, device="cuda", dtype=torch.float32)
+        x = torch.randn(M, N, device=get_current_device(), dtype=torch.float32)
     elif dtype == T.float16:
-        x = torch.randn(M, N, device="cuda", dtype=torch.float16)
+        x = torch.randn(M, N, device=get_current_device(), dtype=torch.float16)
     elif dtype == T.bfloat16:
-        x = torch.randn(M, N, device="cuda", dtype=torch.bfloat16)
+        x = torch.randn(M, N, device=get_current_device(), dtype=torch.bfloat16)
     else:
         raise ValueError(f"Unsupported dtype: {dtype}")
-    batch_sizes = torch.tensor(batch_sizes, device="cuda", dtype=torch.int32)
+    batch_sizes = torch.tensor(batch_sizes, device=get_current_device(), dtype=torch.int32)
     M_max = int(ceil_div(batch_sizes.max(), 128) * 128)
 
     print("batch_sizes:", batch_sizes)
@@ -198,14 +199,14 @@ def run_regression_perf(M=8192, N=8192, BG=2, blk_m=8, batch_sizes=None):
     if batch_sizes is None:
         batch_sizes = [2048, 6144]
     if dtype == "float":
-        x = torch.randn(M, N, device="cuda", dtype=torch.float32)
+        x = torch.randn(M, N, device=get_current_device(), dtype=torch.float32)
     elif dtype == "float16":
-        x = torch.randn(M, N, device="cuda", dtype=torch.float16)
+        x = torch.randn(M, N, device=get_current_device(), dtype=torch.float16)
     elif dtype == "bfloat16":
-        x = torch.randn(M, N, device="cuda", dtype=torch.bfloat16)
+        x = torch.randn(M, N, device=get_current_device(), dtype=torch.bfloat16)
     else:
         raise ValueError(f"Unsupported dtype: {dtype}")
-    batch_sizes = torch.tensor(batch_sizes, device="cuda", dtype=torch.int32)
+    batch_sizes = torch.tensor(batch_sizes, device=get_current_device(), dtype=torch.int32)
     M_max = int(ceil_div(batch_sizes.max(), 128) * 128)
 
     x_fp8, x_amax = group_per_split_token_cast_to_fp8(x, batch_sizes, M_max, blk_m)

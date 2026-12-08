@@ -4,6 +4,7 @@ import tilelang
 from tilelang.autotuner import *
 import tilelang.language as T
 from functools import partial
+from tilelang.utils.device import get_current_device
 
 num_split = 4
 _KERNEL_THREADS = 128
@@ -250,16 +251,16 @@ def flash_split_ref(Q, K, V, causal):
     seqlen_kv = K.size(1)
 
     scale = (1.0 / dim) ** 0.5 * 1.44269504  # log2(e)
-    acc_s = torch.empty((batch, nheads, block_M, block_N), device="cuda", dtype=torch.float)
-    acc_s_cast = torch.empty((batch, nheads, block_M, block_N), device="cuda", dtype=torch.float16)
-    acc_o = torch.empty((batch, block_M, nheads, dim), device="cuda", dtype=torch.float)
-    scores_max = torch.empty((batch, nheads, block_M), device="cuda", dtype=torch.float)
-    scores_max_prev = torch.empty((batch, nheads, block_M), device="cuda", dtype=torch.float)
-    scores_scale = torch.empty((batch, nheads, block_M), device="cuda", dtype=torch.float)
-    scores_sum = torch.empty((batch, nheads, block_M), device="cuda", dtype=torch.float)
-    logsum = torch.empty((batch, nheads, block_M), device="cuda", dtype=torch.float)
-    gacc_o = torch.empty((num_split, batch, block_M, nheads, dim), device="cuda", dtype=torch.float)
-    glogsum = torch.empty((num_split, batch, nheads, block_M), device="cuda", dtype=torch.float)
+    acc_s = torch.empty((batch, nheads, block_M, block_N), device=get_current_device(), dtype=torch.float)
+    acc_s_cast = torch.empty((batch, nheads, block_M, block_N), device=get_current_device(), dtype=torch.float16)
+    acc_o = torch.empty((batch, block_M, nheads, dim), device=get_current_device(), dtype=torch.float)
+    scores_max = torch.empty((batch, nheads, block_M), device=get_current_device(), dtype=torch.float)
+    scores_max_prev = torch.empty((batch, nheads, block_M), device=get_current_device(), dtype=torch.float)
+    scores_scale = torch.empty((batch, nheads, block_M), device=get_current_device(), dtype=torch.float)
+    scores_sum = torch.empty((batch, nheads, block_M), device=get_current_device(), dtype=torch.float)
+    logsum = torch.empty((batch, nheads, block_M), device=get_current_device(), dtype=torch.float)
+    gacc_o = torch.empty((num_split, batch, block_M, nheads, dim), device=get_current_device(), dtype=torch.float)
+    glogsum = torch.empty((num_split, batch, nheads, block_M), device=get_current_device(), dtype=torch.float)
 
     Q_ = Q * scale
 

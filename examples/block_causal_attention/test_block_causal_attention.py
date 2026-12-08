@@ -7,13 +7,13 @@ import block_causal_attention
 import block_causal_attention_varlen
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("dllm_block", block_causal_attention._SUPPORTED_DLLM_BLOCKS)
 def test_block_causal_attention_fixed(dllm_block):
     block_causal_attention._run_fixed_case(2, 256, 2, 64, dllm_block)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize(
     "lengths,dim,dllm_block,block_size",
     [
@@ -22,7 +22,9 @@ def test_block_causal_attention_fixed(dllm_block):
     ]
     + [
         pytest.param([128, 256], 64, 16, 32, id="tile-32"),
-        pytest.param([512, 1024], 128, 64, 128, id="tile-128"),
+        # With the 64-tile fallback below, dq_kernel's 3 K/V stages need 128.5 KiB
+        # of shared memory, over the 128 KiB per work-group of Intel XPUs.
+        pytest.param([512, 1024], 128, 64, 128, id="tile-128", marks=tilelang.testing.requires_cuda.marks()),
     ],
 )
 def test_block_causal_attention_varlen(lengths, dim, dllm_block, block_size):

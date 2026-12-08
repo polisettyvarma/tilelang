@@ -2,6 +2,7 @@ import argparse
 import torch
 import tilelang
 import tilelang.language as T
+from tilelang.utils.device import get_current_device
 
 
 def ref_program(x, y):
@@ -33,8 +34,8 @@ def elementwise_add(A, B, block_M, block_N, in_dtype, out_dtype, threads):
 
 
 def main(M=1024, N=1024):
-    a = torch.randn(M, N, dtype=torch.float32, device="cuda")
-    b = torch.randn(M, N, dtype=torch.float32, device="cuda")
+    a = torch.randn(M, N, dtype=torch.float32, device=get_current_device())
+    b = torch.randn(M, N, dtype=torch.float32, device=get_current_device())
 
     out = elementwise_add(a, b, block_M=32, block_N=32, threads=128, in_dtype=T.float32, out_dtype=T.float32)
 
@@ -47,8 +48,8 @@ def run_regression_perf():
     parser.add_argument("--n", type=int, default=4096)
     args, _ = parser.parse_known_args()
     M, N = args.m, args.n
-    a = torch.randn(M, N, dtype=torch.float32, device="cuda")
-    b = torch.randn(M, N, dtype=torch.float32, device="cuda")
+    a = torch.randn(M, N, dtype=torch.float32, device=get_current_device())
+    b = torch.randn(M, N, dtype=torch.float32, device=get_current_device())
     config = {"block_M": 32, "block_N": 32, "threads": 128}
     from tilelang.profiler import do_bench
 

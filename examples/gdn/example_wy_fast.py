@@ -3,6 +3,7 @@
 import tilelang
 import tilelang.language as T
 import sys  # noqa: F401
+from tilelang.utils.device import get_current_device
 
 # Add your fla repository path to sys.path
 # Currently we use the fla repository from the flash-linear-attention project at commit id f03cb3ae
@@ -23,11 +24,11 @@ torch.random.manual_seed(1)
 
 def prepare_input(B, S, H, DK, DV, chunk_size, input_dtype, output_dtype, gate_dtype=torch.float32):
     BS = chunk_size
-    K = torch.randn(B, S, H, DK, dtype=input_dtype).cuda()
-    V = torch.randn(B, S, H, DV, dtype=input_dtype).cuda()
-    Beta = torch.randn(B, S, H, dtype=input_dtype).cuda()
-    G = torch.randn(B, S, H, dtype=gate_dtype).cuda()
-    A = torch.randn(B, S, H, BS, dtype=output_dtype).cuda()
+    K = torch.randn(B, S, H, DK, dtype=input_dtype).to(get_current_device())
+    V = torch.randn(B, S, H, DV, dtype=input_dtype).to(get_current_device())
+    Beta = torch.randn(B, S, H, dtype=input_dtype).to(get_current_device())
+    G = torch.randn(B, S, H, dtype=gate_dtype).to(get_current_device())
+    A = torch.randn(B, S, H, BS, dtype=output_dtype).to(get_current_device())
     return K, V, Beta, G, A
 
 
@@ -39,8 +40,8 @@ def prepare_output(
     DV,
     output_dtype,
 ):
-    W = torch.empty(B, S, H, DK, dtype=output_dtype).cuda()
-    U = torch.empty(B, S, H, DV, dtype=output_dtype).cuda()
+    W = torch.empty(B, S, H, DK, dtype=output_dtype).to(get_current_device())
+    U = torch.empty(B, S, H, DV, dtype=output_dtype).to(get_current_device())
     return W, U
 
 

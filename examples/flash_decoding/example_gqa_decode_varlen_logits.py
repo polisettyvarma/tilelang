@@ -4,6 +4,7 @@ import argparse
 import tilelang
 import tilelang.language as T
 from tilelang.profiler import do_bench
+from tilelang.utils.device import get_current_device
 
 torch.manual_seed(0)
 
@@ -183,15 +184,15 @@ def test_varlen_decode_main(args):
 
         # Generate variable length sequences and cumulative lengths
         k_seqlens = torch.randint(max_k_seqlen // 4, max_k_seqlen + 1, size=(batch_size,))
-        cu_seqlens_k = torch.zeros(batch_size + 1, device="cuda", dtype=torch.int32)
-        cu_seqlens_k[1:] = torch.cumsum(k_seqlens, dim=0).to(torch.int32).cuda()
+        cu_seqlens_k = torch.zeros(batch_size + 1, device=get_current_device(), dtype=torch.int32)
+        cu_seqlens_k[1:] = torch.cumsum(k_seqlens, dim=0).to(torch.int32).to(get_current_device())
         total_k_tokens = cu_seqlens_k[-1].item()
 
         # Generate input tensors
-        q = torch.randn(batch_size, q_heads, head_size, device="cuda", dtype=dtype)
-        k_varlen = torch.randn(total_k_tokens, kv_heads, head_size, device="cuda", dtype=dtype)
-        v_varlen = torch.randn(total_k_tokens, kv_heads, head_size, device="cuda", dtype=dtype)
-        sink = torch.randn(q_heads, device="cuda", dtype=torch.float32) * 0.1 if args.test_sink else None
+        q = torch.randn(batch_size, q_heads, head_size, device=get_current_device(), dtype=dtype)
+        k_varlen = torch.randn(total_k_tokens, kv_heads, head_size, device=get_current_device(), dtype=dtype)
+        v_varlen = torch.randn(total_k_tokens, kv_heads, head_size, device=get_current_device(), dtype=dtype)
+        sink = torch.randn(q_heads, device=get_current_device(), dtype=torch.float32) * 0.1 if args.test_sink else None
 
     # Run tilelang kernel
     tl_kernel = flashattn(batch_size, q_heads, kv_heads, max_k_seqlen, total_k_tokens, head_size, args.test_sink)
@@ -205,15 +206,15 @@ def test_varlen_decode_main(args):
 
     # Prepare padded tensors for reference
     actual_max = int(k_seqlens.max())
-    k_padded = torch.zeros(batch_size, kv_heads, actual_max, head_size, device="cuda", dtype=dtype)
-    v_padded = torch.zeros(batch_size, kv_heads, actual_max, head_size, device="cuda", dtype=dtype)
+    k_padded = torch.zeros(batch_size, kv_heads, actual_max, head_size, device=get_current_device(), dtype=dtype)
+    v_padded = torch.zeros(batch_size, kv_heads, actual_max, head_size, device=get_current_device(), dtype=dtype)
     for i in range(batch_size):
         seq_len = k_seqlens[i].item()
         k_padded[i, :, :seq_len] = k_varlen[cu_seqlens_k[i] : cu_seqlens_k[i + 1]].transpose(0, 1)
         v_padded[i, :, :seq_len] = v_varlen[cu_seqlens_k[i] : cu_seqlens_k[i + 1]].transpose(0, 1)
 
     # Compute reference
-    O_ref, attn_weights = ref_attention(q, k_padded, v_padded, k_seqlens.cuda(), q_heads, sink)
+    O_ref, attn_weights = ref_attention(q, k_padded, v_padded, k_seqlens.to(get_current_device()), q_heads, sink)
     S_ref = torch.max_pool2d(attn_weights, kernel_size=(q_heads, block_size), stride=(q_heads, block_size), ceil_mode=True).to(dtype)
 
     # Compare results
@@ -252,7 +253,7 @@ def speed_benchmark_decode_comparison(args):
         k_seqlens = torch.full((batch_size,), max_k_seqlen, dtype=int)
 
     # Generate cumulative sequence lengths for k
-    cu_seqlens_k = torch.zeros(batch_size + 1, device="cuda", dtype=torch.int32)
+    cu_seqlens_k = torch.zeros(batch_size + 1, device=get_current_device(), dtype=torch.int32)
     total_k_tokens = 0
     for i in range(batch_size):
         cu_seqlens_k[i] = total_k_tokens
@@ -260,10 +261,10 @@ def speed_benchmark_decode_comparison(args):
     cu_seqlens_k[batch_size] = total_k_tokens
 
     # Generate tensors
-    q_decode = torch.randn(batch_size, q_heads, head_size, device="cuda", dtype=dtype)
-    k_varlen = torch.randn(total_k_tokens, kv_heads, head_size, device="cuda", dtype=dtype)
-    v_varlen = torch.randn(total_k_tokens, kv_heads, head_size, device="cuda", dtype=dtype)
-    sink = torch.randn(q_heads, device="cuda", dtype=torch.float32) * 0.1 if args.test_sink else None
+    q_decode = torch.randn(batch_size, q_heads, head_size, device=get_current_device(), dtype=dtype)
+    k_varlen = torch.randn(total_k_tokens, kv_heads, head_size, device=get_current_device(), dtype=dtype)
+    v_varlen = torch.randn(total_k_tokens, kv_heads, head_size, device=get_current_device(), dtype=dtype)
+    sink = torch.randn(q_heads, device=get_current_device(), dtype=torch.float32) * 0.1 if args.test_sink else None
     if args.test_varlen:
         print(f"  K sequence lengths: {k_seqlens.tolist()}")
 

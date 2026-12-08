@@ -3,6 +3,7 @@ import torch.backends
 import tilelang
 from tilelang import language as T
 import math
+from tilelang.utils.device import get_current_device, device_synchronize
 
 
 def cdiv(a, b):
@@ -20,8 +21,8 @@ total_sm = 108
 
 torch.random.manual_seed(0)
 # uniform distribution from -1 to 1
-A = torch.rand(m, k, device="cuda", dtype=torch.float16) * 2 - 1
-B = torch.rand(n, k, device="cuda", dtype=torch.float16) * 2 - 1
+A = torch.rand(m, k, device=get_current_device(), dtype=torch.float16) * 2 - 1
+B = torch.rand(n, k, device=get_current_device(), dtype=torch.float16) * 2 - 1
 
 streamk_programs = total_sm
 BLOCK_SIZE_M = 16
@@ -144,7 +145,7 @@ def tl_matmul_streamk(
 
 
 def main():
-    b_c = torch.zeros((m, n), device="cuda", dtype=torch.float32)
+    b_c = torch.zeros((m, n), device=get_current_device(), dtype=torch.float32)
 
     tl_matmul_streamk(
         A,
@@ -172,8 +173,8 @@ def main():
 
 
 def run_regression_perf():
-    b_c = torch.zeros((m, n), device="cuda", dtype=torch.float32)
-    torch.cuda.synchronize()
+    b_c = torch.zeros((m, n), device=get_current_device(), dtype=torch.float32)
+    device_synchronize()
 
     from tilelang.profiler import do_bench
 

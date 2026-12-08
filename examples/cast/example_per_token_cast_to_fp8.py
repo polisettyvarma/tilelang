@@ -3,6 +3,7 @@ import tilelang
 import tilelang.language as T
 from typing import Tuple
 from tilelang.utils.tensor import torch_assert_close
+from tilelang.utils.device import get_current_device
 
 
 @tilelang.jit
@@ -69,7 +70,7 @@ def ref_program(x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
 
 
 def main(M=8192, N=8192, blk_m=8):
-    x = torch.randn(M, N, device="cuda", dtype=torch.float32)
+    x = torch.randn(M, N, device=get_current_device(), dtype=torch.float32)
 
     x_fp8, x_amax = per_token_cast_to_fp8(x, blk_m)
     x_fp8_ref, x_amax_ref = ref_program(x)
@@ -107,7 +108,7 @@ def main(M=8192, N=8192, blk_m=8):
 
 
 def run_regression_perf(M=8192, N=8192, blk_m=8):
-    x = torch.randn(M, N, device="cuda", dtype=torch.float32)
+    x = torch.randn(M, N, device=get_current_device(), dtype=torch.float32)
     from tilelang.profiler import do_bench
 
     return do_bench(lambda: per_token_cast_to_fp8(x, blk_m), backend="cupti")

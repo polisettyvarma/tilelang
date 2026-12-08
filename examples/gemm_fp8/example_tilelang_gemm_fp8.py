@@ -2,6 +2,7 @@ import torch
 import tilelang
 import tilelang.language as T
 from tilelang.language.fp8 import determine_fp8_type
+from tilelang.utils.device import get_current_device
 
 
 def calc_diff(x, y):
@@ -38,8 +39,8 @@ def matmul(A, B, block_M, block_N, block_K, dtype, accum_dtype=T.float32):
 def test_gemm_fp8(M, N, K, dtype):
     torch_dtype = T.dtype(dtype).as_torch()
 
-    a = torch.randn(M, K, dtype=torch.float16, device="cuda").to(dtype=torch_dtype)
-    b = torch.randn(N, K, dtype=torch.float16, device="cuda").to(dtype=torch_dtype)
+    a = torch.randn(M, K, dtype=torch.float16, device=get_current_device()).to(dtype=torch_dtype)
+    b = torch.randn(N, K, dtype=torch.float16, device=get_current_device()).to(dtype=torch_dtype)
 
     c = matmul(a, b, 128, 128, 64, dtype)
 

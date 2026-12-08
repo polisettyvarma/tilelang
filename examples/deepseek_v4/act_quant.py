@@ -1,6 +1,7 @@
 import torch
 import tilelang
 import tilelang.language as T
+from tilelang.utils.device import get_current_device
 
 
 def fast_log2_ceil(x):
@@ -307,7 +308,7 @@ def fp4_dequant_to_float(quant: torch.Tensor, scale: torch.Tensor, N_logical: in
 def test_fp8_act_quant(M: int = 256, N: int = 1024, block_size: int = 128):
     """Test FP8 act quant: tilelang vs PyTorch reference."""
     torch.random.manual_seed(42)
-    x = torch.randn((M, N), dtype=torch.bfloat16, device="cuda")
+    x = torch.randn((M, N), dtype=torch.bfloat16, device=get_current_device())
 
     for round_scale in [False, True]:
         quant_tl, scale_tl = fp8_act_quant(x, block_size=block_size, round_scale=round_scale)
@@ -324,7 +325,7 @@ def test_fp8_act_quant(M: int = 256, N: int = 1024, block_size: int = 128):
 def test_fp4_act_quant(M: int = 256, N: int = 1024, block_size: int = 32):
     """Test FP4 act quant: tilelang vs PyTorch reference via dequantized comparison."""
     torch.random.manual_seed(42)
-    x = torch.randn((M, N), dtype=torch.bfloat16, device="cuda")
+    x = torch.randn((M, N), dtype=torch.bfloat16, device=get_current_device())
 
     quant_tl, scale_tl = fp4_act_quant(x, block_size=block_size)
     quant_ref, scale_ref = fp4_act_quant_ref(x, block_size=block_size)
@@ -357,7 +358,7 @@ def test_fp4_act_quant(M: int = 256, N: int = 1024, block_size: int = 32):
 def test_round_trip_error():
     """Round-trip sanity: quantize then dequantize, check MSE."""
     torch.random.manual_seed(42)
-    x = torch.randn((128, 512), dtype=torch.bfloat16, device="cuda")
+    x = torch.randn((128, 512), dtype=torch.bfloat16, device=get_current_device())
     x_float = x.float()
 
     # FP8 round-trip

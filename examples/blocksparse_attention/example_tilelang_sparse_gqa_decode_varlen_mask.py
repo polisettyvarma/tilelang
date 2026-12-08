@@ -10,6 +10,7 @@ import argparse
 import time
 import math
 from heuristic import num_splits_heuristic
+from tilelang.utils.device import get_current_device, device_synchronize
 
 sys.path.append(os.path.join(os.path.dirname(__file__), "../flash_attention"))
 from varlen_utils import flash_attn_varlen_supported
@@ -189,8 +190,8 @@ class SparseFlashAttn(torch.nn.Module):
             total_mblocks, num_sm, num_n_blocks, num_m_blocks, size_one_kv_head, is_causal_or_local=True, max_splits=128
         )
 
-        glse = torch.empty((batch, heads, num_split), dtype=torch.float32, device="cuda")
-        output_partial = torch.empty((batch, heads, num_split, dim_v), dtype=torch.float32, device="cuda")
+        glse = torch.empty((batch, heads, num_split), dtype=torch.float32, device=get_current_device())
+        output_partial = torch.empty((batch, heads, num_split, dim_v), dtype=torch.float32, device=get_current_device())
 
         output = flashattn(
             batch,
@@ -242,8 +243,8 @@ def sparse_gqa_decode_varlen_mask(query, key, value, block_mask, cache_seqlens, 
         total_mblocks, num_sm, num_n_blocks, num_m_blocks, size_one_kv_head, is_causal_or_local=True, max_splits=128
     )
 
-    glse = torch.empty((batch, heads, num_split), dtype=torch.float32, device="cuda")
-    Output_partial = torch.empty((batch, heads, num_split, dim_v), dtype=torch.float32, device="cuda")
+    glse = torch.empty((batch, heads, num_split), dtype=torch.float32, device=get_current_device())
+    Output_partial = torch.empty((batch, heads, num_split, dim_v), dtype=torch.float32, device=get_current_device())
     kernel = flashattn(
         batch,
         heads,
@@ -283,7 +284,7 @@ def ref_program_torch(query, key, value, block_mask, cache_seqlens, max_cache_se
 
     scores = scores.masked_fill(sparse_mask == 0, float("-inf"))
 
-    range_len = torch.arange(scores.shape[-1], device="cuda").unsqueeze(0)
+    range_len = torch.arange(scores.shape[-1], device=get_current_device()).unsqueeze(0)
     cache_seqlens_expanded = cache_seqlens.unsqueeze(1)
     pad_mask = range_len >= cache_seqlens_expanded
     pad_mask = pad_mask[:, None, None, :]
@@ -325,12 +326,12 @@ def main(batch=8, heads=32, heads_kv=8, max_cache_seqlen=8192, dim=128, dim_v=12
     print("max_selected_blocks: ", max_selected_blocks)
     dtype = torch.float16
 
-    Q = torch.randn((batch, heads, dim), dtype=dtype, device="cuda")
-    K = torch.randn((batch, max_cache_seqlen, heads_kv, dim), dtype=dtype, device="cuda")
-    V = torch.randn((batch, max_cache_seqlen, heads_kv, dim_v), dtype=dtype, device="cuda")
-    cache_seqlens = torch.randint(1, max_cache_seqlen, (batch,), dtype=torch.int32, device="cuda")
+    Q = torch.randn((batch, heads, dim), dtype=dtype, device=get_current_device())
+    K = torch.randn((batch, max_cache_seqlen, heads_kv, dim), dtype=dtype, device=get_current_device())
+    V = torch.randn((batch, max_cache_seqlen, heads_kv, dim_v), dtype=dtype, device=get_current_device())
+    cache_seqlens = torch.randint(1, max_cache_seqlen, (batch,), dtype=torch.int32, device=get_current_device())
     # Ensure at least one element equals cache_seqlen
-    random_index = torch.randint(0, batch, (1,), device="cuda").item()  # Select a random index
+    random_index = torch.randint(0, batch, (1,), device=get_current_device()).item()  # Select a random index
     cache_seqlens[random_index] = max_cache_seqlen  # Assign cache_seqlen to ensure at least one occurrence
     # cache_seqlens = torch.full((batch,), max_cache_seqlen, dtype=torch.int32, device='cuda')
 
@@ -343,7 +344,7 @@ def main(batch=8, heads=32, heads_kv=8, max_cache_seqlen=8192, dim=128, dim_v=12
     max_valid_num_blocks = torch.ceil(cache_seqlens / block_size).int()
     print("max_valid_num_blocks: ", max_valid_num_blocks)
     # Initialize block_mask with false (for padding blocks)
-    block_mask = torch.zeros((batch, heads_kv, num_blocks), dtype=torch.bool, device="cuda")
+    block_mask = torch.zeros((batch, heads_kv, num_blocks), dtype=torch.bool, device=get_current_device())
 
     # Assign valid indices while ensuring no duplicates within each batch-group
     for b in range(batch):
@@ -351,7 +352,7 @@ def main(batch=8, heads=32, heads_kv=8, max_cache_seqlen=8192, dim=128, dim_v=12
         valid_num_block = valid_num_blocks[b].item()  # Valid blocks for this batch
         if valid_num_block > 0:  # Ensure there's at least one valid block
             for h in range(heads_kv):
-                perm = torch.randperm(max_valid_block, device="cuda")[:valid_num_block]
+                perm = torch.randperm(max_valid_block, device=get_current_device())[:valid_num_block]
                 block_mask[b, h, perm] = True
     # print("block_mask: ", block_mask)
 
@@ -366,11 +367,11 @@ def main(batch=8, heads=32, heads_kv=8, max_cache_seqlen=8192, dim=128, dim_v=12
     if flash_attn_varlen_supported(Q.device):
         for _ in range(10):
             ref = ref_program_fa(Q, K, V, block_mask, cache_seqlens, max_cache_seqlen, num_blocks, block_size)
-        torch.cuda.synchronize()
+        device_synchronize()
         start = time.time()
         for _ in range(100):
             ref = ref_program_fa(Q, K, V, block_mask, cache_seqlens, max_cache_seqlen, num_blocks, block_size)
-        torch.cuda.synchronize()
+        device_synchronize()
         print("dense time: ", (time.time() - start) / 100 * 1000)
     else:
         print("flash-attn has no kernels for this device; skipping the dense timing reference")
@@ -379,12 +380,12 @@ def main(batch=8, heads=32, heads_kv=8, max_cache_seqlen=8192, dim=128, dim_v=12
         # out = sparse_gqa_decode_varlen_mask(Q, K, V, block_mask, cache_seqlens, block_size)
         out = model(Q, K, V, block_mask, cache_seqlens)
 
-    torch.cuda.synchronize()
+    device_synchronize()
     start = time.time()
     for _ in range(100):
         # out = sparse_gqa_decode_varlen_mask(Q, K, V, block_mask, cache_seqlens, block_size)
         out = model(Q, K, V, block_mask, cache_seqlens)
-    torch.cuda.synchronize()
+    device_synchronize()
     print("sparse time: ", (time.time() - start) / 100 * 1000)
 
 
@@ -396,25 +397,25 @@ def run_regression_perf(batch=8, heads=32, heads_kv=8, max_cache_seqlen=8192, di
     block_size = block_size
     max_selected_blocks = int(math.ceil(max_cache_seqlen * (1 - sparse_ratio) / block_size))
     dtype = torch.float16
-    Q = torch.randn((batch, heads, dim), dtype=dtype, device="cuda")
-    K = torch.randn((batch, max_cache_seqlen, heads_kv, dim), dtype=dtype, device="cuda")
-    V = torch.randn((batch, max_cache_seqlen, heads_kv, dim_v), dtype=dtype, device="cuda")
-    cache_seqlens = torch.randint(1, max_cache_seqlen, (batch,), dtype=torch.int32, device="cuda")
-    random_index = torch.randint(0, batch, (1,), device="cuda").item()
+    Q = torch.randn((batch, heads, dim), dtype=dtype, device=get_current_device())
+    K = torch.randn((batch, max_cache_seqlen, heads_kv, dim), dtype=dtype, device=get_current_device())
+    V = torch.randn((batch, max_cache_seqlen, heads_kv, dim_v), dtype=dtype, device=get_current_device())
+    cache_seqlens = torch.randint(1, max_cache_seqlen, (batch,), dtype=torch.int32, device=get_current_device())
+    random_index = torch.randint(0, batch, (1,), device=get_current_device()).item()
     cache_seqlens[random_index] = max_cache_seqlen
 
     num_blocks = (max_cache_seqlen + block_size - 1) // block_size
 
     valid_num_blocks = torch.ceil(cache_seqlens * (1 - sparse_ratio) / block_size).int()
     max_valid_num_blocks = torch.ceil(cache_seqlens / block_size).int()
-    block_mask = torch.zeros((batch, heads_kv, num_blocks), dtype=torch.bool, device="cuda")
+    block_mask = torch.zeros((batch, heads_kv, num_blocks), dtype=torch.bool, device=get_current_device())
 
     for b in range(batch):
         max_valid_block = max_valid_num_blocks[b].item()
         valid_num_block = valid_num_blocks[b].item()
         if valid_num_block > 0:
             for h in range(heads_kv):
-                perm = torch.randperm(max_valid_block, device="cuda")[:valid_num_block]
+                perm = torch.randperm(max_valid_block, device=get_current_device())[:valid_num_block]
                 block_mask[b, h, perm] = True
 
     sparse_kernel = SparseFlashAttn(batch, heads, heads_kv, dim, dim_v, block_size)
@@ -436,8 +437,8 @@ def run_regression_perf(batch=8, heads=32, heads_kv=8, max_cache_seqlen=8192, di
         total_mblocks, num_sm, num_n_blocks, num_m_blocks, size_one_kv_head, is_causal_or_local=True, max_splits=128
     )
 
-    glse = torch.empty((batch, heads, num_split), dtype=torch.float32, device="cuda")
-    output_partial = torch.empty((batch, heads, num_split, dim_v), dtype=torch.float32, device="cuda")
+    glse = torch.empty((batch, heads, num_split), dtype=torch.float32, device=get_current_device())
+    output_partial = torch.empty((batch, heads, num_split, dim_v), dtype=torch.float32, device=get_current_device())
     kernel = flashattn(
         batch,
         heads,

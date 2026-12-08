@@ -3,6 +3,7 @@ import tilelang
 from tilelang.autotuner import *
 import tilelang.language as T
 import argparse
+from tilelang.utils.device import get_current_device
 
 
 def ref_program(stride, padding, dilation):
@@ -64,8 +65,8 @@ def main(argv=None):
 
     args = parser.parse_args(argv)
     N, C, H, W, F, K, S, D, P = args.n, args.c, args.h, args.w, args.f, args.k, args.s, args.d, args.p
-    a = torch.randn(N, H, W, C).cuda().half()
-    b = torch.randn(K, K, C, F).cuda().half()
+    a = torch.randn(N, H, W, C).to(get_current_device()).half()
+    b = torch.randn(K, K, C, F).to(get_current_device()).half()
 
     block_m = 64
     block_n = 128

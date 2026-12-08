@@ -10,6 +10,7 @@ from tilelang.autotuner import set_autotune_inputs, autotune
 import torch
 from varlen_utils import flash_attn_varlen_supported, generate_random_padding_mask, generate_qkv, varlen_attention_ref
 import itertools
+from tilelang.utils.device import get_current_device
 
 
 def get_configs():
@@ -161,7 +162,7 @@ def main(batch: int = 8, heads: int = 64, seq_len: int = 2048, dim: int = 128, c
         total_flops *= 0.5
 
     dtype = torch.float16
-    device = torch.device("cuda")
+    device = get_current_device()
 
     q = torch.randn(batch, seq_len, heads, dim, dtype=dtype, requires_grad=True).to(device)
     k = torch.randn(batch, seq_len, heads, dim, dtype=dtype, requires_grad=True).to(device)
@@ -241,7 +242,7 @@ def run_regression_perf(batch: int = 8, heads: int = 64, seq_len: int = 2048, di
     if causal:
         total_flops *= 0.5
     dtype = torch.float16
-    device = torch.device("cuda")
+    device = get_current_device()
     q = torch.randn(batch, seq_len, heads, dim, dtype=dtype, requires_grad=True).to(device)
     k = torch.randn(batch, seq_len, heads, dim, dtype=dtype, requires_grad=True).to(device)
     v = torch.randn(batch, seq_len, heads, dim, dtype=dtype, requires_grad=True).to(device)

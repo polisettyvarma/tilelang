@@ -6,6 +6,7 @@ import sys  # noqa: F401
 import tilelang
 import tilelang.language as T
 from tilelang.engine.callback import register_cuda_postproc_callback  # noqa: F401
+from tilelang.utils.device import get_current_device
 
 # Add your fla repository path to sys.path
 # Currently we use the fla repository from the flash-linear-attention project at commit id f03cb3ae
@@ -40,15 +41,15 @@ def prepare_input_fake(
     state_dtype,
 ):
     BS = S // chunk_size
-    Q = torch.ones(B, S, H, DK, dtype=input_dtype).cuda()
-    K = torch.ones(B, S, H, DK, dtype=input_dtype).cuda()
-    V = torch.ones(B, S, H, DV, dtype=input_dtype).cuda()
-    h = torch.ones(B, BS, H, DK, DV, dtype=input_dtype).cuda()
-    G = torch.ones(B, S, H, dtype=gate_dtype).cuda()
-    dO = torch.ones(B, S, H, DV, dtype=input_dtype).cuda()
-    dh = torch.ones(B, BS, H, DK, DV, dtype=input_dtype).cuda()
-    dv = torch.ones(B, S, H, DV, dtype=output_dtype).cuda()
-    W = torch.ones(B, S, H, DK, dtype=input_dtype).cuda()
+    Q = torch.ones(B, S, H, DK, dtype=input_dtype).to(get_current_device())
+    K = torch.ones(B, S, H, DK, dtype=input_dtype).to(get_current_device())
+    V = torch.ones(B, S, H, DV, dtype=input_dtype).to(get_current_device())
+    h = torch.ones(B, BS, H, DK, DV, dtype=input_dtype).to(get_current_device())
+    G = torch.ones(B, S, H, dtype=gate_dtype).to(get_current_device())
+    dO = torch.ones(B, S, H, DV, dtype=input_dtype).to(get_current_device())
+    dh = torch.ones(B, BS, H, DK, DV, dtype=input_dtype).to(get_current_device())
+    dv = torch.ones(B, S, H, DV, dtype=output_dtype).to(get_current_device())
+    W = torch.ones(B, S, H, DK, dtype=input_dtype).to(get_current_device())
     return Q, K, V, h, G, dO, dh, dv, W
 
 
@@ -67,15 +68,15 @@ def prepare_input(
 ):
     BS = S // chunk_size
 
-    Q = torch.randn(B, S, H, DK, dtype=input_dtype).cuda()
-    K = torch.randn(B, S, H, DK, dtype=input_dtype).cuda()
-    V = torch.randn(B, S, H, DV, dtype=input_dtype).cuda()
-    h = torch.randn(B, BS, H, DK, DV, dtype=input_dtype).cuda()
-    G = torch.randn(B, S, H, dtype=gate_dtype).cuda()
-    dO = torch.randn(B, S, H, DV, dtype=input_dtype).cuda()
-    dh = torch.randn(B, BS, H, DK, DV, dtype=input_dtype).cuda()
-    dv = torch.randn(B, S, H, DV, dtype=output_dtype).cuda()
-    W = torch.randn(B, S, H, DK, dtype=input_dtype).cuda()
+    Q = torch.randn(B, S, H, DK, dtype=input_dtype).to(get_current_device())
+    K = torch.randn(B, S, H, DK, dtype=input_dtype).to(get_current_device())
+    V = torch.randn(B, S, H, DV, dtype=input_dtype).to(get_current_device())
+    h = torch.randn(B, BS, H, DK, DV, dtype=input_dtype).to(get_current_device())
+    G = torch.randn(B, S, H, dtype=gate_dtype).to(get_current_device())
+    dO = torch.randn(B, S, H, DV, dtype=input_dtype).to(get_current_device())
+    dh = torch.randn(B, BS, H, DK, DV, dtype=input_dtype).to(get_current_device())
+    dv = torch.randn(B, S, H, DV, dtype=output_dtype).to(get_current_device())
+    W = torch.randn(B, S, H, DK, dtype=input_dtype).to(get_current_device())
     return Q, K, V, h, G, dO, dh, dv, W
 
 
@@ -93,10 +94,10 @@ def prepare_output(
 ):
     assert DK == 32 and block_DK == 32 or DK > 32 and block_DK >= 64, "When DK > 32, block_DK must be >= 64"
     NK = math.ceil(DK / block_DK)
-    dq = torch.empty(B, S, H, DK, dtype=output_dtype).cuda()
-    dk = torch.empty(B, S, H, DK, dtype=output_dtype).cuda()
-    dw = torch.empty(B, S, H, DK, dtype=output_dtype).cuda()
-    dg = torch.empty(NK, B, S, H, dtype=gate_dtype).cuda()
+    dq = torch.empty(B, S, H, DK, dtype=output_dtype).to(get_current_device())
+    dk = torch.empty(B, S, H, DK, dtype=output_dtype).to(get_current_device())
+    dw = torch.empty(B, S, H, DK, dtype=output_dtype).to(get_current_device())
+    dg = torch.empty(NK, B, S, H, dtype=gate_dtype).to(get_current_device())
     return dq, dk, dw, dg
 
 

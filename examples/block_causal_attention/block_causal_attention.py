@@ -1,6 +1,7 @@
 import torch
 import tilelang
 import tilelang.language as T
+from tilelang.utils.device import get_current_device
 
 LOG2_E = 1.4426950408889634
 _SUPPORTED_DLLM_BLOCKS = (1, 2, 4, 8, 16, 32, 64)
@@ -455,7 +456,7 @@ def _clone_with_grad(tensor):
 
 def _run_fixed_case(batch, seq_len, heads, dim, dllm_block, dtype=torch.float16):
     torch.manual_seed(0)
-    query = torch.randn(batch, seq_len, heads, dim, device="cuda", dtype=dtype)
+    query = torch.randn(batch, seq_len, heads, dim, device=get_current_device(), dtype=dtype)
     key = torch.randn_like(query)
     value = torch.randn_like(query)
     grad = torch.randn_like(query)

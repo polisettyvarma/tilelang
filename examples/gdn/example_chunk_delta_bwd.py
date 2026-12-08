@@ -5,6 +5,7 @@ import sys  # noqa: F401
 import tilelang
 import tilelang.language as T
 from tilelang.profiler import do_bench
+from tilelang.utils.device import get_current_device
 
 print(tilelang.__file__, flush=True)
 
@@ -42,12 +43,12 @@ def prepare_input(
     gate_dtype,
     state_dtype,
 ):
-    Q = torch.randn(B, S, H, DK, dtype=input_dtype).cuda()
-    K = torch.randn(B, S, H, DK, dtype=input_dtype).cuda()
+    Q = torch.randn(B, S, H, DK, dtype=input_dtype).to(get_current_device())
+    K = torch.randn(B, S, H, DK, dtype=input_dtype).to(get_current_device())
     K = F.normalize(K, dim=-1, p=2)
-    W = torch.randn(B, S, H, DK, dtype=input_dtype).cuda()
+    W = torch.randn(B, S, H, DK, dtype=input_dtype).to(get_current_device())
     # Note: G should be in logspace and do chunkwise cumsum
-    G = torch.randn(B, S, H, dtype=gate_dtype).cuda()
+    G = torch.randn(B, S, H, dtype=gate_dtype).to(get_current_device())
     G = F.logsigmoid(G)
     try:
         from fla.ops.utils.cumsum import chunk_local_cumsum
@@ -56,10 +57,10 @@ def prepare_input(
     except ImportError:
         print("fla not found, skip cumsum")
 
-    h0 = torch.randn(B, H, DK, DV, dtype=input_dtype).cuda()
-    dht = torch.randn(B, H, DK, DV, dtype=input_dtype).cuda()
-    dO = torch.randn(B, S, H, DV, dtype=input_dtype).cuda()
-    dv = torch.randn(B, S, H, DV, dtype=input_dtype).cuda()
+    h0 = torch.randn(B, H, DK, DV, dtype=input_dtype).to(get_current_device())
+    dht = torch.randn(B, H, DK, DV, dtype=input_dtype).to(get_current_device())
+    dO = torch.randn(B, S, H, DV, dtype=input_dtype).to(get_current_device())
+    dv = torch.randn(B, S, H, DV, dtype=input_dtype).to(get_current_device())
     return Q, K, W, G, h0, dht, dO, dv
 
 
@@ -76,14 +77,14 @@ def prepare_input_fake(
     gate_dtype,
     state_dtype,
 ):
-    Q = torch.ones(B, S, H, DK, dtype=input_dtype).cuda()
-    K = torch.ones(B, S, H, DK, dtype=input_dtype).cuda()
-    W = torch.ones(B, S, H, DK, dtype=input_dtype).cuda()
-    G = torch.ones(B, S, H, dtype=gate_dtype).cuda()
-    h0 = torch.ones(B, H, DK, DV, dtype=input_dtype).cuda()
-    dht = torch.ones(B, H, DK, DV, dtype=input_dtype).cuda()
-    dO = torch.ones(B, S, H, DV, dtype=input_dtype).cuda()
-    dv = torch.ones(B, S, H, DV, dtype=input_dtype).cuda()
+    Q = torch.ones(B, S, H, DK, dtype=input_dtype).to(get_current_device())
+    K = torch.ones(B, S, H, DK, dtype=input_dtype).to(get_current_device())
+    W = torch.ones(B, S, H, DK, dtype=input_dtype).to(get_current_device())
+    G = torch.ones(B, S, H, dtype=gate_dtype).to(get_current_device())
+    h0 = torch.ones(B, H, DK, DV, dtype=input_dtype).to(get_current_device())
+    dht = torch.ones(B, H, DK, DV, dtype=input_dtype).to(get_current_device())
+    dO = torch.ones(B, S, H, DV, dtype=input_dtype).to(get_current_device())
+    dv = torch.ones(B, S, H, DV, dtype=input_dtype).to(get_current_device())
     return Q, K, W, G, h0, dht, dO, dv
 
 
@@ -99,9 +100,9 @@ def prepare_output(
     state_dtype,
 ):
     BS = S // chunk_size
-    dh = torch.empty(B, BS, H, DK, DV, dtype=output_dtype).cuda()
-    dh0 = torch.empty(B, H, DK, DV, dtype=state_dtype).cuda()
-    dv2 = torch.empty(B, S, H, DV, dtype=output_dtype).cuda()
+    dh = torch.empty(B, BS, H, DK, DV, dtype=output_dtype).to(get_current_device())
+    dh0 = torch.empty(B, H, DK, DV, dtype=state_dtype).to(get_current_device())
+    dv2 = torch.empty(B, S, H, DV, dtype=output_dtype).to(get_current_device())
     return dh, dh0, dv2
 
 
@@ -510,9 +511,9 @@ def run_test(
                 getattr(torch, gate_dtype),
                 getattr(torch, state_dtype),
             )
-            dh_ref_torch = dh_ref_torch.cuda()
-            dh0_ref_torch = dh0_ref_torch.cuda()
-            dv2_ref_torch = dv2_ref_torch.cuda()
+            dh_ref_torch = dh_ref_torch.to(get_current_device())
+            dh0_ref_torch = dh0_ref_torch.to(get_current_device())
+            dv2_ref_torch = dv2_ref_torch.to(get_current_device())
         else:
             dh_ref_torch, dh0_ref_torch, dv2_ref_torch = torch_chunk_gated_delta_rule_bwd_dhu(
                 Q,
@@ -533,9 +534,9 @@ def run_test(
                 getattr(torch, gate_dtype),
                 getattr(torch, state_dtype),
             )
-            dh_ref_torch = dh_ref_torch.cuda()
-            dh0_ref_torch = dh0_ref_torch.cuda()
-            dv2_ref_torch = dv2_ref_torch.cuda()
+            dh_ref_torch = dh_ref_torch.to(get_current_device())
+            dh0_ref_torch = dh0_ref_torch.to(get_current_device())
+            dv2_ref_torch = dv2_ref_torch.to(get_current_device())
 
         assert_similar(dh_ref_torch, dh_ref, 1e-5, "torch-fla", data="dh")
         assert_similar(dh0_ref_torch, dh0_ref, 1e-5, "torch-fla", data="dh0")

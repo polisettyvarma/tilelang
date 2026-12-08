@@ -3,7 +3,7 @@ import tilelang.testing
 import block_sparse_attn_tilelang
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_block_sparse_attn_tilelang():
     block_sparse_attn_tilelang.main()
 
