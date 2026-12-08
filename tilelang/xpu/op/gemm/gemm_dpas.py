@@ -113,11 +113,18 @@ class GemmXPUDpas(GemmBase):
         points, 128x64x32/128 +2-3, 128x128x64/128 +0-1; with fewer
         work-groups per core, shorter tiles or B transposed, the Square split
         is as fast or faster. See docs/compiler_internals/xpu_backend_design.md.
+
+        ``xpu_full_row_split`` (GemmFullRowSplits, set when layout inference
+        failed with the Square splits) takes whole rows wherever the tile
+        has 8 rows per sub-group.
         """
         m_warp, n_warp = self.policy.compute_warp_partition(self.M, self.N, thread_nums, target, GEMM_INST_XPU_DPAS)
         policy = getattr(self.policy, "policy_type", None)
         threads = int(thread_nums)
         warps = m_warp * n_warp
+        annotations = getattr(self.gemm_node, "annotations", None) or {}
+        if policy == 0 and bool(annotations.get("xpu_full_row_split", False)) and self.M % (warps * 8) == 0:
+            return warps, 1
         if policy != 0 or self.trans_B or self.B.scope() != "global" or threads % 16 or warps != threads // 16:
             return m_warp, n_warp
         config = tvm.transform.PassContext.current().config

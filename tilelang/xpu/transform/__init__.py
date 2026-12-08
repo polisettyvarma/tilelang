@@ -37,6 +37,17 @@ def GemmLoopFootprint():
     return _ffi_api.GemmLoopFootprint()  # type: ignore
 
 
+def GemmFullRowSplits():
+    """Mark Square-policy GEMMs to give each sub-group whole rows of the tile.
+
+    The XPU pipeline applies this only when layout inference fails and then
+    retries it: GEMMs with the same M but different N otherwise spread their
+    rows over the sub-groups differently, and fragments derived from them
+    cannot be read together (src/xpu/transform/gemm_full_row_splits.cc).
+    """
+    return _ffi_api.GemmFullRowSplits()  # type: ignore
+
+
 def LongestWorkGroupsFirst():
     """Renumber block indices whose loops grow with them, longest first.
 

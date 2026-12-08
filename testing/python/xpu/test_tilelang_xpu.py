@@ -3863,5 +3863,49 @@ def test_xpu_analyzer_gemm():
     assert result.expected_tflops > 0 and result.expected_bandwidth_GBps == device.bandwidth[1] / 1000
 
 
+@tilelang.testing.requires_xpu
+def test_xpu_gemms_with_different_n_share_row_layout():
+    # 64x64 and 64x32 GEMMs split 2x4 and 4x2 among 8 sub-groups (Square),
+    # so their row sums sit on different threads and the loop adding them has
+    # no layout. The pipeline retries with whole-row splits
+    # (GemmFullRowSplits), which both GEMMs share.
+    M, N1, N2, K = 64, 64, 32, 64
+
+    @T.prim_func
+    def row_sums(
+        A: T.Tensor((M, K), T.float16),
+        B1: T.Tensor((K, N1), T.float16),
+        B2: T.Tensor((K, N2), T.float16),
+        Out: T.Tensor((M,), T.float32),
+    ):
+        with T.Kernel(1, threads=128):
+            A_s = T.alloc_shared((M, K), T.float16)
+            B1_s = T.alloc_shared((K, N1), T.float16)
+            B2_s = T.alloc_shared((K, N2), T.float16)
+            C1 = T.alloc_fragment((M, N1), T.float32)
+            C2 = T.alloc_fragment((M, N2), T.float32)
+            s1 = T.alloc_fragment((M,), T.float32)
+            s2 = T.alloc_fragment((M,), T.float32)
+            T.copy(A, A_s)
+            T.copy(B1, B1_s)
+            T.copy(B2, B2_s)
+            T.gemm(A_s, B1_s, C1, clear_accum=True)
+            T.gemm(A_s, B2_s, C2, clear_accum=True)
+            T.reduce_sum(C1, s1, dim=1)
+            T.reduce_sum(C2, s2, dim=1)
+            for i in T.Parallel(M):
+                Out[i] = s1[i] + s2[i]
+
+    kernel = tilelang.compile(row_sums, target="xpu")
+    a = torch.randn(M, K, dtype=torch.float16, device="xpu")
+    b1 = torch.randn(K, N1, dtype=torch.float16, device="xpu")
+    b2 = torch.randn(K, N2, dtype=torch.float16, device="xpu")
+    out = torch.empty(M, dtype=torch.float32, device="xpu")
+    kernel(a, b1, b2, out)
+    ref = (a.float() @ b1.float()).sum(1) + (a.float() @ b2.float()).sum(1)
+    torch.testing.assert_close(out, ref, rtol=1e-3, atol=1e-2)
+    assert "xpu_full_row_split" not in str(row_sums)
+
+
 if __name__ == "__main__":
     tilelang.testing.main()

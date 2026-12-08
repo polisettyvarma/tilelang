@@ -9,6 +9,7 @@ multi-buffering, with each next-stage copy staged through registers
 from __future__ import annotations
 
 from tvm import IRModule, s_tir, tirx
+from tvm.error import InternalError
 from tvm.target import Target
 
 import tilelang
@@ -22,6 +23,27 @@ from tilelang.backend.pass_pipeline.pipeline_utils import (
     should_enable_race_check,
     should_force_let_inline,
 )
+
+
+def _infer_layouts(mod: IRModule) -> IRModule:
+    """LayoutInference, retried once with whole-row GEMM splits.
+
+    Square-policy GEMMs with the same M but different N can spread their rows
+    over the sub-groups differently (64x64 and 64x32 on 8 sub-groups), and a
+    loop reading fragments derived from both then has no layout. Only those
+    kernels are retried with GemmFullRowSplits, which makes such GEMMs agree;
+    every other kernel keeps the splits it infers with.
+    """
+    try:
+        return tilelang.transform.LayoutInference()(mod)
+    except InternalError as err:
+        if "no available layout found" not in str(err):
+            raise
+        retried = tilelang.xpu.transform.GemmFullRowSplits()(mod)
+        try:
+            return tilelang.transform.LayoutInference()(retried)
+        except InternalError:
+            raise err from None
 
 
 def XPUPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
@@ -78,7 +100,7 @@ def XPUPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     # pipelining, so the other buffers' sizes include their stages.
     mod = tilelang.xpu.transform.DirectOutputCopies()(mod)
 
-    mod = tilelang.transform.LayoutInference()(mod)
+    mod = _infer_layouts(mod)
     mod = tilelang.transform.ReducerPlanAndMaterialize()(mod)
     LayoutVisual(mod)
     # Sum the global tiles each loop's GEMMs stream, for the software
