@@ -170,6 +170,11 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
   arithmetic; a cast to int4 or uint4 wraps the value to 4 bits. A store of
   one element is atomic on its nibble, so threads may store the two halves
   of a byte at once.
+- **Random numbers.** `T.rng_init`, `T.rng_rand` and `T.rng_rand_float`
+  run curand's Philox4x32-10 generator (the default), so a kernel draws the
+  same sequence as on CUDA: integers and uniform floats bit for bit,
+  normals to a few ulps. The MRG32k3a and XORWOW generators are not
+  available.
 - **NaN in max and min.** As on CUDA, `T.max`, `T.min` and the max / min
   reductions ignore NaN, as `fmax` does. A reduction over only NaNs gives
   its identity (-inf for max, +inf for min). `T.reduce_max`, `T.reduce_min`

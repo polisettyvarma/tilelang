@@ -535,6 +535,9 @@ void CodeGenTileLangXPU::EmitPreamble_(std::ostream &os) const {
   os << "#include <tl_templates/xpu/block_io.h>\n";
   os << "#include <tl_templates/xpu/threadblock_swizzle.h>\n";
   os << "#include <tl_templates/xpu/debug.h>\n";
+  if (any_rng_) {
+    os << "#include <tl_templates/xpu/random.h>\n";
+  }
   os << "\n";
 }
 
@@ -632,6 +635,25 @@ void CodeGenTileLangXPU::AddFunction(const GlobalVar &gvar, const PrimFunc &f) {
     stream << "tl::named_barrier_t " << var << " = tl::make_named_barrier<"
            << threads << ">();\n";
   }
+  // One generator state per T.rng_init, at kernel scope (as on CUDA).
+  rng_state_vars_.clear();
+  rng_state_.clear();
+  tirx::PostOrderVisit(f->body, [this](const ffi::ObjectRef &n) {
+    const auto *call = n.as<CallNode>();
+    if (call == nullptr || !call->op.same_as(tl::rng_init())) {
+      return;
+    }
+    const std::string generator = Downcast<StringImm>(call->args[3])->value;
+    TVM_FFI_CHECK(generator == "curandStatePhilox4_32_10_t", ValueError)
+        << "The XPU backend implements T.rng_init's Philox4x32-10 generator "
+           "(curandStatePhilox4_32_10_t, the default) only, got "
+        << generator << ".";
+    any_rng_ = true;
+    std::string var = name_supply_->FreshName("__tl_rng_state");
+    PrintIndent();
+    stream << "tl::philox_state " << var << ";\n";
+    rng_state_vars_.emplace(call, std::move(var));
+  });
   PreFunctionBody(f);
   PrintStmt(f->body);
   EndScope(func_scope);
@@ -972,9 +994,51 @@ void CodeGenTileLangXPU::VisitExpr_(const RampNode *op, std::ostream &os) {
   }
 }
 
+std::string CodeGenTileLangXPU::RngDraw(const CallNode *call, int lanes) const {
+  TVM_FFI_CHECK(!rng_state_.empty(), ValueError)
+      << "T.rng_rand and T.rng_rand_float need a T.rng_init before them";
+  std::string fn;
+  if (call->op.same_as(tl::rng_rand())) {
+    fn = lanes == 1 ? "rng_rand" : (lanes == 4 ? "rng_rand4" : "");
+  } else {
+    const std::string dist = Downcast<StringImm>(call->args[0])->value;
+    const bool f64 = call->dtype.bits() == 64;
+    if (lanes == 1) {
+      fn = "rng_" + dist + (f64 ? "_double" : "");
+    } else if (!f64 && lanes == 4) {
+      fn = "rng_" + dist + "4";
+    } else if (!f64 && lanes == 2 && dist == "normal") {
+      fn = "rng_normal2";
+    } else if (f64 && lanes == 2) {
+      fn = "rng_" + dist + "2_double";
+    }
+  }
+  return fn.empty() ? "" : "tl::" + fn + "(" + rng_state_ + ")";
+}
+
 void CodeGenTileLangXPU::VisitExpr_(const BroadcastNode *op,
                                     std::ostream &os) { // NOLINT(*)
   int lanes = static_cast<int>(Downcast<IntImm>(op->lanes)->value);
+  // A vectorized loop broadcasts a random draw: every lane draws its own
+  // value, through curand's vector form for the lane count where it has one
+  // (as the CUDA backend does) and one draw per lane, in order, otherwise.
+  if (const auto *call = op->value.as<CallNode>()) {
+    if (call->op.same_as(tl::rng_rand()) ||
+        call->op.same_as(tl::rng_rand_float())) {
+      const std::string vector_draw = RngDraw(call, lanes);
+      if (!vector_draw.empty()) {
+        os << "__builtin_bit_cast(";
+        PrintType(op->dtype, os);
+        os << ", " << vector_draw << ")";
+        return;
+      }
+      const std::string draw = RngDraw(call, 1);
+      for (int i = 0; i < lanes; ++i) {
+        PrintVecElemLoadExpr(op->dtype, i, draw, os);
+      }
+      return;
+    }
+  }
   std::string value = PrintExpr(op->value);
   if (IsNativeVector(op->dtype)) {
     os << "((";
@@ -1270,6 +1334,23 @@ void CodeGenTileLangXPU::VisitExpr_(const CallNode *op, std::ostream &os) {
     stream << ");\n";
   };
 
+  if (op->op.same_as(tl::rng_init())) {
+    auto it = rng_state_vars_.find(op);
+    TVM_FFI_ICHECK(it != rng_state_vars_.end())
+        << "tl.rng_init was not seen by the AddFunction pre-scan";
+    rng_state_ = it->second;
+    std::string seed = PrintExpr(op->args[0]);
+    std::string seq = PrintExpr(op->args[1]);
+    std::string off = PrintExpr(op->args[2]);
+    PrintIndent();
+    stream << "tl::rng_init(" << rng_state_ << ", " << seed << ", " << seq
+           << ", " << off << ");\n";
+    return;
+  }
+  if (op->op.same_as(tl::rng_rand()) || op->op.same_as(tl::rng_rand_float())) {
+    os << RngDraw(op, 1);
+    return;
+  }
   if (op->op.same_as(builtin::reinterpret()) && op->args.size() == 1U) {
     TVM_FFI_ICHECK_EQ(op->dtype.lanes() * op->dtype.bits(),
                       op->args[0].dtype().lanes() * op->args[0].dtype().bits())

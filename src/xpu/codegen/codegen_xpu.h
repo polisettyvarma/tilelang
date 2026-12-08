@@ -15,6 +15,7 @@
 
 #include <map>
 #include <string>
+#include <unordered_map>
 
 #include "backend/common/codegen/codegen_c_base.h"
 
@@ -121,6 +122,19 @@ private:
   // holding its linear work-group id.
   bool y_first_{false};
   std::string linear_group_;
+  // The tl::philox_state variable of each tl.rng_init call of the kernel
+  // being emitted, declared at kernel scope so that it outlives the blocks
+  // passes split around barriers; the state the latest tl.rng_init set up,
+  // which T.rng_rand and T.rng_rand_float draw from; and whether some
+  // kernel of the module draws random numbers (the preamble then includes
+  // tl_templates/xpu/random.h).
+  std::unordered_map<const CallNode *, std::string> rng_state_vars_;
+  std::string rng_state_;
+  bool any_rng_{false};
+  /*! \brief The tl::rng_* call drawing one value of \p call (tl.rng_rand
+   *  or tl.rng_rand_float), or, with \p lanes > 1, the vector form curand
+   *  uses for that many lanes ("" if it has none). */
+  std::string RngDraw(const CallNode *call, int lanes) const;
   // blockIdx.x and blockIdx.y of the kernel being emitted, for T.use_swizzle.
   ffi::Optional<Var> block_idx_vars_[2];
 };

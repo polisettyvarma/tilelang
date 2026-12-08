@@ -767,6 +767,91 @@ def test_xpu_int4_codegen():
     assert "tl::slm_word<0>[256]" in src  # 64 x 128 int4 = 4 KB
 
 
+def _philox4x32_10(ctr, key):
+    """Philox4x32-10 of four 32-bit counter words and two key words."""
+    mask = 0xFFFFFFFF
+    k0, k1 = key
+    for _ in range(10):
+        p0, p1 = 0xD2511F53 * ctr[0], 0xCD9E8D57 * ctr[2]
+        ctr = [((p1 >> 32) ^ ctr[1] ^ k0) & mask, p1 & mask, ((p0 >> 32) ^ ctr[3] ^ k1) & mask, p0 & mask]
+        k0, k1 = (k0 + 0x9E3779B9) & mask, (k1 + 0xBB67AE85) & mask
+    return ctr
+
+
+def _curand_philox_words(seed, seq, off, count):
+    """The first ``count`` curand(&state) values after
+    curand_init(seed, seq, off, &state) with curandStatePhilox4_32_10_t."""
+    key = (seed & 0xFFFFFFFF, seed >> 32)
+    block, pos = (seq << 64) + off // 4, off % 4
+    words = []
+    while len(words) < count:
+        out = _philox4x32_10([(block >> (32 * i)) & 0xFFFFFFFF for i in range(4)], key)
+        words += out[pos:]
+        block, pos = block + 1, 0
+    return words[:count]
+
+
+def _rng_kernel(M, per, seed, generator="curandStatePhilox4_32_10_t"):
+    @T.prim_func
+    def main(A: T.Tensor((M,), "uint32"), B: T.Tensor((M,), "float32"), C: T.Tensor((M,), "float32")):
+        with T.Kernel(M // per, threads=1) as bx:
+            T.rng_init(seed, 0, bx * per, generator=generator)
+            for j in T.Parallel(per):
+                A[bx * per + j] = T.rng_rand()
+            for j in T.Parallel(per):
+                B[bx * per + j] = T.rng_rand_float()
+            for j in T.Parallel(per):
+                C[bx * per + j] = T.rng_rand_float(dist="normal")
+
+    return main
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_rng_matches_curand_philox():
+    """T.rng_init / T.rng_rand / T.rng_rand_float run curand's Philox4x32-10:
+    integers and uniform floats match it bit for bit, normals (Box-Muller on
+    the same words) to a few ulps. Seed 0 gives Random123's known answer."""
+    M, per, seed = 512, 128, 123
+    kernel = tilelang.compile(_rng_kernel(M, per, seed), target="xpu")
+    src = kernel.get_kernel_source()
+    # Vectorized draws use curand's vector forms, as on CUDA.
+    assert "tl::philox_state" in src and "tl::rng_rand4(" in src and "tl::rng_normal4(" in src
+    a = torch.empty(M, dtype=torch.uint32, device="xpu")
+    b = torch.empty(M, dtype=torch.float32, device="xpu")
+    c = torch.empty(M, dtype=torch.float32, device="xpu")
+    kernel(a, b, c)
+    words, uniform, normal = [], [], []
+    for blk in range(M // per):
+        w = _curand_philox_words(seed, 0, blk * per, 3 * per)
+        words += w[:per]
+        uniform += w[per : 2 * per]
+        # curand_normal4: Box-Muller pairs from each block of four words.
+        for x, y in zip(w[2 * per :: 2], w[2 * per + 1 :: 2]):
+            u = torch.tensor(x, dtype=torch.float64) * 2.3283064365386963e-10 + 2.3283064365386963e-10 / 2
+            v = torch.tensor(y, dtype=torch.float64) * (2.3283064365386963e-10 * 6.283185307179586)
+            normal += [(torch.sqrt(-2 * torch.log(u)) * f(v)).item() for f in (torch.sin, torch.cos)]
+    assert a.cpu().to(torch.int64).tolist() == words
+    expected = torch.tensor(uniform, dtype=torch.float32) * 2.3283064e-10 + 2.3283064e-10 / 2
+    assert torch.equal(b.cpu(), expected)
+    torch.testing.assert_close(c.cpu().double(), torch.tensor(normal, dtype=torch.float64), rtol=1e-5, atol=1e-5)
+
+    @T.prim_func
+    def first_block(A: T.Tensor((4,), "uint32")):
+        with T.Kernel(1, threads=1):
+            T.rng_init(0, 0, 0)
+            for j in T.serial(4):
+                A[j] = T.rng_rand()
+
+    out = torch.empty(4, dtype=torch.uint32, device="xpu")
+    tilelang.compile(first_block, target="xpu")(out)
+    assert out.cpu().to(torch.int64).tolist() == [0x6627E8D5, 0xE169C58D, 0xBC57AC4C, 0x9B00DBD8]
+
+
+def test_xpu_rng_other_generators_are_rejected():
+    with pytest.raises(Exception, match="Philox4x32-10"):
+        _lower_source(_rng_kernel(256, 128, 1, generator="curandStateXORWOW_t"))
+
+
 def _gemm_global(M, N, K, BM, BN, BK, dtype, accum, threads=128, trans_A=False, trans_B=False):
     """T.gemm straight on global tensor regions, without staging copies."""
     a_shape = (K, M) if trans_A else (M, K)

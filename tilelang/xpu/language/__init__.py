@@ -9,6 +9,8 @@ from .kernel import *  # noqa: F401,F403
 from .kernel import __all__ as _KERNEL_ALL
 from .reduce_op import *  # noqa: F401,F403
 from .reduce_op import __all__ as _REDUCE_ALL
+from .random import *  # noqa: F401,F403
+from .random import __all__ as _RANDOM_ALL
 
 # XPU owns its debug surface: device_assert lowers to the SYCL device assert.
 from ..debug import device_assert  # noqa: F401
@@ -70,6 +72,6 @@ _BUILTIN_ALL = (
 )
 
 __tilelang_dialect__ = "xpu"
-__all__ = tuple(dict.fromkeys((*_COMMON_ALL, *_KERNEL_ALL, *_REDUCE_ALL, *_BUILTIN_ALL, "device_assert")))
+__all__ = tuple(dict.fromkeys((*_COMMON_ALL, *_KERNEL_ALL, *_REDUCE_ALL, *_RANDOM_ALL, *_BUILTIN_ALL, "device_assert")))
 
-del _COMMON_ALL, _KERNEL_ALL, _REDUCE_ALL, _BUILTIN_ALL
+del _COMMON_ALL, _KERNEL_ALL, _REDUCE_ALL, _RANDOM_ALL, _BUILTIN_ALL
