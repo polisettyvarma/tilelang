@@ -945,6 +945,63 @@ def test_xpu_fp8_codegen():
         _lower_source(rs)
 
 
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("trans_A,trans_B", [(False, False), (False, True), (True, False), (True, True)])
+@pytest.mark.parametrize("dtype", ["float8_e4m3fn", "float8_e5m2"])
+def test_xpu_fp8_gemm(dtype, trans_A, trans_B):
+    """fp8 T.gemm with an fp32 accumulator runs on fp16 DPAS, from shared
+    memory (_gemm) and straight from global memory (_gemm_global)."""
+    M = N = K = 256
+    tdt = getattr(torch, dtype)
+    a = (torch.randn(M, K) * 4).to(tdt)
+    b = (torch.randn(K, N) * 4).to(tdt)
+    ref = a.float() @ b.float()
+    a_in = (a.T.contiguous() if trans_A else a).to("xpu")
+    b_in = (b.T.contiguous() if trans_B else b).to("xpu")
+    for func in (
+        _gemm(M, N, K, 128, 128, 64, dtype, trans_A=trans_A, trans_B=trans_B),
+        _gemm_global(M, N, K, 128, 128, 64, dtype, T.float32, trans_A=trans_A, trans_B=trans_B),
+    ):
+        kernel = tilelang.compile(func, target="xpu")
+        assert "tl::fp8_a_to_half<" in kernel.get_kernel_source()
+        c = torch.empty(M, N, device="xpu")
+        kernel(a_in, b_in, c)
+        torch.testing.assert_close(c.cpu(), ref, rtol=1e-5, atol=1e-3)
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("dtype", ["float8_e4m3fn", "float8_e5m2"])
+def test_xpu_fp8_gemm_operand_values(dtype):
+    """Every fp8 code, NaN and subnormals included, reaches the DPAS as its
+    value, through the A and the B conversion: one nonzero per row of A (or
+    column of B) against ones."""
+    tdt = getattr(torch, dtype)
+    codes = torch.arange(256, dtype=torch.int32).to(torch.uint8).view(tdt)
+    values = codes.float()
+    a = torch.zeros(256, 32, dtype=tdt)
+    a[torch.arange(256), torch.arange(256) % 32] = codes
+    c = torch.empty(256, 16, device="xpu")
+    tilelang.compile(_gemm(256, 16, 32, 256, 16, 32, dtype), target="xpu")(a.to("xpu"), torch.ones(32, 16).to(tdt).to("xpu"), c)
+    torch.testing.assert_close(c.cpu(), values[:, None].expand(256, 16), rtol=0, atol=0, equal_nan=True)
+    b = torch.zeros(32, 256, dtype=tdt)
+    b[torch.arange(256) % 32, torch.arange(256)] = codes
+    c = torch.empty(16, 256, device="xpu")
+    tilelang.compile(_gemm(16, 256, 32, 16, 256, 32, dtype), target="xpu")(torch.ones(16, 32).to(tdt).to("xpu"), b.to("xpu"), c)
+    torch.testing.assert_close(c.cpu(), values[None, :].expand(16, 256), rtol=0, atol=0, equal_nan=True)
+
+
+def test_xpu_fp8_gemm_codegen():
+    """fp8 tiles are staged as int8 is and converted once per tile to fp16
+    operands; fp8 with other accumulators, or in registers, keeps FMA."""
+    src = _lower_source(_gemm(256, 256, 256, 128, 128, 64, "float8_e5m2"))
+    assert "tl::fp8_a_to_half<false>(" in src and "tl::fp8_b_to_half<false>(" in src
+    assert "tl::dpas_m8n16k16(" in src and "block_load_2d_vnni<1," in src
+    src = _lower_source(_gemm(256, 256, 256, 128, 128, 64, "float8_e4m3fn"))
+    assert "tl::fp8_a_to_half<true>(" in src
+    assert "tl::dpas_" not in _lower_source(_gemm(256, 256, 256, 128, 128, 64, "float8_e4m3fn", accum=T.float16))
+    assert "tl::dpas_" not in _lower_source(_gemm(256, 256, 256, 128, 128, 64, "float8_e4m3fn", a_regs=True))
+
+
 def _philox4x32_10(ctr, key):
     """Philox4x32-10 of four 32-bit counter words and two key words."""
     mask = 0xFFFFFFFF

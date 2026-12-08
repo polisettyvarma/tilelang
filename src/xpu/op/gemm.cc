@@ -46,15 +46,26 @@ int NumSubGroups(int block_size, Target target) {
 bool CanUseDpas(const GemmNode &op, int block_size, Target target) {
   // fp16/bf16 accumulate in fp32, or in the input type, with K = 16 per
   // instruction; int8 in int32 with K = 32; tfloat32 in fp32 with K = 8
-  // (tl::dpas_m8n16k16 / tl::dpas_m8n16k32 / tl::dpas_m8n16k8). Plain
+  // (tl::dpas_m8n16k16 / tl::dpas_m8n16k32 / tl::dpas_m8n16k8); fp8 in fp32
+  // with K = 32 (tl::dpas_m8n16k32_fp8). Plain
   // float32 operands keep FMA: tf32 drops 13 mantissa bits.
   const DataType in = op.a_->dtype;
   if (in != op.b_->dtype || op.kPack_ != 1) {
     return false;
   }
+  // fp8 (e4m3 or e5m2) runs as two fp16 DPAS per 32 K
+  // (tl::dpas_m8n16k32_fp8), with fp32 accumulation, staged like int8.
+  const bool fp8 =
+      in.is_float8_e4m3fn() || in.is_float8_e4m3() || in.is_float8_e5m2();
   int k_dim = 0;
-  if ((in == DataType::Float(16) || in == DataType::BFloat(16)) &&
-      (op.c_->dtype == DataType::Float(32) || op.c_->dtype == in)) {
+  if (fp8 && op.c_->dtype == DataType::Float(32)) {
+    k_dim = kDpasKInt8;
+    // Register fp8 operands would need their own fragment layout.
+    if (IsFragmentBuffer(op.a_) || IsFragmentBuffer(op.b_)) {
+      return false;
+    }
+  } else if ((in == DataType::Float(16) || in == DataType::BFloat(16)) &&
+             (op.c_->dtype == DataType::Float(32) || op.c_->dtype == in)) {
     k_dim = kDpasK;
   } else if (in == DataType::Int(8) && op.c_->dtype == DataType::Int(32)) {
     k_dim = kDpasKInt8;

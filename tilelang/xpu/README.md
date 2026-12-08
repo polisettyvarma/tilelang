@@ -151,7 +151,11 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
   inputs. Other dtypes use FMA, including plain `T.float32`. tfloat32
   operands are fp32 tensors: DPAS keeps their top 19 bits, truncating, as
   CUDA's tf32 MMA does with unrounded inputs (about 4x the FMA speed of
-  fp32, 45 of 49 TFLOPS peak on BMG). By default, a `T.copy` from global to shared memory that only
+  fp32, 45 of 49 TFLOPS peak on BMG). fp8 (`float8_e4m3fn`, `float8_e5m2`)
+  GEMMs with an fp32 accumulator run on fp16 DPAS: BMG has no fp8 DPAS, so
+  each tile is converted to fp16 after loading, exactly. e5m2 runs at fp16
+  speed; e4m3's conversion costs ALU time, at about a quarter of it. Both A
+  and B take the same fp8 type, as on CUDA. By default, a `T.copy` from global to shared memory that only
   feeds a `T.gemm` is removed and the GEMM reads the global tile with 2D
   block loads and prefetches (`tl.xpu_gemm_global_operands`). A
   `T.Pipelined` loop whose copies were all removed runs unpipelined: XPU has
@@ -203,7 +207,7 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
 - **`T.print`** uses the SYCL device printf. The output appears when the
   queue is synchronized, for example by
   `torch.xpu.current_stream().synchronize()`.
-- **Not supported:** fp8 GEMMs (yet), Hopper and Blackwell features (TMA, WGMMA,
+- **Not supported:** Hopper and Blackwell features (TMA, WGMMA,
   TCGEN05, `gemm_sp`, block-scaled GEMMs), host-mapped tensors, and the
   `cupti` and `cudagraph` profiler backends. Use `backend="event"` or
   `backend="wall"` with `do_bench`. nvcc-only compile flags passed in

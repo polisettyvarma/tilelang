@@ -62,7 +62,13 @@ class DpasIntrinEmitter:
         "int8": (("int32",), 32, "tl::dpas_m8n16k32"),
         # T.tfloat32, a TVM custom type.
         "custom[tfloat32]": (("float32",), 8, "tl::dpas_m8n16k8"),
+        # fp8 is staged like int8, 32 K per step, and converted to two fp16
+        # DPAS operands per tile (tl::fp8_a_to_half / tl::fp8_b_to_half).
+        "float8_e4m3fn": (("float32",), 32, "tl::dpas_m8n16k16"),
+        "float8_e4m3": (("float32",), 32, "tl::dpas_m8n16k16"),
+        "float8_e5m2": (("float32",), 32, "tl::dpas_m8n16k16"),
     }
+    FP8 = ("float8_e4m3fn", "float8_e4m3", "float8_e5m2")
 
     def __init__(
         self,
@@ -79,7 +85,7 @@ class DpasIntrinEmitter:
         thread_var: Var | None = None,
     ):
         assert str(a_dtype) in self.SUPPORTED and str(a_dtype) == str(b_dtype), (
-            f"DPAS needs fp16/bf16/int8/tfloat32 inputs, got {a_dtype}, {b_dtype}"
+            f"DPAS needs fp16/bf16/int8/tfloat32/fp8 inputs, got {a_dtype}, {b_dtype}"
         )
         accums, k_dim, intrin = self.SUPPORTED[str(a_dtype)]
         assert str(accum_dtype) in accums, f"DPAS with {a_dtype} inputs accumulates in {' or '.join(accums)}, got {accum_dtype}"
@@ -98,6 +104,12 @@ class DpasIntrinEmitter:
         self.chunk = chunk
         self.thread_var = thread_var
 
+        self.fp8 = str(a_dtype) in self.FP8
+        self.fp8_e4m3 = "true" if str(a_dtype) != "float8_e5m2" else "false"
+        # fp16 values per tile and lane of the converted fp8 operands: two
+        # fp16 DPAS operands of 8 (A) and 16 (B) values.
+        self.half_size_a = 2 * self.M_DIM
+        self.half_size_b = 2 * self.N_DIM
         self.intrin = intrin
         self.micro_size_k = k_dim
         # tf32 A tiles are 8 x 8: each lane holds one K of every other row.
@@ -113,7 +125,8 @@ class DpasIntrinEmitter:
         # staged packed, one int16 per two K values of A and one int32 per
         # four of B (the DPAS register form), so the 2D block loads land in
         # place; a byte array would make IGC shuffle every byte.
-        self.packed = str(a_dtype) == "int8"
+        # fp8 is loaded and staged exactly like int8.
+        self.packed = str(a_dtype) == "int8" or self.fp8
         self.stage_a_dtype = "int16" if self.packed else str(a_dtype)
         self.stage_b_dtype = "int32" if self.packed else str(b_dtype)
         self.stage_size_a = self.local_size_a // 2 if self.packed else self.local_size_a
@@ -269,9 +282,12 @@ class DpasIntrinEmitter:
 
     @staticmethod
     def _pack_bytes(values, dtype: str) -> PrimExpr:
-        """Little-endian pack of int8 `values` into one `dtype` word."""
+        """Little-endian pack of 8-bit `values` (int8 or fp8 codes) into one
+        `dtype` word."""
         word = None
         for t, v in enumerate(values):
+            if str(v.dtype) != "int8":
+                v = tirx.reinterpret("uint8", v)
             byte = tirx.Cast("uint32", v) & tirx.const(0xFF, "uint32")
             if t:
                 byte = byte << tirx.const(8 * t, "uint32")
@@ -774,6 +790,8 @@ class DpasIntrinEmitter:
         warp_rows, warp_cols, k_tiles = self.warp_rows, self.warp_cols, self.k_tiles
         group = warp_cols if n_tiles is None else n_tiles
         la, lb, lc = self.local_size_a, self.local_size_b, self.local_size_out
+        if self.fp8:
+            return self._dpas_fp8(A_buf, B_buf, C_local_buf, j_start, group, b_slot, a_offset_base)
         sa, sb = self.stage_size_a, self.stage_size_b
         a_is_fragment, b_is_fragment = is_fragment(A_buf), is_fragment(B_buf)
         intrin = self.intrin
@@ -802,6 +820,57 @@ class DpasIntrinEmitter:
                     )
 
         return _dpas(A_buf, B_buf, C_local_buf)
+
+    def fp8_to_half_a(self, A_local: Buffer, a_base: PrimExpr, A_half: Buffer, half_base: PrimExpr):
+        """Convert the staged fp8 A tiles (ldmatrix_a at ``a_base``) to fp16
+        DPAS operands in ``A_half`` from ``half_base`` on."""
+        warp_rows, sa, ha = self.warp_rows, self.stage_size_a, self.half_size_a
+        fn = f"tl::fp8_a_to_half<{self.fp8_e4m3}>"
+
+        @T.macro
+        def _convert(A_local, A_half):
+            for i in T.unroll(warp_rows):
+                T.call_extern("handle", fn, A_half.data, half_base + i * ha, A_local.data, a_base + i * sa)
+
+        return _convert(A_local, A_half)
+
+    def fp8_to_half_b(self, B_local: Buffer, slot: PrimExpr, n_tiles: int, B_half: Buffer):
+        """Convert staged fp8 B tiles ``slot .. slot + n_tiles`` to fp16 DPAS
+        operands in the same tile slots of ``B_half``."""
+        sb, hb = self.stage_size_b, self.half_size_b
+        fn = f"tl::fp8_b_to_half<{self.fp8_e4m3}>"
+
+        @T.macro
+        def _convert(B_local, B_half):
+            for j in T.unroll(n_tiles):
+                T.call_extern("handle", fn, B_half.data, (slot + j) * hb, B_local.data, (slot + j) * sb)
+
+        return _convert(B_local, B_half)
+
+    def _dpas_fp8(self, A_half, B_half, C_local_buf, j_start, group, b_slot, a_offset_base):
+        """dpas for fp8: two fp16 DPAS per tile pair on the converted
+        operands (fp8_to_half_a / fp8_to_half_b); ``a_offset_base`` is in
+        ``A_half`` elements."""
+        warp_rows, warp_cols, lc = self.warp_rows, self.warp_cols, self.local_size_out
+        ha, hb = self.half_size_a, self.half_size_b
+
+        @T.macro
+        def _dpas(A_half, B_half, C_local_buf):
+            for s in T.unroll(2):
+                for i in T.unroll(warp_rows):
+                    for j in T.unroll(group):
+                        T.call_extern(
+                            "handle",
+                            "tl::dpas_m8n16k16",
+                            C_local_buf.data,
+                            (i * warp_cols + j_start + j) * lc,
+                            A_half.data,
+                            a_offset_base + i * ha + s * (ha // 2),
+                            B_half.data,
+                            (b_slot + j) * hb + s * (hb // 2),
+                        )
+
+        return _dpas(A_half, B_half, C_local_buf)
 
     # Layouts ------------------------------------------------------------
 

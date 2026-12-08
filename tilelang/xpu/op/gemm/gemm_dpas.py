@@ -259,24 +259,47 @@ class GemmXPUDpas(GemmBase):
             return 1 if fallback else emitter.b_group_tiles(B_region, block_io=block_io)
 
         warp_cols = emitter.warp_cols
+        fp8 = emitter.fp8
+        # fp8 tiles are converted to fp16 DPAS operands once loaded, into
+        # these arrays (the same tile slots, two fp16 operands per tile).
+        a_half_size = emitter.warp_rows * emitter.half_size_a
+        b_half_size = emitter.warp_cols * emitter.half_size_b
+
+        @T.macro
+        def load_a(A_local, A_half, ki, half, block_io):
+            emitter.ldmatrix_a(A_local, A_region, ki, block_io=block_io, base_offset=half * a_size)
+            if fp8:
+                emitter.fp8_to_half_a(A_local, half * a_size, A_half, half * a_half_size)
+
+        @T.macro
+        def load_b(B_local, B_half, ki, j_start, group, block_io, slot):
+            emitter.ldmatrix_b(B_local, B_region, ki, j_start, group, block_io=block_io, slot=slot)
+            if fp8:
+                emitter.fp8_to_half_b(B_local, slot, group, B_half)
+
+        def a_base(half):
+            return half * (a_half_size if fp8 else a_size)
+
+        # The arrays DPAS reads. Not bound to a name inside a macro, which
+        # would rename the allocation in the generated code.
+        def mma(local, half_buf):
+            return half_buf if fp8 else local
 
         # Software pipelining: stage K step ki in half `half` of the staging
         # arrays, and multiply with it.
         @T.macro
-        def stage(A_local, B_local, ki, half, block_io, group):
-            emitter.ldmatrix_a(A_local, A_region, ki, block_io=block_io, base_offset=half * a_size)
+        def stage(A_local, B_local, A_half, B_half, ki, half, block_io, group):
+            load_a(A_local, A_half, ki, half, block_io)
             for g in T.unroll(warp_cols // group):
-                emitter.ldmatrix_b(B_local, B_region, ki, g * group, group, block_io=block_io, slot=half * warp_cols + g * group)
+                load_b(B_local, B_half, ki, g * group, group, block_io, half * warp_cols + g * group)
 
         @T.macro
-        def multiply(A_local, B_local, ki, half, group):
+        def multiply(A_mma, B_mma, ki, half, group):
             for g in T.unroll(warp_cols // group):
-                emitter.dpas(
-                    A_local, B_local, C_buf, ki, g * group, group, b_slot=half * warp_cols + g * group, a_offset_base=half * a_size
-                )
+                emitter.dpas(A_mma, B_mma, C_buf, ki, g * group, group, b_slot=half * warp_cols + g * group, a_offset_base=a_base(half))
 
         @T.macro
-        def k_steps_loop(A_local, B_local, block_io, fallback):
+        def k_steps_loop(A_local, B_local, A_half, B_half, block_io, fallback):
             group = b_group(block_io, fallback)
             # Block loads stage each group in its own slots, so a group's
             # loads need not wait for the previous group's DPAS to read the
@@ -286,27 +309,36 @@ class GemmXPUDpas(GemmBase):
 
             if pipelined and distinct:
                 # Unrolled, so each half is a constant register range.
-                stage(A_local, B_local, 0, 0, block_io, group)
+                stage(A_local, B_local, A_half, B_half, 0, 0, block_io, group)
                 for ki in T.unroll(k_steps):
                     if ki + 1 < k_steps:
-                        stage(A_local, B_local, ki + 1, (ki + 1) % 2, block_io, group)
-                    multiply(A_local, B_local, ki, ki % 2, group)
+                        stage(A_local, B_local, A_half, B_half, ki + 1, (ki + 1) % 2, block_io, group)
+                    multiply(mma(A_local, A_half), mma(B_local, B_half), ki, ki % 2, group)
             else:
                 for ki in k_loop(k_steps):
                     if not a_in_regs:
-                        emitter.ldmatrix_a(A_local, A_region, ki, block_io=block_io)
+                        load_a(A_local, A_half, ki, 0, block_io)
                     for g in T.unroll(emitter.warp_cols // group):
                         slot = g * group if distinct else 0
                         if not b_in_regs:
-                            emitter.ldmatrix_b(B_local, B_region, ki, g * group, group, block_io=block_io, slot=slot)
+                            load_b(B_local, B_half, ki, g * group, group, block_io, slot)
                         emitter.dpas(
-                            A_buf if a_in_regs else A_local, B_buf if b_in_regs else B_local, C_buf, ki, g * group, group, b_slot=slot
+                            A_buf if a_in_regs else mma(A_local, A_half),
+                            B_buf if b_in_regs else mma(B_local, B_half),
+                            C_buf,
+                            ki,
+                            g * group,
+                            group,
+                            b_slot=slot,
                         )
 
         @T.prim_func
         def _gemm() -> None:
             A_local = T.alloc_local((stages * a_size,), a_dtype)
             B_local = T.alloc_local((stages * b_size,), b_dtype)
+            # Unused, and removed, unless the operands are fp8.
+            A_half = T.alloc_local((stages * a_half_size,), "float16")
+            B_half = T.alloc_local((stages * b_half_size,), "float16")
             if clear_accum:
                 T.clear(C_buf)
             if prefetch_distance > 0:
@@ -316,10 +348,10 @@ class GemmXPUDpas(GemmBase):
             # then waits for each load before its DPAS (fp16 4096^3: 77 vs
             # 84 TFLOPS).
             if aligned is None:
-                k_steps_loop(A_local, B_local, False, False)
+                k_steps_loop(A_local, B_local, A_half, B_half, False, False)
             elif aligned:
-                k_steps_loop(A_local, B_local, True, False)
+                k_steps_loop(A_local, B_local, A_half, B_half, True, False)
             else:
-                k_steps_loop(A_local, B_local, False, True)
+                k_steps_loop(A_local, B_local, A_half, B_half, False, True)
 
         return _Simplify(_gemm, inline_let=True)
