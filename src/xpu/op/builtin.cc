@@ -15,6 +15,7 @@ TVM_REGISTER_PASS_CONFIG_OPTION(kXPUDpasSoftwarePipeline, Bool);
 TVM_REGISTER_PASS_CONFIG_OPTION(kXPUGemmGlobalOperands, Bool);
 TVM_REGISTER_PASS_CONFIG_OPTION(kXPUGrfMode, ffi::String);
 TVM_REGISTER_PASS_CONFIG_OPTION(kXPULongestWorkGroupsFirst, Bool);
+TVM_REGISTER_PASS_CONFIG_OPTION(kXPUDefaultSwizzle, Bool);
 
 } // namespace tl
 } // namespace tvm

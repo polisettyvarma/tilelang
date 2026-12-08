@@ -945,6 +945,26 @@ def test_xpu_fp8_codegen():
         _lower_source(rs)
 
 
+def test_xpu_default_swizzle_for_large_gemms():
+    """GEMMs without T.use_swizzle whose B (streamed by blockIdx.x) is over
+    16 MB rasterize their work-groups in row panels of 4; smaller ones, fp8
+    ones, ones that choose an order, and tl.xpu_default_swizzle=False keep
+    theirs."""
+    raster = "tl::rasterization2DRow<4>(__tl_item)"
+    # B 4096 x 4096 fp16: 32 MB.
+    big = _gemm(4096, 4096, 4096, 256, 256, 32, T.float16, threads=512)
+    assert raster in _lower_source(big)
+    assert "rasterization2D" not in _lower_source(big, {"tl.xpu_default_swizzle": False})
+    # B 2048 x 2048: 8 MB; and 4096 x 2048 (N x K) bf16: 16 MB, not over.
+    assert "rasterization2D" not in _lower_source(_gemm(2048, 2048, 2048, 128, 128, 32, T.float16, threads=256))
+    assert "rasterization2D" not in _lower_source(_gemm(8192, 2048, 4096, 256, 256, 32, T.bfloat16, threads=512))
+    # Kernels streaming by one block index only (softmax) are left alone, and
+    # so are fp8 GEMMs, bound by their conversion.
+    assert "rasterization2D" not in _lower_source(_softmax())
+    assert "rasterization2D" not in _lower_source(_gemm(8192, 8192, 8192, 128, 128, 64, "float8_e5m2"))
+    assert raster in _lower_source(_gemm(8192, 8192, 8192, 128, 128, 64, T.int8, accum=T.int32))
+
+
 @tilelang.testing.requires_xpu
 @pytest.mark.parametrize("trans_A", [False, True])
 @pytest.mark.parametrize("dtype,tdtype", [(T.float16, torch.float16), (T.bfloat16, torch.bfloat16)])

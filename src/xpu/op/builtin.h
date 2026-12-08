@@ -33,6 +33,11 @@ static constexpr const char *kXPUDpasSoftwarePipeline =
 static constexpr const char *kXPULongestWorkGroupsFirst =
     "tl.xpu_longest_work_groups_first";
 
+// Rasterize GEMM-like kernels without T.use_swizzle in row panels of 4
+// work-groups when what they stream by blockIdx.x outgrows L2. On by
+// default. Read by src/xpu/codegen/codegen_xpu.cc (WorkGroupOrderAnalyzer).
+static constexpr const char *kXPUDefaultSwizzle = "tl.xpu_default_swizzle";
+
 // Registers per hardware thread: "auto", "128" or "256". Read when the
 // SPIR-V is built into a zebin (tilelang/contrib/ocloc.py: build_native).
 static constexpr const char *kXPUGrfMode = "tl.xpu_grf_mode";

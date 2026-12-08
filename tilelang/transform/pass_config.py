@@ -343,6 +343,19 @@ class PassConfigKey(str, Enum):
     2-9% faster. Default: True.
     """
 
+    TL_XPU_DEFAULT_SWIZZLE = "tl.xpu_default_swizzle"
+    """Rasterize large Intel XPU GEMMs in row panels when they set no swizzle.
+
+    A kernel without ``T.use_swizzle`` that streams one global tensor by
+    blockIdx.x and another by blockIdx.y (a GEMM's B and A) runs as with
+    ``T.use_swizzle(4)`` when the tensors streamed by blockIdx.x total more
+    than 16 MB, so that work-groups running together share B's tiles in L2.
+    Only the order of the independent work-groups changes. On BMG fp16, bf16
+    and int8 GEMMs of that size run 4-15% faster, and up to 80% with 128x128
+    tiles. fp8 GEMMs, bound by their conversion to fp16, are left alone.
+    Default: True.
+    """
+
     TL_CPU_PARALLEL = "tl.cpu_parallel"
     """Enable OpenMP parallelization of grid loops for CPU targets.
 

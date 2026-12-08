@@ -122,6 +122,10 @@ private:
   // holding its linear work-group id.
   bool y_first_{false};
   std::string linear_group_;
+  // The row-panel width the kernel being emitted rasterizes its
+  // work-groups with by default (0: none), and the tl::BlockIndex variable.
+  int default_swizzle_panel_{0};
+  std::string default_swizzle_block_;
   // The tl::philox_state variable of each tl.rng_init call of the kernel
   // being emitted, declared at kernel scope so that it outlives the blocks
   // passes split around barriers; the state the latest tl.rng_init set up,

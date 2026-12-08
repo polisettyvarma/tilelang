@@ -7,6 +7,7 @@
 
 #include <tvm/arith/analyzer.h>
 #include <tvm/ir/cast.h>
+#include <tvm/ir/transform.h>
 #include <tvm/runtime/logging.h>
 #include <tvm/tirx/builtin.h>
 #include <tvm/tirx/op.h>
@@ -27,6 +28,7 @@
 #include "cuda/op/builtin.h"
 #include "op/builtin.h"
 #include "support/check.h"
+#include "xpu/op/builtin.h"
 #include "xpu/target_utils.h"
 
 namespace tvm {
@@ -300,9 +302,51 @@ private:
 // (blockIdx.y) and a GEMM streams A by blockIdx.y and B by blockIdx.x, so
 // both keep x-first. Kernels with T.use_swizzle choose their own order, and
 // 1-D grids are left alone.
+//
+// A GEMM-like kernel, streaming some global by blockIdx.x and some by
+// blockIdx.y, gets T.use_swizzle(4)'s row panels by default
+// (DefaultSwizzlePanel) when what it streams by blockIdx.x (B) outgrows
+// L2: in row-major order, each row of work-groups reads all of B, and
+// work-groups four rows apart then share B's tiles in L2. Measured on a
+// B60 (fp16 / bf16, tiles 128x128 to 256x256): with B over 16 MB, 4-15%
+// faster (8192^3 A·B^T fp16 74.7 -> 85.3 TFLOPS at 256x256, 49 -> 78 at
+// 128x128; int8 117 -> 180 TOPS at 256x128); with B up to 16 MB, neutral
+// to 5% slower, so left alone. Panel 2, or column panels, lose on some
+// tiles. fp8 B is left alone too: its GEMMs are bound by the conversion to
+// fp16, and the swizzle moved e5m2 by -10% to +7% depending on the tile.
+// Buffer sizes come from the kernel's global decl_buffers; one of unknown
+// size keeps the default order.
 class WorkGroupOrderAnalyzer : public StmtExprVisitor {
 public:
   static bool PreferYFirst(const PrimFunc &f) {
+    const WorkGroupOrderAnalyzer analyzer = Analyze(f);
+    return !analyzer.swizzled_ && analyzer.grid_y_ != 1 &&
+           analyzer.streamed_x_ && !analyzer.streamed_y_;
+  }
+
+  // The row-panel width to rasterize work-groups with when the kernel does
+  // not choose an order itself, or 0 (see above).
+  static int DefaultSwizzlePanel(const PrimFunc &f) {
+    constexpr int kPanel = 4;
+    constexpr int64_t kMinStreamedBytes = int64_t{16} << 20;
+    const WorkGroupOrderAnalyzer analyzer = Analyze(f);
+    if (analyzer.swizzled_ || analyzer.grid_y_ == 1 || analyzer.grid_x_ == 1 ||
+        !analyzer.streamed_x_ || !analyzer.streamed_y_) {
+      return 0;
+    }
+    int64_t bytes = 0;
+    for (const VarNode *var : analyzer.streamed_x_vars_) {
+      auto it = analyzer.bytes_.find(var);
+      if (it == analyzer.bytes_.end() || analyzer.float8_.count(var)) {
+        return 0;
+      }
+      bytes += it->second;
+    }
+    return bytes > kMinStreamedBytes ? kPanel : 0;
+  }
+
+private:
+  static WorkGroupOrderAnalyzer Analyze(const PrimFunc &f) {
     WorkGroupOrderAnalyzer analyzer;
     for (const tirx::Var &param : f->params) {
       if (param.dtype().is_handle()) {
@@ -310,11 +354,27 @@ public:
       }
     }
     analyzer(f->body);
-    return !analyzer.swizzled_ && analyzer.grid_y_ != 1 &&
-           analyzer.streamed_x_ && !analyzer.streamed_y_;
+    return analyzer;
   }
 
-private:
+  void VisitStmt_(const DeclBufferNode *op) final {
+    const Buffer &buf = op->buffer;
+    if (globals_.count(buf->data.get())) {
+      int64_t elems = 1;
+      for (const PrimExpr &dim : buf->shape) {
+        const auto *imm = dim.as<IntImmNode>();
+        elems = imm != nullptr && elems >= 0 ? elems * imm->value : -1;
+      }
+      if (elems >= 0) {
+        bytes_[buf->data.get()] = elems * buf->dtype.bytes();
+      }
+      if (buf->dtype.is_float8()) {
+        float8_.insert(buf->data.get());
+      }
+    }
+    StmtExprVisitor::VisitStmt_(op);
+  }
+
   void VisitStmt_(const AttrStmtNode *op) final {
     if (op->attr_key == "threadblock_swizzle_pattern") {
       swizzled_ = true;
@@ -322,6 +382,8 @@ private:
       const IterVar iv = Downcast<IterVar>(op->node);
       if (iv->thread_tag == "blockIdx.x") {
         bx_ = iv->var.get();
+        const auto *extent = op->value.as<IntImmNode>();
+        grid_x_ = extent != nullptr ? extent->value : -1;
       } else if (iv->thread_tag == "blockIdx.y") {
         by_ = iv->var.get();
         const auto *extent = op->value.as<IntImmNode>();
@@ -347,15 +409,17 @@ private:
   void VisitExpr_(const CallNode *op) final {
     // A call naming a global buffer (a block load's base pointer, an
     // atomic's address) is one access over all of its arguments.
-    bool global = false;
+    const VarNode *global = nullptr;
     for (const PrimExpr &arg : op->args) {
       PostOrderVisit(arg, [&](const ffi::ObjectRef &node) {
         const auto *var = node.as<VarNode>();
-        global = global || (var != nullptr && globals_.count(var));
+        if (global == nullptr && var != nullptr && globals_.count(var)) {
+          global = var;
+        }
       });
     }
-    if (global) {
-      Record(ffi::GetRef<PrimExpr>(op));
+    if (global != nullptr) {
+      Record(ffi::GetRef<PrimExpr>(op), global);
       return;
     }
     StmtExprVisitor::VisitExpr_(op);
@@ -364,7 +428,7 @@ private:
   void VisitExpr_(const BufferLoadNode *op) final {
     if (globals_.count(op->buffer->data.get())) {
       for (const PrimExpr &index : op->indices) {
-        Record(index);
+        Record(index, op->buffer->data.get());
       }
     }
     StmtExprVisitor::VisitExpr_(op);
@@ -373,13 +437,14 @@ private:
   void VisitStmt_(const BufferStoreNode *op) final {
     if (globals_.count(op->buffer->data.get())) {
       for (const PrimExpr &index : op->indices) {
-        Record(index);
+        Record(index, op->buffer->data.get());
       }
     }
     StmtExprVisitor::VisitStmt_(op);
   }
 
-  void Record(const PrimExpr &address) {
+  // An access to the global `buffer` at `address`.
+  void Record(const PrimExpr &address, const VarNode *buffer) {
     if (loops_.empty()) {
       return;
     }
@@ -396,13 +461,22 @@ private:
     if (streamed) {
       streamed_x_ = streamed_x_ || uses_x;
       streamed_y_ = streamed_y_ || uses_y;
+      if (uses_x) {
+        streamed_x_vars_.insert(buffer);
+      }
     }
   }
 
   std::unordered_set<const VarNode *> globals_;
   std::unordered_set<const VarNode *> loops_;
+  // Bytes of each global of static size, and the globals streamed by
+  // blockIdx.x.
+  std::unordered_map<const VarNode *, int64_t> bytes_;
+  std::unordered_set<const VarNode *> float8_;
+  std::unordered_set<const VarNode *> streamed_x_vars_;
   const VarNode *bx_{nullptr};
   const VarNode *by_{nullptr};
+  int64_t grid_x_{1};
   int64_t grid_y_{1};
   bool swizzled_{false};
   bool streamed_x_{false};
@@ -607,6 +681,13 @@ void CodeGenTileLangXPU::AddFunction(const GlobalVar &gvar, const PrimFunc &f) {
   broadcast_subgroup_max_ =
       broadcast_subgroup_max_ || HasBarrierInLoop(f->body);
   y_first_ = WorkGroupOrderAnalyzer::PreferYFirst(f);
+  default_swizzle_panel_ =
+      tvm::transform::PassContext::Current()
+              ->GetConfig<Bool>(tl::kXPUDefaultSwizzle, Bool(true))
+              .value()
+          ? WorkGroupOrderAnalyzer::DefaultSwizzlePanel(f)
+          : 0;
+  default_swizzle_block_.clear();
   linear_group_.clear();
   block_idx_vars_[0] = block_idx_vars_[1] = std::nullopt;
   kernel_name_ = static_cast<std::string>(global_symbol.value());
@@ -698,6 +779,21 @@ void CodeGenTileLangXPU::BindThreadIndex(const IterVar &iv) {
   } else if (tag.compare(0, 9, "blockIdx.") == 0 && tag.size() == 10) {
     if (tag[9] == 'x' || tag[9] == 'y') {
       block_idx_vars_[tag[9] - 'x'] = iv->var;
+    }
+    if (default_swizzle_panel_ > 0 && (tag[9] == 'x' || tag[9] == 'y')) {
+      // Row panels, as T.use_swizzle(panel) emits them
+      // (WorkGroupOrderAnalyzer::DefaultSwizzlePanel).
+      if (default_swizzle_block_.empty()) {
+        default_swizzle_block_ = name_supply_->FreshName("__tl_block");
+        PrintIndent();
+        stream << "const tl::BlockIndex " << default_swizzle_block_
+               << " = tl::rasterization2DRow<" << default_swizzle_panel_
+               << ">(__tl_item);\n";
+      }
+      var_idmap_[iv->var.get()] =
+          CastFromTo(default_swizzle_block_ + (tag[9] == 'x' ? ".x" : ".y"),
+                     DataType::UInt(32), iv->var.dtype());
+      return;
     }
     if (y_first_ && (tag[9] == 'x' || tag[9] == 'y')) {
       // Work-groups are dispatched with dimension 2 varying fastest; number
