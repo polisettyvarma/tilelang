@@ -1951,13 +1951,11 @@ def test_xpu_pipelined_cumsum_keeps_shared_copy():
 @tilelang.testing.requires_xpu
 def test_xpu_kernel_without_tensor_arguments():
     # No XPU tensor means no torch.xpu stream: the runtime's own queue runs it.
-    import tilelang.language as TL  # T.device_assert comes from the default facade.
-
     @T.prim_func
     def main():
         with T.Kernel(1, threads=128):
             tid = T.get_thread_binding()
-            TL.device_assert(tid == tid)
+            T.device_assert(tid == tid)
 
     kernel = tilelang.compile(main, target="xpu")
     kernel()
@@ -2781,6 +2779,169 @@ def test_xpu_named_barrier_limit():
     tilelang.compile(_distinct_partial_syncs(31), target=xpu)
     with pytest.raises(ValueError, match="needs 32 named barriers, more than the 31 of a work-group"):
         tilelang.compile(_distinct_partial_syncs(32), target=xpu)
+
+
+def _kernel_asserts(limit):
+    @T.prim_func
+    def main(A: T.Tensor((128,), T.float32), B: T.Tensor((128,), T.float32)):
+        with T.Kernel(1, threads=128):
+            tid = T.get_thread_binding()
+            T.device_assert(tid < limit)
+            T.device_assert(A[tid] >= 0, "A must be nonnegative")
+            assert tid < limit, "tid out of range"
+            B[tid] = A[tid] + T.float32(1)
+
+    return main
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_kernel_asserts_hold():
+    # T.device_assert and a plain assert in the kernel body print debug.h's
+    # device checks; the host error call CodeGenC prints for an AssertStmt
+    # does not compile in a kernel.
+    kernel = tilelang.compile(_kernel_asserts(128), target="xpu", out_idx=[1])
+    source = kernel.get_kernel_source()
+    assert "device_assert_with_msg(" in source
+    assert "A must be nonnegative" in source
+    assert '"tid out of range"' in source
+    assert "TVMFFIErrorSetRaisedFromCStrParts" not in source
+    a = torch.arange(128, dtype=torch.float32, device="xpu")
+    torch.testing.assert_close(kernel(a), a + 1)
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_failing_kernel_assert_aborts(tmp_path):
+    # A failing device assert reports its message and work-item ids, and the
+    # SYCL runtime later aborts the process (after the synchronize here, at
+    # exit); run it in a child.
+    script = tmp_path / "fail.py"
+    script.write_text(
+        textwrap.dedent(
+            """
+            import torch, tilelang
+            from tilelang.xpu import language as T
+
+            @T.prim_func
+            def main(A: T.Tensor((128,), T.float32), B: T.Tensor((128,), T.float32)):
+                with T.Kernel(1, threads=128):
+                    tid = T.get_thread_binding()
+                    T.device_assert(A[tid] >= 0, "A must be nonnegative")
+                    B[tid] = A[tid]
+
+            kernel = tilelang.compile(main, target="xpu")
+            a = torch.arange(128, dtype=torch.float32, device="xpu") - 64
+            kernel(a, torch.empty_like(a))
+            torch.xpu.synchronize()
+            """
+        )
+    )
+    run = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=600)
+    assert run.returncode != 0, run.stdout[-2000:]
+    assert "A must be nonnegative" in run.stdout + run.stderr, (run.stdout + run.stderr)[-2000:]
+
+
+def _conditional_atomic():
+    @T.prim_func
+    def main(A: T.Tensor((128,), T.float32), B: T.Tensor((1,), T.float32)):
+        with T.Kernel(1, threads=128):
+            for i in T.Parallel(128):
+                T.atomic_add(B[0], T.if_then_else(A[i] > 0, A[i], -A[i]))
+
+    return main
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_atomic_of_conditional_value():
+    # if_then_else prints a temporary and an if; they must come before the
+    # atomic that adds the temporary.
+    kernel = tilelang.compile(_conditional_atomic(), target="xpu")
+    source = kernel.get_kernel_source()
+    assert source.index("condval =") < source.index("AtomicAdd(")
+    a = torch.randn(128, device="xpu")
+    b = torch.zeros(1, device="xpu")
+    kernel(a, b)
+    torch.testing.assert_close(b, a.abs().sum(dim=0, keepdim=True))
+
+
+def _vectorized_atomic(dtype):
+    @T.prim_func
+    def main(X: T.Tensor((64,), dtype), Out: T.Tensor((64,), dtype)):
+        with T.Kernel(1, threads=32):
+            T.atomic_add(Out[0:64], X[0:64])
+
+    return main
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("dtype", [T.float16, T.bfloat16])
+def test_xpu_vectorized_atomic_add_of_a_vector(dtype):
+    # A vectorized T.atomic_add passes AtomicAddx2 the value as a vector, not
+    # a pointer, as on CUDA.
+    kernel = tilelang.compile(_vectorized_atomic(dtype), target="xpu")
+    assert re.search(r"AtomicAddx2\(\(&\(Out\[.*\]\)\), \*\(", kernel.get_kernel_source())
+    tdtype = getattr(torch, str(dtype))
+    x = torch.randn(64, device="xpu").to(tdtype)
+    out = torch.ones(64, device="xpu", dtype=tdtype)
+    kernel(x, out)
+    torch.testing.assert_close(out, x + 1, atol=1e-2, rtol=1e-2)
+
+
+def _int8_iota():
+    @T.prim_func
+    def main(B: T.Tensor((64,), T.int8)):
+        with T.Kernel(1, threads=16):
+            for t in T.thread_binding(16, "threadIdx.x"):
+                for v in T.vectorized(4):
+                    B[t * 4 + v] = T.cast(t * 4 + v, T.int8)
+
+    return main
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_int8_ramp():
+    # A ramp of 8-bit integers casts each element: their arithmetic is int,
+    # which the char4{...} initializer may not narrow.
+    kernel = tilelang.compile(_int8_iota(), target="xpu")
+    assert "char4{((signed char)(" in kernel.get_kernel_source()
+    b = torch.zeros(64, dtype=torch.int8, device="xpu")
+    kernel(b)
+    assert torch.equal(b.cpu(), torch.arange(64, dtype=torch.int8))
+
+
+def _dp4a(n):
+    @T.prim_func
+    def main(A: T.Tensor((n, 4), T.int8), B: T.Tensor((n, 4), T.int8), C: T.Tensor((n,), T.int32)):
+        with T.Kernel(1, threads=n):
+            tid = T.get_thread_binding()
+            a = T.alloc_local((4,), T.int8)
+            b = T.alloc_local((4,), T.int8)
+            c = T.alloc_local((1,), T.int32)
+            for i in T.serial(4):
+                a[i] = A[tid, i]
+                b[i] = B[tid, i]
+            c[0] = C[tid]
+            T.dp4a(a[0], b[0], c[0])
+            C[tid] = c[0]
+
+    return main
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_dp4a():
+    # Signed 8-bit products, added to the accumulator with 32-bit wrap-around.
+    n = 64
+    kernel = tilelang.compile(_dp4a(n), target="xpu")
+    assert "DP4A(" in kernel.get_kernel_source()
+    a = torch.randint(-128, 128, (n, 4), dtype=torch.int8)
+    b = torch.randint(-128, 128, (n, 4), dtype=torch.int8)
+    c = torch.randint(-(2**31), 2**31 - 1, (n,), dtype=torch.int32)
+    c[:4] = 2**31 - 1
+    a[:4] = 127
+    b[:4] = 127
+    expected = ((c.long() + (a.long() * b.long()).sum(1) + 2**31) % 2**32 - 2**31).int()
+    out = c.to("xpu")
+    kernel(a.to("xpu"), b.to("xpu"), out)
+    assert torch.equal(out.cpu(), expected)
 
 
 if __name__ == "__main__":

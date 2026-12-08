@@ -491,3 +491,22 @@ template <typename T> TL_DEVICE bool All(const T *a, int n) {
 }
 
 } // namespace tl
+
+// T.dp4a: c += a[0] * b[0] + ... + a[3] * b[3], four signed 8-bit products
+// added to a 32-bit accumulator with wrap-around, as CUDA's __dp4a. Global, as
+// on CUDA and HIP: T.dp4a calls it unqualified.
+template <typename InDatatype, typename OutDatatype>
+TL_DEVICE void DP4A(const InDatatype *a, const InDatatype *b, OutDatatype *c) {
+  static_assert(sizeof(InDatatype) == 1,
+                "DP4A expects a pointer to packed int8 lanes");
+  static_assert(sizeof(OutDatatype) == sizeof(int),
+                "DP4A expects 4-byte accumulator/output type");
+  unsigned acc = static_cast<unsigned>(*c);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    acc +=
+        static_cast<unsigned>(static_cast<int>(static_cast<signed char>(a[i])) *
+                              static_cast<int>(static_cast<signed char>(b[i])));
+  }
+  *c = static_cast<OutDatatype>(acc);
+}

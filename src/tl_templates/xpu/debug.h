@@ -138,3 +138,35 @@ TL_DEVICE void debug_print_msg(const char *msg) {
   TL_XPU_PRINT("msg='%s' BlockIdx=(%d, %d, %d), ThreadIdx=(%d, %d, %d)\n", msg,
                TL_XPU_PRINT_IDS(it));
 }
+
+#ifdef __SYCL_DEVICE_ONLY__
+// SYCL's device assert, which IGC implements: it prints the message with the
+// work-item's ids, and the SYCL runtime then aborts the host process, as a
+// failed assert in SYCL device code does.
+extern "C" SYCL_EXTERNAL void
+__devicelib_assert_fail(const char *expr, const char *file, int32_t line,
+                        const char *func, uint64_t gid0, uint64_t gid1,
+                        uint64_t gid2, uint64_t lid0, uint64_t lid1,
+                        uint64_t lid2);
+#endif
+
+// Kernel-body asserts (T.device_assert, and assert statements in a kernel).
+// A failing work-item reports the message and its ids, x first; the process
+// then aborts. CUDA instead raises the error at the next synchronization;
+// SYCL defines no recoverable form. (__builtin_trap is no substitute: IGC
+// treats it as unreachable and removes the failing branch, message and all.)
+TL_DEVICE void device_assert_with_msg(bool cond, const char *msg) {
+  if (!cond) {
+#ifdef __SYCL_DEVICE_ONLY__
+    auto it = tl::debug::item();
+    __devicelib_assert_fail(msg, "TileLang kernel", 0, "", it.get_global_id(2),
+                            it.get_global_id(1), it.get_global_id(0),
+                            it.get_local_id(2), it.get_local_id(1),
+                            it.get_local_id(0));
+#endif
+  }
+}
+
+TL_DEVICE void device_assert(bool cond) {
+  device_assert_with_msg(cond, "(no message)");
+}

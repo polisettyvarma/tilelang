@@ -58,6 +58,7 @@ public:
   void VisitStmt_(const AttrStmtNode *op) final;
   void VisitStmt_(const ForNode *op) final;
   void VisitStmt_(const BufferStoreNode *op) final;
+  void VisitStmt_(const AssertStmtNode *op) final;
 
   using CodeGenC::PrintType;
 

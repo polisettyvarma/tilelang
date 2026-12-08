@@ -678,6 +678,12 @@ branches.
 - Builtins: `tl.xpu_dpas` → `__spirv_SubgroupMatrixMultiplyAccumulateINTEL`
   (or `joint_matrix` in a first cut); block I/O builtins → SPIR-V 2D block
   intrinsics; math via `intrin_rule_xpu.cc` (`sycl::` / `sycl::native::`).
+- Asserts: `T.device_assert` (the XPU dialect's, emitted on every host) and
+  a plain `assert` in a kernel body → `device_assert[_with_msg]` in
+  `debug.h`, i.e. `__devicelib_assert_fail`. A failing work-item prints the
+  message and its ids, and the SYCL runtime later aborts the process; CUDA
+  instead raises at the next synchronization. `__builtin_trap` is no
+  substitute: IGC removes the failing branch as unreachable.
 - Types: `half`, `bfloat16` (`sycl::ext::oneapi::bfloat16`), vectors via
   `sycl::vec` or plain arrays; fp8 deferred.
 - Reductions and shuffles: emit `sycl::reduce_over_group` /

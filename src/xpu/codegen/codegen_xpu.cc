@@ -806,9 +806,14 @@ void CodeGenTileLangXPU::VisitExpr_(const RampNode *op, std::ostream &os) {
   int lanes = static_cast<int>(Downcast<IntImm>(op->lanes)->value);
   std::string base = SSAGetID(PrintExpr(op->base), op->base.dtype());
   std::string stride = SSAGetID(PrintExpr(op->stride), op->stride.dtype());
+  // Each element is cast to the element type: the arithmetic of narrow
+  // integers is int, which a char4{...} initializer may not narrow.
+  std::ostringstream elem_type;
+  PrintType(op->dtype.element_of(), elem_type);
   for (int i = 0; i < lanes; ++i) {
     std::ostringstream elem;
-    elem << "(" << base << " + " << stride << " * " << i << ")";
+    elem << "((" << elem_type.str() << ")(" << base << " + " << stride << " * "
+         << i << "))";
     PrintVecElemLoadExpr(op->dtype, i, elem.str(), os);
   }
 }
@@ -1081,13 +1086,17 @@ void CodeGenTileLangXPU::VisitExpr_(const CallNode *op, std::ostream &os) {
     os << ")";
   };
   auto print_call_stmt = [&](const std::string &name, size_t begin = 0) {
+    // Print the arguments first: an argument may print statements of its own
+    // (CodeGenC's if_then_else declares a temporary and an if), which must
+    // come before the call.
+    std::vector<std::string> args;
+    for (size_t i = begin; i < op->args.size(); ++i) {
+      args.push_back(PrintExpr(op->args[i]));
+    }
     PrintIndent();
     stream << name << "(";
-    for (size_t i = begin; i < op->args.size(); ++i) {
-      if (i > begin) {
-        stream << ", ";
-      }
-      stream << PrintExpr(op->args[i]);
+    for (size_t i = 0; i < args.size(); ++i) {
+      stream << (i ? ", " : "") << args[i];
     }
     stream << ");\n";
   };
@@ -1166,6 +1175,10 @@ void CodeGenTileLangXPU::VisitExpr_(const CallNode *op, std::ostream &os) {
     print_call("tl::warp_reduce_bitand");
   } else if (op->op.same_as(tl::warp_reduce_bitor())) {
     print_call("tl::warp_reduce_bitor");
+  } else if (op->op.same_as(tl::device_assert())) {
+    print_call("device_assert");
+  } else if (op->op.same_as(tl::device_assert_with_msg())) {
+    print_call("device_assert_with_msg");
   } else if (op->op.same_as(tl::atomic_add_elem_op())) {
     print_call_stmt("AtomicAdd");
   } else if (op->op.same_as(tl::atomic_add_ret_elem_op())) {
@@ -1294,6 +1307,25 @@ void CodeGenTileLangXPU::VisitStmt_(const AllocBufferNode *op) {
     stream << ' ' << vid << '[' << opt_size.value() << "];\n";
   }
   RegisterHandleType(op->buffer->data.get(), dtype);
+}
+
+void CodeGenTileLangXPU::VisitStmt_(const AssertStmtNode *op) {
+  // An assert in a kernel body becomes the device check of debug.h. The
+  // inherited visitor prints the host error call TVMFFIErrorSetRaisedFromCStr
+  // Parts and `return -1`, which do not compile in a kernel. As CUDA.
+  std::string cond = PrintExpr(op->condition);
+  PrintIndent();
+  if (op->message_parts.empty()) {
+    stream << "device_assert(" << cond << ");\n";
+    return;
+  }
+  std::string message;
+  for (const auto &part : op->message_parts) {
+    message += part->value;
+  }
+  stream << "device_assert_with_msg(" << cond << ", ";
+  PrintEscapedCString(message, stream);
+  stream << ");\n";
 }
 
 void CodeGenTileLangXPU::VisitStmt_(const AttrStmtNode *op) {
