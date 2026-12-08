@@ -12,6 +12,7 @@
 #include <tvm/tirx/op.h>
 #include <tvm/tirx/stmt_functor.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <iomanip>
@@ -398,6 +399,56 @@ bool HasBarrierInLoop(const Stmt &body) {
 }
 
 /*!
+ * \brief The highest named barrier id \p body uses, or 0 if none.
+ *
+ * ThreadSync numbers the barriers of guarded thread sub-ranges from
+ * ReservedNamedBarriers::kFirstUsedBarrier, as tvm_storage_sync(scope, id,
+ * threads). A tl::AllReduce whose all_threads argument (its fifth) is
+ * nonzero uses barrier 1 (tl_templates/xpu/reduce.h).
+ */
+int MaxNamedBarrierId(const Stmt &body) {
+  int max_id = 0;
+  PostOrderVisit(body, [&max_id](const ffi::ObjectRef &node) {
+    const auto *call = node.as<CallNode>();
+    if (call == nullptr) {
+      return;
+    }
+    if (call->op.same_as(builtin::tvm_storage_sync()) &&
+        call->args.size() == 3) {
+      const auto *id = call->args[1].as<IntImmNode>();
+      TVM_FFI_ICHECK(id != nullptr) << "named barrier id must be constant";
+      max_id = std::max(max_id, static_cast<int>(id->value));
+    } else if (call->op.same_as(builtin::call_extern()) &&
+               !call->args.empty()) {
+      const auto *name = call->args[0].as<StringImmNode>();
+      if (name == nullptr) {
+        return;
+      }
+      const std::string value = name->value;
+      if (value.rfind("tl::AllReduce<", 0) != 0) {
+        return;
+      }
+      // tl::AllReduce<Reducer, threads, scale, thread_offset, all_threads,
+      // ...>::run
+      std::string args = value.substr(14, value.find('>') - 14);
+      std::vector<std::string> fields;
+      for (size_t pos = 0; pos != std::string::npos;) {
+        size_t next = args.find(',', pos);
+        fields.push_back(args.substr(pos, next - pos));
+        pos = next == std::string::npos ? next : next + 1;
+      }
+      if (fields.size() >= 5 && std::stoi(fields[4]) != 0) {
+        max_id = std::max(max_id, 1);
+      }
+    }
+  });
+  TVM_FFI_CHECK(max_id < 32, ValueError)
+      << "XPU kernel needs named barrier " << max_id
+      << ", but Xe2 has named barriers 1 to 31";
+  return max_id;
+}
+
+/*!
  * \brief Whether \p body allocates a shared.dyn buffer of symbolic size.
  *
  * Such a buffer is sized at launch, through a trailing work_group_memory
@@ -532,6 +583,10 @@ void CodeGenTileLangXPU::AddFunction(const GlobalVar &gvar, const PrimFunc &f) {
             "sycl::ext::oneapi::this_work_item::get_nd_item<3>();\n";
   PrintIndent();
   stream << "(void)__tl_item;\n";
+  if (int named_barriers = MaxNamedBarrierId(f->body)) {
+    PrintIndent();
+    stream << "tl::reserve_named_barriers<" << named_barriers << ">();\n";
+  }
   PreFunctionBody(f);
   PrintStmt(f->body);
   EndScope(func_scope);
@@ -586,6 +641,12 @@ void CodeGenTileLangXPU::PrintStorageSync(const CallNode *op) {
   if (sync == "warp") {
     PrintIndent();
     stream << "sycl::group_barrier(__tl_item.get_sub_group());\n";
+  } else if ((sync == "shared" || sync == "shared.dyn") &&
+             op->args.size() == 3) {
+    // ThreadSync's barrier over a guarded thread sub-range: (id, threads).
+    PrintIndent();
+    stream << "tl::named_barrier_sync<" << op->args[1] << ", " << op->args[2]
+           << (barrier_fences_global_ ? ", true" : "") << ">();\n";
   } else if (sync == "shared" || sync == "shared.dyn") {
     PrintIndent();
     if (barrier_fences_global_) {

@@ -5,6 +5,7 @@
 
 #include "backend/common/op/reduce.h"
 
+#include "xpu/op/reduce.h"
 #include "xpu/target_utils.h"
 
 #include <sstream>
@@ -24,6 +25,12 @@ struct Reduce : backend::ReduceLowerer<Reduce> {
     return reducing_threads > TargetXPUGetSubGroupSize(target);
   }
 
+  // Cross-sub-group steps use a named barrier over the participating range
+  // (see AllReduceBarrierThreads).
+  static bool UsesPartialBarrier(int reducing_threads, Target target) {
+    return reducing_threads > TargetXPUGetSubGroupSize(target);
+  }
+
   // tl::max_nan / tl::min_nan (tl_templates/xpu/common.h).
   static bool SupportsFp16Bf16NanReduce(Target) { return true; }
 
@@ -33,23 +40,26 @@ struct Reduce : backend::ReduceLowerer<Reduce> {
 
   static std::string MakeBatchAllReduce(std::string reducer,
                                         int reducing_threads, int scale,
-                                        PrimExpr thread_offset, PrimExpr,
-                                        int batch, int workspace_stride,
-                                        Target) {
+                                        PrimExpr thread_offset,
+                                        PrimExpr all_threads, int batch,
+                                        int workspace_stride, Target target) {
     std::stringstream ss;
     ss << "tl::AllReduce<" << reducer << ", " << reducing_threads << ", "
-       << scale << ", " << thread_offset << ", " << batch << ", "
-       << workspace_stride << ">::run_batch";
+       << scale << ", " << thread_offset << ", "
+       << AllReduceBarrierThreads(reducing_threads, all_threads, target) << ", "
+       << batch << ", " << workspace_stride << ">::run_batch";
     return ss.str();
   }
 
   static std::string MakeScalarAllReduce(std::string reducer,
                                          int reducing_threads, int scale,
-                                         PrimExpr thread_offset, PrimExpr,
-                                         Target) {
+                                         PrimExpr thread_offset,
+                                         PrimExpr all_threads, Target target) {
     std::stringstream ss;
     ss << "tl::AllReduce<" << reducer << ", " << reducing_threads << ", "
-       << scale << ", " << thread_offset << ">::run";
+       << scale << ", " << thread_offset << ", "
+       << AllReduceBarrierThreads(reducing_threads, all_threads, target)
+       << ">::run";
     return ss.str();
   }
 };

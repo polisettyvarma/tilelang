@@ -2639,5 +2639,56 @@ def test_xpu_max_min_nan_propagate_needs_16bit_output():
         tilelang.compile(_row_max_min(T.float32, 16, nan_propagate=True), target={"kind": "xpu", "arch": "bmg"})
 
 
+def _sub_range_reduce(op, width, thread_offset, batch, rows=4):
+    # Work-items thread_offset .. thread_offset + width - 1 own the rows; the
+    # others, below them, take no part, so the reduction runs under an if.
+    @T.prim_func
+    def main(A: T.Tensor((rows, width, 1), T.int32), Out: T.Tensor((rows, 1), T.int32)):
+        with T.Kernel(1, threads=max(32, width + thread_offset)):
+            src = T.alloc_fragment((rows, width, 1), T.int32)
+            dst = T.alloc_fragment((rows, 1), T.int32)
+            T.annotate_layout(
+                {
+                    src: T.Fragment(src.shape, forward_fn=lambda r, c, g: (thread_offset + c + g, r)),
+                    dst: T.Fragment(dst.shape, forward_fn=lambda r, g, rep: (thread_offset + rep + g, r), replicate=width),
+                }
+            )
+            T.copy(A, src)
+            getattr(T, "reduce_" + op)(src, dst, dim=1, batch=batch)
+            T.copy(dst, Out)
+
+    return main
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("op", ["sum", "max"])
+@pytest.mark.parametrize(
+    ("width", "thread_offset", "batch"),
+    [(64, 32, 1), (32, 16, 1), (64, 64, 1), (128, 32, 1), (64, 32, 2), (256, 256, 4), (64, 0, 1), (256, 0, 1)],
+)
+def test_xpu_reduce_thread_sub_range(op, width, thread_offset, batch):
+    # The steps across sub-groups synchronize with named barriers over the
+    # participating work-items, as CUDA's use bar.sync with a thread count. A
+    # work-group barrier under the if hung, or gave wrong sums every run.
+    kernel = tilelang.compile(_sub_range_reduce(op, width, thread_offset, batch), out_idx=-1, target="xpu")
+    source = kernel.get_kernel_source()
+    assert "tl::reserve_named_barriers<" in source
+    assert f"{thread_offset}, {width}" in source  # the AllReduce's range
+    if thread_offset and batch == 1:
+        # ThreadSync's barrier between the rows' reductions is under the if
+        # too, so it is a named barrier as well.
+        assert f"tl::named_barrier_sync<3, {width}>" in source
+    a = torch.randint(-1000, 1000, (4, width, 1), dtype=torch.int32, device="xpu")
+    expected = (a.sum(1) if op == "sum" else a.amax(1)).to(torch.int32)
+    for _ in range(5):
+        torch.testing.assert_close(kernel(a), expected, rtol=0, atol=0)
+
+
+def test_xpu_reduce_thread_sub_range_needs_whole_sub_groups():
+    # A named barrier counts sub-groups, so the range must start on one.
+    with pytest.raises(Exception, match="requires a warp-aligned participating thread range, got base 8"):
+        tilelang.compile(_sub_range_reduce("sum", 64, 8, 1), out_idx=-1, target={"kind": "xpu", "arch": "bmg"})
+
+
 if __name__ == "__main__":
     tilelang.testing.main()

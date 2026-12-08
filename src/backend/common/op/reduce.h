@@ -611,6 +611,15 @@ inline PrimExpr MakeUpdate(const ReduceOpNode &op, PrimExpr dst_val,
 } // namespace reduce
 
 template <typename Impl> struct ReduceLowerer {
+  // Whether an AllReduce over reducing_threads threads synchronizes only its
+  // participating thread range, resolved from the reduce layout, rather than
+  // the whole block. That takes a barrier over part of the block: the
+  // participating threads may be a sub-range guarded by an if, which the
+  // other threads never enter.
+  static bool UsesPartialBarrier(int reducing_threads, Target target) {
+    return reducing_threads > 32 && TargetSupportsNamedBarrier(target);
+  }
+
   static void CheckAllReduceWidth(int reducing_threads, int scale,
                                   const char *op_name, Target) {
     reduce::CheckAllReduceWidth(reducing_threads, scale, op_name);
@@ -1004,8 +1013,7 @@ template <typename Impl> struct ReduceLowerer {
           // threads that do not participate, so their untouched registers get
           // folded into the reduction.
           PrimExpr all_threads = lower_args.thread_bounds->extent;
-          if (reducing_threads > 32 &&
-              TargetSupportsNamedBarrier(lower_args.target)) {
+          if (Impl::UsesPartialBarrier(reducing_threads, lower_args.target)) {
             Range thread_range = reduce::ResolveAllReduceThreadRange(
                 red_layout, lower_args.thread_bounds, lower_args.target);
             thread_offset = thread_range->min;
@@ -1221,8 +1229,7 @@ template <typename Impl> struct ReduceLowerer {
                                   "tl.reduce", lower_args.target);
         auto thread_offset = lower_args.thread_bounds->min;
         PrimExpr all_threads = lower_args.thread_bounds->extent;
-        if (reducing_threads > 32 &&
-            TargetSupportsNamedBarrier(lower_args.target)) {
+        if (Impl::UsesPartialBarrier(reducing_threads, lower_args.target)) {
           Range thread_range = reduce::ResolveAllReduceThreadRange(
               red_layout, lower_args.thread_bounds, lower_args.target);
           thread_offset = thread_range->min;

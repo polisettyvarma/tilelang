@@ -94,10 +94,26 @@ template <class Reducer, typename T> TL_DEVICE T SubGroupReduce(T x) {
   }
 }
 
+// all_threads == 0: the work-group barrier; otherwise named barrier 1 (the
+// codegen reserves it) over that many work-items, as CUDA's AllReduce uses
+// bar.sync 1, all_threads.
+template <int all_threads> TL_DEVICE void reduce_barrier() {
+  if constexpr (all_threads == 0) {
+    syncthreads();
+  } else {
+    named_barrier_sync<1, all_threads>();
+  }
+}
+
 } // namespace detail
 
+// The reduction's work-items are thread_offset .. thread_offset +
+// all_threads - 1. Its steps across sub-groups synchronize with a named
+// barrier over them, so work-items outside the range need not reach it. The
+// lowering passes all_threads = 0, the work-group barrier, only to
+// reductions within a sub-group, which have no such steps.
 template <class Reducer, int threads, int scale, int thread_offset = 0,
-          int batch_size = 1, int workspace_stride = 0>
+          int all_threads = 0, int batch_size = 1, int workspace_stride = 0>
 struct AllReduce {
   static_assert(threads == 1024 || threads == 512 || threads == 256 ||
                 threads == 128 || threads == 64 || threads == 32 ||
@@ -112,9 +128,9 @@ struct AllReduce {
     constexpr int offset = threads / 2;
     if constexpr (offset >= TL_XPU_SUB_GROUP_SIZE) {
       const int tid = thread_linear_id() - thread_offset;
-      syncthreads();
+      detail::reduce_barrier<all_threads>();
       red_buf[tid] = x;
-      syncthreads();
+      detail::reduce_barrier<all_threads>();
       x = Reducer()(x, red_buf[tid ^ offset]);
     } else {
       x = Reducer()(x, tl::shfl_xor(x, offset));
@@ -122,8 +138,8 @@ struct AllReduce {
     if constexpr (offset == scale) {
       return x;
     } else {
-      return AllReduce<Reducer, offset, scale, thread_offset, batch_size,
-                       workspace_stride>::run(x, red_buf);
+      return AllReduce<Reducer, offset, scale, thread_offset, all_threads,
+                       batch_size, workspace_stride>::run(x, red_buf);
     }
   }
 
@@ -140,12 +156,12 @@ struct AllReduce {
     constexpr int offset = threads / 2;
     if constexpr (offset >= TL_XPU_SUB_GROUP_SIZE) {
       const int tid = thread_linear_id() - thread_offset;
-      syncthreads();
+      detail::reduce_barrier<all_threads>();
 #pragma unroll
       for (int i = 0; i < batch_size; i++) {
         red_buf[tid + i * workspace_stride] = x[i];
       }
-      syncthreads();
+      detail::reduce_barrier<all_threads>();
 #pragma unroll
       for (int i = 0; i < batch_size; i++) {
         x[i] = Reducer()(x[i], red_buf[(tid ^ offset) + i * workspace_stride]);
@@ -159,7 +175,7 @@ struct AllReduce {
     if constexpr (offset == scale) {
       return;
     } else {
-      AllReduce<Reducer, offset, scale, thread_offset, batch_size,
+      AllReduce<Reducer, offset, scale, thread_offset, all_threads, batch_size,
                 workspace_stride>::run_batch(x, red_buf);
     }
   }

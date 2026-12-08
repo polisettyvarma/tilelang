@@ -416,6 +416,53 @@ TL_DEVICE int syncthreads_or(int pred) {
 
 TL_DEVICE void syncthreads() { sycl::group_barrier(item().get_group()); }
 
+// Xe2 named barriers, the counterpart of CUDA's bar.sync id, threads: a
+// barrier over `threads` work-items that the other work-items need not reach,
+// as when the participants are a sub-range of the work-group guarded by an
+// if. A work-group barrier there is undefined behavior; on BMG it hangs or
+// lets the participants run ahead. The hardware counts sub-groups, so
+// `threads` is a whole number of them. The fences order this work-item's
+// shared local memory (and, with fence_global, global memory) accesses before
+// the signal. As in sycl-tla's cute/arch/xe_named_barrier.hpp.
+template <int id, int threads, bool fence_global = false>
+TL_DEVICE void named_barrier_sync() {
+  static_assert(id > 0 && id < 32, "Xe2 has named barriers 1 to 31");
+  static_assert(threads % TL_XPU_SUB_GROUP_SIZE == 0,
+                "a named barrier counts whole sub-groups");
+#ifdef __SYCL_DEVICE_ONLY__
+  uint8_t barrier = id;
+  uint8_t sub_groups = threads / TL_XPU_SUB_GROUP_SIZE;
+  if constexpr (fence_global) {
+    asm volatile("lsc_fence.ugm.none.group\n" ::: "memory");
+  }
+  asm volatile("lsc_fence.slm.none.group\n"
+               "nbarrier.signal %0(0,0)<0;1,0> %1(0,0)<0;1,0>\n"
+               "nbarrier.wait %0(0,0)<0;1,0>\n" ::"rw"(barrier),
+               "rw"(sub_groups)
+               : "memory");
+#endif
+}
+
+} // namespace tl
+
+#ifdef __SYCL_DEVICE_ONLY__
+// IGC's built-in that reserves one named barrier for the kernel. IGC adds up
+// the calls, so the codegen reserves the barriers once, at kernel entry.
+extern SYCL_EXTERNAL void named_barrier_init(int id);
+#endif
+
+namespace tl {
+
+// Reserve named barriers 1 .. count for this kernel.
+template <int count> TL_DEVICE void reserve_named_barriers() {
+#ifdef __SYCL_DEVICE_ONLY__
+  if constexpr (count > 1) {
+    reserve_named_barriers<count - 1>();
+  }
+  ::named_barrier_init(count);
+#endif
+}
+
 // T.any_of / T.all_of: whether any / every one of the n elements at a is
 // nonzero, read by each work-item on its own.
 template <typename T> TL_DEVICE bool Any(const T *a, int n) {
