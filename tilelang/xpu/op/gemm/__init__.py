@@ -22,6 +22,14 @@ GEMM_INST_XPU_FMA = "xpu.fma"
 class GemmXPUFMA(GemmFMA):
     """Scalar FMA GEMM on the XPU vector engines."""
 
+    def sum_dtype(self) -> str:
+        # fp16 and bf16 accumulators sum each T.gemm's K in fp32 and round
+        # once, as DPAS (and CUDA's MMA) do inside an instruction; rounding
+        # after every product loses about log2(K) bits.
+        if str(self.accum_dtype) in ("float16", "bfloat16"):
+            return "float32"
+        return self.accum_dtype
+
     def infer_layout(self, target, thread_nums: int):
         # The fallback deals fragment elements round-robin over the
         # work-items (_linear_fragment), which is only a layout when there are

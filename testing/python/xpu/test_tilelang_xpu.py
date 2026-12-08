@@ -946,6 +946,27 @@ def test_xpu_fp8_codegen():
 
 
 @tilelang.testing.requires_xpu
+@pytest.mark.parametrize("trans_A", [False, True])
+@pytest.mark.parametrize("dtype,tdtype", [(T.float16, torch.float16), (T.bfloat16, torch.bfloat16)])
+def test_xpu_fma_gemm_half_accumulator_sums_in_fp32(dtype, tdtype, trans_A):
+    """The FMA fallback (here: a transposed operand in registers, B^T or
+    A^T, with an fp16 / bf16 accumulator) sums each T.gemm's K in fp32 and
+    rounds once per call, as DPAS does. Rounding after every product had 5x
+    the mean error (fp16 0.078 against 0.014 for this 768-deep product, bf16
+    0.63 against 0.11) and put 13% of the fp16 outputs outside 1e-2."""
+    M, N, K = 128, 128, 768
+    func = _gemm(M, N, K, 64, 64, 32, dtype, trans_A=trans_A, trans_B=not trans_A, a_regs=trans_A, b_regs=not trans_A, accum=dtype)
+    assert "tl::dpas_" not in _lower_source(func)
+    kernel = tilelang.compile(func, target="xpu", out_idx=[2])
+    torch.manual_seed(0)
+    a = torch.randn(M, K, device="xpu", dtype=tdtype)
+    b = torch.randn(K, N, device="xpu", dtype=tdtype)
+    ref = a.float() @ b.float()
+    c = kernel(a.T.contiguous() if trans_A else a, b if trans_A else b.T.contiguous()).float()
+    assert (c - ref).abs().mean().item() < (0.03 if dtype == T.float16 else 0.25)
+
+
+@tilelang.testing.requires_xpu
 @pytest.mark.parametrize("trans_A,trans_B", [(False, False), (False, True), (True, False), (True, True)])
 @pytest.mark.parametrize("dtype", ["float8_e4m3fn", "float8_e5m2"])
 def test_xpu_fp8_gemm(dtype, trans_A, trans_B):

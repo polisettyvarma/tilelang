@@ -46,6 +46,11 @@ def _linear_fragment(local_buf, thread_nums: int) -> T.Fragment:
 class GemmFMA(GemmBase):
     """CUDA scalar FMA fallback for GEMM combinations without tensor-core MMA."""
 
+    def sum_dtype(self) -> str:
+        """The dtype each output element's K loop sums in before it is
+        stored to C: the accumulator's. Backends may sum wider."""
+        return self.accum_dtype
+
     def infer_layout(self, target: Target, thread_nums: int):
         """Assign the linear fragment layout to any fragment operand."""
         layouts = {}
@@ -114,7 +119,12 @@ class GemmFMA(GemmBase):
         clear_accum = self.clear_accum
         a_dtype = self.a_dtype
         b_dtype = self.b_dtype
-        accum_dtype = self.accum_dtype
+        c_dtype = self.accum_dtype
+        accum_dtype = self.sum_dtype()
+
+        def to_c(value):
+            return value if accum_dtype == c_dtype else T.cast(value, c_dtype)
+
         thread_nums = thread_bounds.extent
         thread_var = thread_var - thread_bounds.min
 
@@ -151,7 +161,7 @@ class GemmFMA(GemmBase):
                         b_i = j if trans_B else k
                         b_j = k if trans_B else j
                         accum[0] += T.cast(A_stage[a_i, a_j], accum_dtype) * T.cast(B_stage[b_i, b_j], accum_dtype)
-                    C_buf[tuple(C_other) + (c0 + i, c1 + j)] = accum[0]
+                    C_buf[tuple(C_other) + (c0 + i, c1 + j)] = to_c(accum[0])
 
         elif stage_A:
 
@@ -183,7 +193,7 @@ class GemmFMA(GemmBase):
                         accum[0] += T.cast(A_stage[a_i, a_j], accum_dtype) * T.cast(
                             B_buf[tuple(B_other) + (b0 + b_i, b1 + b_j)], accum_dtype
                         )
-                    C_buf[tuple(C_other) + (c0 + i, c1 + j)] = accum[0]
+                    C_buf[tuple(C_other) + (c0 + i, c1 + j)] = to_c(accum[0])
 
         elif stage_B:
 
@@ -215,7 +225,7 @@ class GemmFMA(GemmBase):
                         accum[0] += T.cast(A_buf[tuple(A_other) + (a0 + a_i, a1 + a_j)], accum_dtype) * T.cast(
                             B_stage[b_i, b_j], accum_dtype
                         )
-                    C_buf[tuple(C_other) + (c0 + i, c1 + j)] = accum[0]
+                    C_buf[tuple(C_other) + (c0 + i, c1 + j)] = to_c(accum[0])
 
         else:
 
@@ -239,6 +249,6 @@ class GemmFMA(GemmBase):
                         accum[0] += T.cast(A_buf[tuple(A_other) + (a0 + a_i, a1 + a_j)], accum_dtype) * T.cast(
                             B_buf[tuple(B_other) + (b0 + b_i, b1 + b_j)], accum_dtype
                         )
-                    C_buf[tuple(C_other) + (c0 + i, c1 + j)] = accum[0]
+                    C_buf[tuple(C_other) + (c0 + i, c1 + j)] = to_c(accum[0])
 
         return _Simplify(_gemm_fma, inline_let=True)
