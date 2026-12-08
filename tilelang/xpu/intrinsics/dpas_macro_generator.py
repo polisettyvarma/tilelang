@@ -252,9 +252,9 @@ class DpasIntrinEmitter:
         if not transposed:
             return "plain"
         esize = surface[0]
-        # int8 A^T would need bytes of two K rows per word; a transposed load
-        # of fp32 A^T gives each lane 8 rows of one K, not tf32's 4 rows.
-        if esize in (1, 4) and operand == "A":
+        # int8 A^T would need bytes of two K rows per word. (A tf32 A^T has
+        # its own transposed load, tl::block_load_2d_tf32_a_t.)
+        if esize == 1 and operand == "A":
             return None
         # Transposed loads address 32-bit words: the region must start on one
         # along the contiguous dimension (src/xpu/transform/ mirrors this).
@@ -389,6 +389,10 @@ class DpasIntrinEmitter:
             row_width = micro_k if self.tf32 else 16 * a_pack
             dst_per_load = rows_per_load * stage_a // m_dim
             load = f"tl::block_load_2d<{esize}, {row_width}, {rows_per_load}, 1>"
+        elif mode == "transpose" and tf32:
+            # One 8 x 8 tile per load, already in the DPAS layout.
+            tiles_per_load, loads = 1, warp_rows
+            load = "tl::block_load_2d_tf32_a_t"
         elif mode == "transpose":
             # A^T is K x M: lane l reads row k = l, 8 M values per tile, i.e.
             # 4 words; two tiles (8 words) per load when they pair up.
@@ -444,7 +448,7 @@ class DpasIntrinEmitter:
                     width,
                     height,
                     pitch,
-                    (base1 + warp_m * warp_row_tiles + c * tiles_per_load * m_dim) // 2,
+                    (base1 + warp_m * warp_row_tiles + c * tiles_per_load * m_dim) // (1 if tf32 else 2),
                     base0 + ki * micro_k,
                 )
 

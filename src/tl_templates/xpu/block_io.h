@@ -90,6 +90,21 @@ TL_DEVICE void block_load_2d_transpose(T *dst, int dst_offset, const void *base,
                                             dst + dst_offset);
 }
 
+// A tfloat32 A operand (tl::dpas_m8n16k8) from a row-major K x M A^T: one
+// 8 x 8 tile, K rows y .. y + 7, M columns x .. x + 7 (x in elements). A
+// transposed load of 8 words from 8 rows gives lane l < 8 row y + l at the
+// even M columns and lane l + 8 the same row at the odd ones (measured on
+// BMG), which is the DPAS layout a[j] = A[2j + l / 8][l % 8].
+template <typename T>
+TL_DEVICE void block_load_2d_tf32_a_t(T *dst, int dst_offset, const void *base,
+                                      int width_bytes, int height,
+                                      int pitch_bytes, int x, int y) {
+  static_assert(sizeof(T) == 4, "tf32 operands are 32-bit");
+  __spirv_Subgroup2DBlockLoadTransposeINTEL(4, 8, 8, 1, base, width_bytes,
+                                            height, pitch_bytes, int2{x, y},
+                                            dst + dst_offset);
+}
+
 // Prefetch a W x H (x C) tile into the cache; no registers are written.
 // Prefetching is only a hint, so rather than branch on alignment the base is
 // rounded down to 64 bytes: still in the first row's cache line, so mapped,

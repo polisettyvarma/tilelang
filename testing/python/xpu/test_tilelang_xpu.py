@@ -643,11 +643,13 @@ def test_xpu_gemm_tf32_codegen():
         _gemm_global(256, 256, 256, 128, 64, 16, T.tfloat32, T.float32, trans_B=True)
     )
     assert "tl::dpas_" not in _lower_source(_gemm_global(256, 256, 256, 128, 64, 16, T.float32, T.float32))
-    # A tf32 A^T stays in shared memory, stored K fastest so one block read
-    # gives the DPAS register; B stays there too (faster than mixing).
+    # An 8 x 8 transposed load of A^T is already the tf32 DPAS register.
     src = _lower_source(_gemm(256, 256, 256, 64, 64, 32, T.tfloat32, trans_A=True))
+    assert "tl::block_load_2d_tf32_a_t(" in src and "tl::block_load_2d<4, 16, 8, 1>" in src
+    # Kept in shared memory, A^T is stored K fastest so one block read gives
+    # the register.
+    src = _lower_source(_gemm(256, 256, 256, 64, 64, 32, T.tfloat32, trans_A=True), {"tl.xpu_gemm_global_operands": False})
     assert "tl::slm_block_read<uint32_t, 4>" in src and "tl::slm_block_read<uint32_t, 8>" in src
-    assert "block_load_2d" not in src
 
 
 def _int4_values(packed, signed):
