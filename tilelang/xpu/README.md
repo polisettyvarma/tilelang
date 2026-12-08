@@ -159,7 +159,11 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
   whose B is over 16 MB runs as with `T.use_swizzle(4)`, so that
   work-groups running together share B's tiles in L2: 4-15% faster for
   fp16, bf16 and int8, and up to 80% with 128x128 tiles. fp8 GEMMs keep the
-  row-major order. `tl.xpu_default_swizzle=False` turns this off. By
+  row-major order, since the swizzle helps some fp8 tiles and slows others;
+  for large e5m2 GEMMs, 128x128x64 tiles with 256 threads and
+  `T.use_swizzle(4)` are fastest (80-85 TFLOPS on a B60, up to 5% over
+  the best tile without a swizzle).
+  `tl.xpu_default_swizzle=False` turns the default off. By
   default, a `T.copy` from global to shared memory that only
   feeds a `T.gemm` is removed and the GEMM reads the global tile with 2D
   block loads and prefetches (`tl.xpu_gemm_global_operands`). A

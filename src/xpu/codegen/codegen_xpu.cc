@@ -313,7 +313,9 @@ private:
 // 128x128; int8 117 -> 180 TOPS at 256x128); with B up to 16 MB, neutral
 // to 5% slower, so left alone. Panel 2, or column panels, lose on some
 // tiles. fp8 B is left alone too: its GEMMs are bound by the conversion to
-// fp16, and the swizzle moved e5m2 by -10% to +7% depending on the tile.
+// fp16, and over 15 tiles the swizzle moved e5m2 by -11% to +8% with no
+// pattern by tile (it helps the fastest one, 128x128x64 / 256 threads, which
+// the README suggests with T.use_swizzle(4)).
 // Buffer sizes come from the kernel's global decl_buffers; one of unknown
 // size keeps the default order.
 class WorkGroupOrderAnalyzer : public StmtExprVisitor {
