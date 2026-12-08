@@ -170,6 +170,14 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
   arithmetic; a cast to int4 or uint4 wraps the value to 4 bits. A store of
   one element is atomic on its nibble, so threads may store the two halves
   of a byte at once.
+- **fp8 and fp4.** `float8_e4m3fn`, `float8_e5m2`, `float8_e8m0fnu` and
+  `float4_e2m1fn` tensors, buffers and casts work, with CUDA's conversions:
+  casts to e4m3, e5m2 and e2m1 round to nearest even and saturate at the
+  largest finite value (inf included), casts to e8m0 round up to a power of
+  two. BMG converts in software; arithmetic goes through float. fp4 is
+  packed two per byte like int4: pass a uint8 tensor. `float8_e4m3` behaves
+  as `float8_e4m3fn`, as on CUDA. Stochastic rounding (`round="rs"`) is not
+  supported.
 - **Random numbers.** `T.rng_init`, `T.rng_rand` and `T.rng_rand_float`
   run curand's Philox4x32-10 generator (the default), so a kernel draws the
   same sequence as on CUDA: integers and uniform floats bit for bit,
@@ -195,7 +203,7 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
 - **`T.print`** uses the SYCL device printf. The output appears when the
   queue is synchronized, for example by
   `torch.xpu.current_stream().synchronize()`.
-- **Not supported:** fp8 GEMMs, Hopper and Blackwell features (TMA, WGMMA,
+- **Not supported:** fp8 GEMMs (yet), Hopper and Blackwell features (TMA, WGMMA,
   TCGEN05, `gemm_sp`, block-scaled GEMMs), host-mapped tensors, and the
   `cupti` and `cudagraph` profiler backends. Use `backend="event"` or
   `backend="wall"` with `do_bench`. nvcc-only compile flags passed in

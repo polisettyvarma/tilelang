@@ -769,6 +769,182 @@ def test_xpu_int4_codegen():
     assert "tl::slm_word<0>[256]" in src  # 64 x 128 int4 = 4 KB
 
 
+def _cast_kernel(n, src, dst, per_thread):
+    """dst[i] = cast(src[i]) for n elements, per_thread of them per work-item
+    (vectorized when more than one)."""
+    threads = 128
+
+    @T.prim_func
+    def main(A: T.Tensor((n,), src), B: T.Tensor((n,), dst)):
+        with T.Kernel(n // (threads * per_thread), threads=threads) as bx:
+            for i in T.Parallel(threads * per_thread):
+                B[bx * threads * per_thread + i] = T.Cast(dst, A[bx * threads * per_thread + i])
+
+    return main
+
+
+def _fp8_test_values():
+    """Every fp16 value and every bf16 value as float32, wide-range random
+    values, and the boundaries of the fp8 formats."""
+    bits = torch.arange(65536, dtype=torch.int32).to(torch.int16)
+    special = [
+        0.0,
+        -0.0,
+        float("inf"),
+        float("-inf"),
+        float("nan"),
+        448,
+        464,
+        464.1,
+        480,
+        57344,
+        61440,
+        61440.1,
+        6,
+        6.5,
+        7,
+        2.5,
+        0.25,
+        0.75,
+    ]
+    special += [2.0**-9, 2.0**-10, 3 * 2.0**-11, 2.0**-16, 2.0**-17, 3 * 2.0**-18, 2.0**-127, 2.0**-128, 1e-45]
+    g = torch.Generator().manual_seed(0)
+    random = torch.randn(1 << 16, generator=g) * torch.exp2(torch.randint(-140, 128, (1 << 16,), generator=g).float())
+    x = torch.cat([bits.view(torch.float16).float(), bits.view(torch.bfloat16).float(), random, torch.tensor(special)])
+    x = torch.cat([x, -x])
+    return torch.cat([x, torch.zeros((-len(x)) % 1024)])
+
+
+def _e8m0_reference(x):
+    """cutlass float_ue8m0_t's conversion: the exponent rounded up unless x is a
+    power of two, NaN and inf to 0xff, the sign ignored."""
+    u = x.view(torch.int32)
+    exp, mant = (u >> 23) & 0xFF, u & 0x7FFFFF
+    up = (mant > 0) & (exp != 0xFE) & ~((exp == 0) & (mant <= 0x400000))
+    return torch.where(exp == 0xFF, 0xFF, exp + up.int()).to(torch.uint8)
+
+
+_E2M1_VALUES = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
+
+
+def _e2m1_reference(x):
+    """Round to nearest even onto the e2m1 grid, saturating at 6 (cutlass's
+    float_e2m1_t; NaN, which e2m1 cannot hold, gives 6 with its sign)."""
+    a = x.abs().nan_to_num(nan=6.0).clamp(max=6.0)
+    dist = (a[:, None] - _E2M1_VALUES[None, :]).abs()
+    best = dist.min(1, keepdim=True).values
+    ties = dist == best
+    # On a tie, the even code (the one whose mantissa bit is 0).
+    even = ties & (torch.arange(8) % 2 == 0)
+    code = torch.where(even.any(1), even.int().argmax(1), ties.int().argmax(1))
+    return (code | (torch.signbit(x).int() << 3)).to(torch.uint8)
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("per_thread", [1, 8])
+@pytest.mark.parametrize("dtype", ["float8_e4m3fn", "float8_e5m2"])
+def test_xpu_fp8_conversions(dtype, per_thread):
+    """float32, float16 and bfloat16 to fp8 round to nearest even and saturate
+    (inf too), NaN to 0x7f, as CUDA's backend; every fp8 value converts back
+    exactly."""
+    tdt = getattr(torch, dtype)
+    fmax = torch.finfo(tdt).max
+    x = _fp8_test_values()
+    for src, tsrc in (("float32", torch.float32), ("float16", torch.float16), ("bfloat16", torch.bfloat16)):
+        xs = x.to(tsrc)
+        out = torch.empty(len(x), dtype=tdt, device="xpu")
+        tilelang.compile(_cast_kernel(len(x), src, dtype, per_thread), target="xpu")(xs.to("xpu"), out)
+        ref = xs.float().clamp(-fmax, fmax).to(tdt).view(torch.uint8)
+        ref[xs.isnan()] = 0x7F
+        got = out.view(torch.uint8).cpu()
+        bad = (got != ref).nonzero().flatten()[:4].tolist()
+        assert not bad, [(xs[i].item(), hex(got[i]), hex(ref[i])) for i in bad]
+    codes = torch.arange(256, dtype=torch.int32).repeat(4).to(torch.uint8).view(tdt)
+    for dst, tdst in (("float32", torch.float32), ("float16", torch.float16), ("bfloat16", torch.bfloat16)):
+        out = torch.empty(1024, dtype=tdst, device="xpu")
+        tilelang.compile(_cast_kernel(1024, dtype, dst, per_thread), target="xpu")(codes.to("xpu"), out)
+        ref = codes.to(tdst)
+        torch.testing.assert_close(out.cpu(), ref, rtol=0, atol=0, equal_nan=True)
+        # (torch's float -> bfloat16 drops the sign of NaN, so NaNs are left out.)
+        assert torch.equal(torch.signbit(out.cpu())[~ref.isnan()], torch.signbit(ref)[~ref.isnan()])
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("per_thread", [1, 8])
+def test_xpu_e8m0_e2m1_conversions(per_thread):
+    """float32 to float8_e8m0fnu rounds up to a power of two, and to
+    float4_e2m1fn rounds to nearest even and saturates (cutlass); both convert
+    back exactly. fp4 travels packed two per byte."""
+    x = _fp8_test_values()
+    out = torch.empty(len(x), dtype=torch.float8_e8m0fnu, device="xpu")
+    tilelang.compile(_cast_kernel(len(x), "float32", "float8_e8m0fnu", per_thread), target="xpu")(x.to("xpu"), out)
+    assert torch.equal(out.view(torch.uint8).cpu(), _e8m0_reference(x))
+
+    codes = torch.arange(256, dtype=torch.int32).repeat(4).to(torch.uint8)
+    back = torch.empty(1024, device="xpu")
+    tilelang.compile(_cast_kernel(1024, "float8_e8m0fnu", "float32", per_thread), target="xpu")(
+        codes.view(torch.float8_e8m0fnu).to("xpu"), back
+    )
+    ref = torch.where(codes == 0xFF, float("nan"), torch.exp2(codes.float() - 127))
+    torch.testing.assert_close(back.cpu(), ref, rtol=0, atol=0, equal_nan=True)
+
+    packed = torch.empty(len(x) // 2, dtype=torch.uint8, device="xpu")
+    tilelang.compile(_cast_kernel(len(x), "float32", "float4_e2m1fn", per_thread), target="xpu")(x.to("xpu"), packed)
+    ref = _e2m1_reference(x)
+    assert torch.equal(packed.cpu(), ref[0::2] | (ref[1::2] << 4))
+
+    nibbles = torch.arange(16, dtype=torch.int32).repeat(64).to(torch.uint8)
+    back = torch.empty(1024, device="xpu")
+    tilelang.compile(_cast_kernel(1024, "float4_e2m1fn", "float32", per_thread), target="xpu")(
+        (nibbles[0::2] | (nibbles[1::2] << 4)).to("xpu"), back
+    )
+    ref = torch.cat([_E2M1_VALUES, -_E2M1_VALUES])[nibbles.long()]
+    assert torch.equal(back.cpu(), ref) and torch.equal(torch.signbit(back.cpu()), torch.signbit(ref))
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_fp4_copies():
+    """Packed fp4 moves through global and shared memory like int4: vector
+    copies, a strided gather, and per-thread nibble stores into shared bytes."""
+    M, N = 64, 128
+    kernel = tilelang.compile(_int4_copies("float4_e2m1fn", M, N), target="xpu")
+    a = torch.randint(0, 256, (M, N // 2), dtype=torch.uint8, device="xpu")
+    b, s = torch.zeros_like(a), torch.zeros_like(a)
+    g = torch.zeros(M, N // 4, dtype=torch.uint8, device="xpu")
+    kernel(a, b, g, s)
+    nibbles = _int4_values(a.cpu(), False)
+    assert torch.equal(b.cpu(), a.cpu())
+    assert torch.equal(_int4_values(g.cpu(), False), nibbles[:, 1::2])
+    assert torch.equal(_int4_values(s.cpu(), False), nibbles.flip(1))
+
+
+def test_xpu_fp8_codegen():
+    """fp8 and fp4 are the fp8.h structs; float8_e4m3 shares e4m3fn's, as on
+    CUDA; e5m2's infinities are codes; rounding modes other than the default
+    are rejected."""
+    src = _lower_source(_cast_kernel(1024, "float32", "float8_e4m3", 8))
+    assert "#include <tl_templates/xpu/fp8.h>" in src and "fp8_e4_t* __restrict__ B" in src
+    src = _lower_source(_cast_kernel(1024, "float4_e2m1fn", "float32", 8))
+    assert re.search(r"fp4_e2x(\d+) \w+ = __builtin_bit_cast\(fp4_e2x\1, tl::int4_load_vec<false, \1>\(", src)
+
+    @T.prim_func
+    def inf(B: T.Tensor((128,), "float8_e5m2")):
+        with T.Kernel(1, threads=128):
+            for i in T.Parallel(128):
+                B[i] = T.infinity("float8_e5m2")
+
+    assert "fp8_e5_t::from_bits(0x7c)" in _lower_source(inf)
+
+    @T.prim_func
+    def rs(A: T.Tensor((128,), "float32"), B: T.Tensor((128,), "float8_e4m3fn")):
+        with T.Kernel(1, threads=128):
+            for i in T.Parallel(128):
+                B[i] = T.cast(A[i], "float8_e4m3fn", round="rs", rbits=T.uint32(7))
+
+    with pytest.raises(Exception, match="does not support the rounding mode 'rs'"):
+        _lower_source(rs)
+
+
 def _philox4x32_10(ctr, key):
     """Philox4x32-10 of four 32-bit counter words and two key words."""
     mask = 0xFFFFFFFF

@@ -56,9 +56,30 @@ int SyclDim(char axis) {
   TVM_FFI_UNREACHABLE();
 }
 
+/*! \brief The tl_templates/xpu/fp8.h struct of an fp8 / fp4 type, or "".
+ *  float8_e4m3 maps to e4m3fn, as in CUDA's backend. */
+std::string SmallFloatTypeName(DataType t) {
+  if (t.is_float8_e4m3fn() || t.is_float8_e4m3()) {
+    return "fp8_e4";
+  }
+  if (t.is_float8_e5m2()) {
+    return "fp8_e5";
+  }
+  if (t.is_float8_e8m0fnu()) {
+    return "fp8_e8";
+  }
+  if (t.is_float4_e2m1fn()) {
+    return "fp4_e2";
+  }
+  return "";
+}
+
 std::string ScalarTypeName(DataType t) {
   if (t.is_bfloat16()) {
     return "bfloat16_t";
+  }
+  if (std::string name = SmallFloatTypeName(t); !name.empty()) {
+    return name + "_t";
   }
   // tfloat32 values live in 32-bit floats: DPAS reads them as tf32, keeping
   // the top 19 bits (tl::dpas_m8n16k8), and everything else computes in fp32.
@@ -101,6 +122,9 @@ std::string ScalarTypeName(DataType t) {
 std::string VectorTypePrefix(DataType t) {
   if (t.is_bfloat16()) {
     return "bfloat16x";
+  }
+  if (std::string name = SmallFloatTypeName(t); !name.empty()) {
+    return name + "x";
   }
   if (t.is_tfloat32()) {
     return "float";
@@ -512,7 +536,8 @@ CodeGenTileLangXPU::CodeGenTileLangXPU(Target target)
 }
 
 bool CodeGenTileLangXPU::IsNativeVector(DataType t) {
-  return t.lanes() > 1 && !t.is_bfloat16() && !t.is_bool();
+  return t.lanes() > 1 && !t.is_bfloat16() && !t.is_bool() &&
+         SmallFloatTypeName(t).empty();
 }
 
 void CodeGenTileLangXPU::EmitPreamble_(std::ostream &os) const {
@@ -537,6 +562,9 @@ void CodeGenTileLangXPU::EmitPreamble_(std::ostream &os) const {
   os << "#include <tl_templates/xpu/debug.h>\n";
   if (any_rng_) {
     os << "#include <tl_templates/xpu/random.h>\n";
+  }
+  if (any_small_float_) {
+    os << "#include <tl_templates/xpu/fp8.h>\n";
   }
   os << "\n";
 }
@@ -742,6 +770,9 @@ void CodeGenTileLangXPU::PrintType(DataType t, std::ostream &os) { // NOLINT(*)
     return;
   }
   int lanes = t.lanes();
+  if (!SmallFloatTypeName(t).empty()) {
+    any_small_float_ = true;
+  }
   if (lanes == 1) {
     std::string name = ScalarTypeName(t);
     TVM_FFI_CHECK(!name.empty(), ValueError)
@@ -752,8 +783,9 @@ void CodeGenTileLangXPU::PrintType(DataType t, std::ostream &os) { // NOLINT(*)
   std::string prefix = VectorTypePrefix(t);
   // 128-bit vectors of int4 have 32 lanes, held as char32 / uchar32
   // (common.h), which local int4 arrays also use as 8-bit vectors.
-  const bool byte_x32 =
-      (t.is_int() || t.is_uint()) && t.bits() <= 8 && lanes == 32;
+  const bool byte_x32 = ((t.is_int() || t.is_uint()) && t.bits() <= 8 ||
+                         !SmallFloatTypeName(t).empty()) &&
+                        lanes == 32;
   TVM_FFI_CHECK(!prefix.empty() && (IsSupportedLanes(lanes) || byte_x32),
                 ValueError)
       << "XPU backend does not support vector data type " << t;
@@ -843,7 +875,8 @@ std::string CodeGenTileLangXPU::GetBufferRef(DataType t,
 // against 46 TFLOPS unstaged.
 bool CodeGenTileLangXPU::IsPackedInt4(const BufferNode *buffer) const {
   const DataType t = buffer->dtype;
-  if (t.lanes() != 1 || t.bits() != 4 || !(t.is_int() || t.is_uint())) {
+  if (t.lanes() != 1 || t.bits() != 4 ||
+      !(t.is_int() || t.is_uint() || t.is_float4_e2m1fn())) {
     return false;
   }
   auto it = alloc_storage_scope_.find(buffer->data.get());
@@ -883,6 +916,29 @@ std::string LaneIndex(CodeGenTileLangXPU *cg, const PrimExpr &index, int i,
   return sindex + "[" + std::to_string(i) + "]";
 }
 
+// The tl::int4_* helpers move nibbles as integers: fp4 values go in as their
+// codes and come out rebuilt from them.
+std::string NibbleBits(const std::string &value, DataType t) {
+  if (!t.is_float4_e2m1fn()) {
+    return value;
+  }
+  if (t.lanes() == 1) {
+    return "(" + value + ").bits";
+  }
+  return "__builtin_bit_cast(uchar" + std::to_string(t.lanes()) + ", " + value +
+         ")";
+}
+std::string NibbleValue(const std::string &bits, DataType t) {
+  if (!t.is_float4_e2m1fn()) {
+    return bits;
+  }
+  if (t.lanes() == 1) {
+    return "fp4_e2_t::from_bits(" + bits + ")";
+  }
+  return "__builtin_bit_cast(fp4_e2x" + std::to_string(t.lanes()) + ", " +
+         bits + ")";
+}
+
 } // namespace
 
 void CodeGenTileLangXPU::VisitExpr_(const BufferLoadNode *op,
@@ -898,14 +954,17 @@ void CodeGenTileLangXPU::VisitExpr_(const BufferLoadNode *op,
   const std::string vid = GetVarID(op->buffer->data.get());
   const PrimExpr &index = op->indices[0];
   if (t.lanes() == 1) {
-    os << "tl::int4_load<" << sign << ">(" << vid << ", " << PrintExpr(index)
-       << ")";
+    os << NibbleValue("tl::int4_load<" + sign + ">(" + vid + ", " +
+                          PrintExpr(index) + ")",
+                      t);
     return;
   }
   PrimExpr base;
   if (IsAlignedInt4Run(index, t.lanes(), &base)) {
-    os << "tl::int4_load_vec<" << sign << ", " << t.lanes() << ">(" << vid
-       << ", " << PrintExpr(base) << ")";
+    os << NibbleValue("tl::int4_load_vec<" + sign + ", " +
+                          std::to_string(t.lanes()) + ">(" + vid + ", " +
+                          PrintExpr(base) + ")",
+                      t);
     return;
   }
   // Any other vector of elements, one at a time.
@@ -914,10 +973,10 @@ void CodeGenTileLangXPU::VisitExpr_(const BufferLoadNode *op,
     sindex = SSAGetID(PrintExpr(index), index.dtype());
   }
   for (int i = 0; i < t.lanes(); ++i) {
-    std::ostringstream elem;
-    elem << "tl::int4_load<" << sign << ">(" << vid << ", "
-         << LaneIndex(this, index, i, sindex) << ")";
-    PrintVecElemLoadExpr(t, i, elem.str(), os);
+    std::string elem = NibbleValue("tl::int4_load<" + sign + ">(" + vid + ", " +
+                                       LaneIndex(this, index, i, sindex) + ")",
+                                   t.element_of());
+    PrintVecElemLoadExpr(t, i, elem, os);
   }
 }
 
@@ -927,7 +986,7 @@ void CodeGenTileLangXPU::PrintPackedInt4Store(const BufferNode *buffer,
   const std::string vid = GetVarID(buffer->data.get());
   if (t.lanes() == 1) {
     std::string idx = PrintExpr(index);
-    std::string v = PrintExpr(value);
+    std::string v = NibbleBits(PrintExpr(value), t);
     PrintIndent();
     stream << "tl::int4_store(" << vid << ", " << idx << ", " << v << ");\n";
     return;
@@ -935,7 +994,7 @@ void CodeGenTileLangXPU::PrintPackedInt4Store(const BufferNode *buffer,
   PrimExpr base;
   if (IsAlignedInt4Run(index, t.lanes(), &base)) {
     std::string b = PrintExpr(base);
-    std::string v = PrintExpr(value);
+    std::string v = NibbleBits(PrintExpr(value), t);
     PrintIndent();
     stream << "tl::int4_store_vec<" << t.lanes() << ">(" << vid << ", " << b
            << ", " << v << ");\n";
@@ -952,8 +1011,9 @@ void CodeGenTileLangXPU::PrintPackedInt4Store(const BufferNode *buffer,
   for (int i = 0; i < t.lanes(); ++i) {
     std::string idx = LaneIndex(this, index, i, sindex);
     PrintIndent();
-    stream << "tl::int4_store(" << vid << ", " << idx << ", " << v << "[" << i
-           << "]);\n";
+    stream << "tl::int4_store(" << vid << ", " << idx << ", "
+           << NibbleBits(v + "[" + std::to_string(i) + "]", t.element_of())
+           << ");\n";
   }
   EndScope(scope);
 }
@@ -1071,6 +1131,17 @@ void CodeGenTileLangXPU::VisitExpr_(const FloatImmNode *op,
   }
   if (op->dtype.is_bfloat16()) {
     os << "bfloat16_t(" << lit.str() << ")";
+  } else if (std::string name = SmallFloatTypeName(op->dtype); !name.empty()) {
+    any_small_float_ = true;
+    // The constructors saturate, so e5m2's infinities and NaN are spelled as
+    // codes; the other formats' converted NaN and inf are what CUDA's give.
+    if (op->dtype.is_float8_e5m2() &&
+        (std::isinf(value) || std::isnan(value))) {
+      os << "fp8_e5_t::from_bits("
+         << (std::isnan(value) ? "0x7e" : (value < 0 ? "0xfc" : "0x7c")) << ")";
+    } else {
+      os << name << "_t(" << lit.str() << ")";
+    }
   } else if (op->dtype.is_float16()) {
     os << "((half_t)" << lit.str() << ")";
   } else if (op->dtype.bits() == 32 || op->dtype.bits() == 64) {
@@ -1088,6 +1159,15 @@ void CodeGenTileLangXPU::VisitExpr_(const CastNode *op, std::ostream &os) {
     PrintExpr(op->value, os);
     return;
   }
+  const bool small_float =
+      !SmallFloatTypeName(from).empty() || !SmallFloatTypeName(to).empty();
+  if (small_float && op->annotations.count("round")) {
+    TVM_FFI_THROW(ValueError)
+        << "XPU backend does not support the rounding mode '"
+        << Downcast<StringImm>(op->annotations.at("round"))->value
+        << "' for a cast from " << from << " to " << to
+        << "; casts to fp8 and fp4 round to nearest even and saturate";
+  }
   // int4 / uint4 values live in 8-bit registers; a cast wraps them to 4 bits.
   if (to.bits() == 4 && (to.is_int() || to.is_uint())) {
     const std::string sign = to.is_int() ? "true" : "false";
@@ -1103,9 +1183,9 @@ void CodeGenTileLangXPU::VisitExpr_(const CastNode *op, std::ostream &os) {
     os << "((";
     PrintType(to, os);
     os << ")";
-    // bfloat16_t only converts through float.
+    // bfloat16_t, fp8 and fp4 only convert through float.
     if ((from.is_bfloat16() && !to.is_float()) ||
-        (to.is_bfloat16() && !from.is_float())) {
+        (to.is_bfloat16() && !from.is_float()) || small_float) {
       os << "(float)";
     }
     os << "(" << PrintExpr(op->value) << "))";

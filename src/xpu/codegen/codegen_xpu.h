@@ -78,9 +78,9 @@ private:
   static bool IsNativeVector(DataType t);
   void PrintMinMax(const PrimExpr &a, const PrimExpr &b, DataType t,
                    const char *name, std::ostream &os);
-  /*! \brief Whether \p buffer holds int4 / uint4 packed two per byte:
-   *  global and shared buffers do, registers and local arrays hold one
-   *  value per byte (tl_templates/xpu/common.h). */
+  /*! \brief Whether \p buffer holds int4 / uint4 / float4_e2m1fn packed
+   *  two per byte: global and shared buffers do, registers and local arrays
+   *  hold one value per byte (tl_templates/xpu/common.h, fp8.h). */
   bool IsPackedInt4(const BufferNode *buffer) const;
   /*! \brief Store \p value (\p t) to elements \p index of packed int4
    *  buffer \p buffer. */
@@ -131,6 +131,9 @@ private:
   std::unordered_map<const CallNode *, std::string> rng_state_vars_;
   std::string rng_state_;
   bool any_rng_{false};
+  // Whether the module uses an fp8 / fp4 type (the preamble then includes
+  // tl_templates/xpu/fp8.h).
+  bool any_small_float_{false};
   /*! \brief The tl::rng_* call drawing one value of \p call (tl.rng_rand
    *  or tl.rng_rand_float), or, with \p lanes > 1, the vector form curand
    *  uses for that many lanes ("" if it has none). */
