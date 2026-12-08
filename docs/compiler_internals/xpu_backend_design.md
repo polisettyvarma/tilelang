@@ -1727,6 +1727,15 @@ Hardware (`@tilelang.testing.requires_xpu`, `testing/python/xpu/`):
 7. `tvm_ffi` smoke test incl. torch stream ordering, multi-device, cache reload;
 8. examples (`gemm`, `elementwise`, `flash_attention`) and profiler/autotuner.
 
+Shared tests on XPU (2026-12-08). Running the shared suite (`testing/python`, without `xpu` and `metal`) with `cuda` remapped to `xpu` and the generic "needs a CUDA / GPU runtime" skips lifted gives 3675 passed, 1385 failed, 2 errors and 2023 skipped of 7085. No failure is a wrong XPU result:
+
+- 809 compile for a pinned CUDA target or arch (no CUDA GPU to detect one), so they fail before reaching what they test; 122 `pytest.raises(match=...)` checks are mostly among them. About 370 call CUDA-only passes (`tilelang.cuda._ffi_api.AnnotateDeviceBoundTmaCopies`, `MaterializeWSSchedule`, `AutoWarpSpecialization`, ...) or `target.build.tilelang_cuda*`. 57 are `T.gemm_sp`, 44 nvrtc / cython execution backends (XPU has only `tvm_ffi`).
+- About 76 check CUDA source text (`__launch_bounds__`, `tl_int4_packed_load`, `__ballot_sync`, `__float22half2_rn`, the `half_t(...)` broadcast form) where the XPU kernel computes the same result through its own helpers; the int4 gather tests, for one, pass their data checks.
+- 18 warp tests (`test_tilelang_language_get_warp_info`, `test_tilelang_language_warp_reduce`) assume 32-lane warps; XPU's default warp is its 16-lane sub-group (see the README), and the warp-reduce ones pass with `thread_warp_size=32`.
+- 5 tests in `test_tilelang_language_func_attrs` expect callee-allocated outputs (the host code allocating `T.empty` / `out_idx` tensors), which XPU cannot use: PyTorch's DLPack allocator cannot create a kDLOneAPI tensor from a device id (`tilelang/xpu/execution_backend.py`).
+- `test_constant_tir_comprehension_filter[cuda-*]` crashes its pytest-xdist worker. That is not XPU-specific: on any backend, a failing test parametrized with a TVM expression (`T.int32(0)`, `tirx.IntImm`) segfaults in `TVMFFIObjectDecRef` under xdist with the default long tracebacks, and fails normally serially or with `--tb=short`. Here the failure is the CUDA-arch error above.
+- `test_gemm_i8i8i32_nt` / `_tn` (counted above as failing) pass since their reference casts the product to int8 through int32: torch's float to int8 cast saturates on XPU and wraps on CPU.
+
 ---
 
 ## 12. Lessons from Intel's Triton Backend
