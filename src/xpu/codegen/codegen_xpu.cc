@@ -1151,6 +1151,63 @@ void CodeGenTileLangXPU::VisitExpr_(const CallNode *op, std::ostream &os) {
     print_call("tl::ballot");
   } else if (op->op.same_as(tl::activemask())) {
     os << "tl::activemask()";
+  } else if (op->op.same_as(tl::get_lane_idx()) ||
+             op->op.same_as(tl::get_warp_idx()) ||
+             op->op.same_as(tl::get_warp_idx_sync()) ||
+             op->op.same_as(tl::get_warp_group_idx())) {
+    std::string name = Downcast<Op>(op->op)->name;
+    print_call("tl::" + name.substr(name.find('.') + 1));
+  } else if (op->op.same_as(tl::tl_shuffle_elect())) {
+    TVM_FFI_ICHECK_EQ(op->args.size(), 1U);
+    os << "tl::shuffle_elect<" << PrintExpr(op->args[0]) << ">()";
+  } else if (op->op.same_as(tl::__ffs())) {
+    TVM_FFI_ICHECK_EQ(op->args.size(), 1U) << "T.__ffs expects one argument.";
+    DataType t = op->args[0].dtype();
+    TVM_FFI_CHECK((t.is_int() || t.is_uint()) && t.is_scalar() &&
+                      (t.bits() == 32 || t.bits() == 64),
+                  ValueError)
+        << "T.__ffs expects a 32-bit or 64-bit integer, got " << t;
+    print_call("tl::ffs");
+  } else if (op->op.same_as(tl::__fns())) {
+    TVM_FFI_ICHECK_EQ(op->args.size(), 3U)
+        << "T.__fns expects three arguments: mask, base, offset.";
+    DataType t = op->args[0].dtype();
+    TVM_FFI_CHECK((t.is_int() || t.is_uint()) && t.bits() == 32, ValueError)
+        << "T.__fns expects a 32-bit integer mask, got " << t;
+    print_call("tl::fns");
+  } else if (op->op.same_as(tl::match_any_sync()) ||
+             op->op.same_as(tl::match_all_sync())) {
+    TVM_FFI_ICHECK_EQ(op->args.size(), 2U);
+    std::string name = Downcast<Op>(op->op)->name;
+    print_call("tl::" + name.substr(name.find('.') + 1));
+  } else if (op->op.same_as(tl::__ldg())) {
+    // A load like any other: BMG has no separate read-only data path.
+    const auto *load =
+        op->args.empty() ? nullptr : op->args[0].as<BufferLoadNode>();
+    TVM_FFI_ICHECK(load != nullptr && load->indices.size() == 1U)
+        << "T.__ldg expects a flattened 1D BufferLoad.";
+    os << GetBufferRef(op->dtype, load->buffer.get(), load->indices[0]);
+  } else if (op->op.same_as(tl::ldg32()) || op->op.same_as(tl::ldg64()) ||
+             op->op.same_as(tl::ldg128()) || op->op.same_as(tl::ldg256())) {
+    std::string bits = Downcast<Op>(op->op)->name.substr(6);
+    print_call(op->args.size() > 1 ? "tl::load_global_" + bits + "_conditional"
+                                   : "tl::load_global_" + bits);
+  } else if (op->op.same_as(tl::stg32()) || op->op.same_as(tl::stg64()) ||
+             op->op.same_as(tl::stg128()) || op->op.same_as(tl::stg256())) {
+    std::string bits = Downcast<Op>(op->op)->name.substr(6);
+    print_call(op->args.size() > 2 ? "tl::store_global_" + bits + "_conditional"
+                                   : "tl::store_global_" + bits);
+  } else if (op->op.same_as(tl::lds32()) || op->op.same_as(tl::lds64()) ||
+             op->op.same_as(tl::lds128())) {
+    print_call("tl::load_shared_" + Downcast<Op>(op->op)->name.substr(6));
+  } else if (op->op.same_as(tl::sts32()) || op->op.same_as(tl::sts64()) ||
+             op->op.same_as(tl::sts128())) {
+    print_call("tl::store_shared_" + Downcast<Op>(op->op)->name.substr(6));
+  } else if (op->op.same_as(tl::named_barrier_arrive())) {
+    TVM_FFI_THROW(ValueError)
+        << "T.named_barrier_arrive is not supported by the XPU backend: "
+           "IGC's named barriers only arrive and wait together; use "
+           "T.sync_threads(barrier_id, thread_count) on both sides";
   } else if (op->op.same_as(tl::syncthreads_count())) {
     print_call("tl::syncthreads_count");
   } else if (op->op.same_as(tl::syncthreads_and())) {

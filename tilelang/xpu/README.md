@@ -165,6 +165,15 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
   its identity (-inf for max, +inf for min). `T.reduce_max`, `T.reduce_min`
   and `T.reduce_absmax` take `nan_propagate=True` to make any NaN the result.
   It requires float16 or bfloat16 output.
+- **Warp builtins.** `T.get_lane_idx`, `T.get_warp_idx`,
+  `T.get_warp_group_idx`, `T.shuffle_elect`, `T.match_any_sync` and
+  `T.match_all_sync` count in sub-groups: the default warp size is the
+  sub-group size (16, or 32 with `thread_warp_size`), as it is 64 on HIP.
+  Warp masks have one bit per sub-group lane. `T.named_barrier_arrive` is not
+  supported; use `T.sync_threads(barrier_id, thread_count)` on both sides.
+- **`T.device_assert`** and `assert` in a kernel print the message and the
+  failing work-item's ids, and the SYCL runtime then aborts the process.
+  CUDA raises the error at the next synchronization instead.
 - **`T.print`** uses the SYCL device printf. The output appears when the
   queue is synchronized, for example by
   `torch.xpu.current_stream().synchronize()`.

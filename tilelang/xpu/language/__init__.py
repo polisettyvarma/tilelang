@@ -13,7 +13,63 @@ from .reduce_op import __all__ as _REDUCE_ALL
 # XPU owns its debug surface: device_assert lowers to the SYCL device assert.
 from ..debug import device_assert  # noqa: F401
 
-__tilelang_dialect__ = "xpu"
-__all__ = tuple(dict.fromkeys((*_COMMON_ALL, *_KERNEL_ALL, *_REDUCE_ALL, "device_assert")))
+# Warp (sub-group) information, bit searches, warp match and raw-bit loads
+# and stores, shared with the CUDA dialect (tl_templates/xpu/common.h).
+from tilelang.language.builtin import (  # noqa: F401
+    __ffs,
+    __fns,
+    __ldg,
+    get_lane_idx,
+    get_warp_group_idx,
+    get_warp_idx,
+    get_warp_idx_sync,
+    ldg128,
+    ldg256,
+    ldg32,
+    ldg64,
+    lds128,
+    lds32,
+    lds64,
+    match_all_sync,
+    match_any_sync,
+    shuffle_elect,
+    stg128,
+    stg256,
+    stg32,
+    stg64,
+    sts128,
+    sts32,
+    sts64,
+)
 
-del _COMMON_ALL, _KERNEL_ALL, _REDUCE_ALL
+_BUILTIN_ALL = (
+    "__ffs",
+    "__fns",
+    "__ldg",
+    "get_lane_idx",
+    "get_warp_group_idx",
+    "get_warp_idx",
+    "get_warp_idx_sync",
+    "ldg128",
+    "ldg256",
+    "ldg32",
+    "ldg64",
+    "lds128",
+    "lds32",
+    "lds64",
+    "match_all_sync",
+    "match_any_sync",
+    "shuffle_elect",
+    "stg128",
+    "stg256",
+    "stg32",
+    "stg64",
+    "sts128",
+    "sts32",
+    "sts64",
+)
+
+__tilelang_dialect__ = "xpu"
+__all__ = tuple(dict.fromkeys((*_COMMON_ALL, *_KERNEL_ALL, *_REDUCE_ALL, *_BUILTIN_ALL, "device_assert")))
+
+del _COMMON_ALL, _KERNEL_ALL, _REDUCE_ALL, _BUILTIN_ALL

@@ -678,6 +678,14 @@ branches.
 - Builtins: `tl.xpu_dpas` → `__spirv_SubgroupMatrixMultiplyAccumulateINTEL`
   (or `joint_matrix` in a first cut); block I/O builtins → SPIR-V 2D block
   intrinsics; math via `intrin_rule_xpu.cc` (`sycl::` / `sycl::native::`).
+- Warp builtins (`tl_templates/xpu/common.h`): `get_lane_idx`,
+  `get_warp_idx[_sync]`, `get_warp_group_idx` and `shuffle_elect` follow
+  CUDA's `cuda/intrin.h` from the linear thread index, with the sub-group as
+  the default warp; `__ffs` / `__fns` via `sycl::ctz` / `clz`;
+  `match_any_sync` / `match_all_sync` compare bits across the sub-group with
+  `select_from_group`; `ldg` / `stg` / `lds` / `sts` of 32 to 256 bits and
+  `__ldg` are plain loads and stores of raw bits. `named_barrier_arrive` is
+  rejected: IGC's named barriers have no arrive-only form.
 - Asserts: `T.device_assert` (the XPU dialect's, emitted on every host) and
   a plain `assert` in a kernel body → `device_assert[_with_msg]` in
   `debug.h`, i.e. `__devicelib_assert_fail`. A failing work-item prints the

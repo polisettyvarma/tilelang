@@ -416,6 +416,146 @@ TL_DEVICE int syncthreads_or(int pred) {
 
 TL_DEVICE void syncthreads() { sycl::group_barrier(item().get_group()); }
 
+// Warp information, as CUDA's (cuda/intrin.h), from the linear thread index.
+// The warp defaults to the sub-group, as it defaults to the 64-lane wavefront
+// on HIP; a warp group to four warps.
+TL_DEVICE int get_lane_idx(int warp_size = TL_XPU_SUB_GROUP_SIZE) {
+  warp_size = warp_size > 0 ? warp_size : TL_XPU_SUB_GROUP_SIZE;
+  return thread_linear_id() % warp_size;
+}
+
+TL_DEVICE int get_warp_idx(int warp_size = TL_XPU_SUB_GROUP_SIZE) {
+  warp_size = warp_size > 0 ? warp_size : TL_XPU_SUB_GROUP_SIZE;
+  return thread_linear_id() / warp_size;
+}
+
+TL_DEVICE int get_warp_idx_sync(int warp_size = TL_XPU_SUB_GROUP_SIZE) {
+  return get_warp_idx(warp_size);
+}
+
+TL_DEVICE int get_warp_group_idx(int warp_size = TL_XPU_SUB_GROUP_SIZE,
+                                 int warps_per_group = 4) {
+  warp_size = warp_size > 0 ? warp_size : TL_XPU_SUB_GROUP_SIZE;
+  warps_per_group = warps_per_group > 0 ? warps_per_group : 4;
+  return thread_linear_id() / (warp_size * warps_per_group);
+}
+
+// T.shuffle_elect: true in one work-item per thread_extent of them, the
+// first lane of every ceil(thread_extent / sub-group size)-th sub-group, as
+// on CUDA; 0 elects work-item 0 of the work-group.
+template <int thread_extent> TL_DEVICE bool shuffle_elect() {
+  const int tid = thread_linear_id();
+  if constexpr (thread_extent == 0) {
+    return tid == 0;
+  } else {
+    static_assert(thread_extent > 0,
+                  "shuffle_elect needs a thread extent >= 0");
+    constexpr int sub_groups =
+        (thread_extent + TL_XPU_SUB_GROUP_SIZE - 1) / TL_XPU_SUB_GROUP_SIZE;
+    return tid % TL_XPU_SUB_GROUP_SIZE == 0 &&
+           (tid / TL_XPU_SUB_GROUP_SIZE) % sub_groups == 0;
+  }
+}
+
+// T.__ffs: the one-based position of the lowest set bit, 0 if none (CUDA's
+// __ffs / __ffsll).
+template <typename T> TL_DEVICE int ffs(T x) {
+  static_assert(std::is_integral_v<T> && (sizeof(T) == 4 || sizeof(T) == 8));
+  using U = std::make_unsigned_t<T>;
+  const U u = static_cast<U>(x);
+  return u == 0 ? 0 : static_cast<int>(sycl::ctz(u)) + 1;
+}
+
+// T.__fns: the position of the offset-th set bit of mask counting from bit
+// base (included), upwards for a positive offset and downwards for a
+// negative one; for 0, base if that bit is set. 0xFFFFFFFF if there is none
+// (CUDA's __fns).
+TL_DEVICE unsigned fns(unsigned mask, unsigned base, int offset) {
+  constexpr unsigned kNone = 0xFFFFFFFFu;
+  if (base > 31) {
+    return kNone;
+  }
+  if (offset == 0) {
+    return (mask >> base) & 1u ? base : kNone;
+  }
+  if (offset > 0) {
+    unsigned m = mask & (~0u << base);
+    for (int n = 1; n < offset && m != 0; ++n) {
+      m &= m - 1; // drop the lowest set bit
+    }
+    return m != 0 ? static_cast<unsigned>(sycl::ctz(m)) : kNone;
+  }
+  unsigned m = mask & (~0u >> (31 - base));
+  for (int n = -1; n > offset && m != 0; --n) {
+    m &= ~(0x80000000u >> sycl::clz(m)); // drop the highest set bit
+  }
+  return m != 0 ? 31 - static_cast<unsigned>(sycl::clz(m)) : kNone;
+}
+
+// T.match_any_sync / T.match_all_sync over the sub-group, comparing values
+// bit for bit: the lanes of mask whose value equals this lane's, and the
+// lanes of mask if they all have the same value, else 0 (CUDA's
+// __match_*_sync, whose lanes are those of a 32-lane warp).
+template <typename T>
+TL_DEVICE unsigned match_any_sync(unsigned mask, T value) {
+  static_assert(sizeof(T) <= 8, "match_any_sync compares up to 64 bits");
+  using U = std::conditional_t<
+      sizeof(T) == 8, uint64_t,
+      std::conditional_t<
+          sizeof(T) == 4, uint32_t,
+          std::conditional_t<sizeof(T) == 2, uint16_t, uint8_t>>>;
+  const U v = __builtin_bit_cast(U, value);
+  auto sg = sub_group();
+  unsigned lanes = 0;
+#pragma unroll
+  for (int i = 0; i < TL_XPU_SUB_GROUP_SIZE; ++i) {
+    if (sycl::select_from_group(sg, v, i) == v) {
+      lanes |= 1u << i;
+    }
+  }
+  return lanes & mask;
+}
+
+template <typename T>
+TL_DEVICE unsigned match_all_sync(unsigned mask, T value) {
+  constexpr unsigned kSubGroup = TL_XPU_SUB_GROUP_SIZE == 32
+                                     ? 0xFFFFFFFFu
+                                     : (1u << TL_XPU_SUB_GROUP_SIZE) - 1;
+  mask &= kSubGroup;
+  return match_any_sync(mask, value) == mask ? mask : 0u;
+}
+
+// T.ldg* / T.stg* / T.lds* / T.sts*: 32- to 256-bit loads and stores of
+// raw bits (CUDA's copy.h). A predicated load that is off returns 0.
+#define TL_XPU_LDST(BITS, TYPE)                                                \
+  TL_DEVICE TYPE load_global_##BITS(const void *ptr) {                         \
+    return *static_cast<const TYPE *>(ptr);                                    \
+  }                                                                            \
+  TL_DEVICE TYPE load_global_##BITS##_conditional(const void *ptr,             \
+                                                  bool pred) {                 \
+    return pred ? *static_cast<const TYPE *>(ptr) : TYPE{};                    \
+  }                                                                            \
+  TL_DEVICE TYPE load_shared_##BITS(const void *ptr) {                         \
+    return *static_cast<const TYPE *>(ptr);                                    \
+  }                                                                            \
+  TL_DEVICE void store_global_##BITS(void *ptr, TYPE value) {                  \
+    *static_cast<TYPE *>(ptr) = value;                                         \
+  }                                                                            \
+  TL_DEVICE void store_global_##BITS##_conditional(void *ptr, TYPE value,      \
+                                                   bool pred) {                \
+    if (pred) {                                                                \
+      *static_cast<TYPE *>(ptr) = value;                                       \
+    }                                                                          \
+  }                                                                            \
+  TL_DEVICE void store_shared_##BITS(void *ptr, TYPE value) {                  \
+    *static_cast<TYPE *>(ptr) = value;                                         \
+  }
+TL_XPU_LDST(32, uint)
+TL_XPU_LDST(64, uint2)
+TL_XPU_LDST(128, uint4)
+TL_XPU_LDST(256, uint8)
+#undef TL_XPU_LDST
+
 } // namespace tl
 
 // Xe2 named barriers, the counterpart of CUDA's bar.sync id, threads: a

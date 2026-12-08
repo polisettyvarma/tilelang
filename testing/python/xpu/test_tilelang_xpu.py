@@ -2944,5 +2944,219 @@ def test_xpu_dp4a():
     assert torch.equal(out.cpu(), expected)
 
 
+def _warp_info(threads, warp_size, warps_per_group):
+    @T.prim_func
+    def main(Out: T.Tensor((6, threads), T.int32)):
+        with T.Kernel(1, threads=threads):
+            tx = T.get_thread_binding()
+            Out[0, tx] = T.get_lane_idx(warp_size)
+            Out[1, tx] = T.get_warp_idx(warp_size)
+            Out[2, tx] = T.get_warp_idx_sync(warp_size)
+            Out[3, tx] = T.get_warp_group_idx(warp_size, warps_per_group)
+            Out[4, tx] = T.Cast(T.int32, T.shuffle_elect(64))
+            Out[5, tx] = T.Cast(T.int32, T.shuffle_elect(0))
+
+    return main
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize(
+    "target,warp_size,warps_per_group",
+    [("xpu", None, None), (SUB_GROUP_32, None, None), ("xpu", 20, 5), ("xpu", 64, None)],
+)
+def test_xpu_warp_info(target, warp_size, warps_per_group):
+    # The warp defaults to the sub-group, as it defaults to the wavefront on
+    # HIP; a warp group to four warps.
+    threads = 320
+    kernel = tilelang.compile(_warp_info(threads, warp_size, warps_per_group), target=target, out_idx=-1)
+    out = kernel().cpu()
+    sub_group = 32 if target is SUB_GROUP_32 else 16
+    warp = warp_size or sub_group
+    tid = torch.arange(threads, dtype=torch.int32)
+    assert torch.equal(out[0], tid % warp)
+    assert torch.equal(out[1], tid // warp)
+    assert torch.equal(out[2], tid // warp)
+    assert torch.equal(out[3], tid // (warp * (warps_per_group or 4)))
+    assert torch.equal(out[4], (tid % 64 == 0).int())
+    assert torch.equal(out[5], (tid == 0).int())
+
+
+def _bit_search(n):
+    @T.prim_func
+    def main(
+        Masks: T.Tensor((n,), T.uint32),
+        Wide: T.Tensor((n,), T.uint64),
+        Bases: T.Tensor((n,), T.uint32),
+        Offsets: T.Tensor((n,), T.int32),
+        Out: T.Tensor((3, n), T.int64),
+    ):
+        with T.Kernel(1, threads=n):
+            tx = T.get_thread_binding()
+            Out[0, tx] = T.Cast(T.int64, T.__ffs(Masks[tx]))
+            Out[1, tx] = T.Cast(T.int64, T.__ffs(Wide[tx]))
+            Out[2, tx] = T.Cast(T.int64, T.__fns(Masks[tx], Bases[tx], Offsets[tx]))
+
+    return main
+
+
+def _fns_reference(mask, base, offset):
+    if offset == 0:
+        return base if mask >> base & 1 else 0xFFFFFFFF
+    bits = range(base, 32) if offset > 0 else range(base, -1, -1)
+    hits = [b for b in bits if mask >> b & 1]
+    return hits[abs(offset) - 1] if len(hits) >= abs(offset) else 0xFFFFFFFF
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_ffs_fns():
+    # CUDA's __ffs / __ffsll (one-based, 0 for 0) and __fns (base included,
+    # upwards for a positive offset, downwards for a negative one).
+    n = 256
+    gen = torch.Generator().manual_seed(0)
+    masks = torch.randint(0, 2**32, (n,), generator=gen, dtype=torch.int64)
+    masks[:8] = torch.tensor([0, 1, 0x80000000, 0xFFFFFFFF, 0b1010, 0x00010000, 0b1000, 0b0001])
+    wide = masks * 2**32
+    wide[0] = 0
+    wide[1] = 1
+    bases = torch.randint(0, 32, (n,), generator=gen, dtype=torch.int64)
+    bases[:8] = torch.tensor([0, 0, 31, 31, 1, 16, 3, 0])
+    offsets = torch.randint(-6, 7, (n,), generator=gen, dtype=torch.int64)
+    offsets[:8] = torch.tensor([1, 1, -1, -32, 2, 0, -1, 0])
+    out = torch.empty(3, n, dtype=torch.int64, device="xpu")
+    kernel = tilelang.compile(_bit_search(n), target="xpu")
+
+    def to_xpu(t, dtype):
+        return t.to(dtype).to("xpu") if dtype != torch.uint32 else t.to(torch.int32).view(torch.uint32).to("xpu")
+
+    kernel(
+        masks.to(torch.int32).to("xpu").view(torch.uint32),
+        wide.to("xpu").view(torch.uint64),
+        bases.to(torch.int32).to("xpu").view(torch.uint32),
+        offsets.to(torch.int32).to("xpu"),
+        out,
+    )
+    out = out.cpu()
+
+    def ffs(x):
+        return (x & -x).bit_length()
+
+    m, w, b, o = masks.tolist(), wide.tolist(), bases.tolist(), offsets.tolist()
+    assert out[0].tolist() == [ffs(x) for x in m]
+    assert out[1].tolist() == [ffs(x % 2**64) for x in w]
+    assert out[2].tolist() == [_fns_reference(m[i], b[i], o[i]) for i in range(n)]
+
+
+def _match(threads):
+    @T.prim_func
+    def main(Keys: T.Tensor((threads,), T.int32), Out: T.Tensor((5, threads), T.int64)):
+        with T.Kernel(1, threads=threads):
+            tx = T.get_thread_binding()
+            key = Keys[tx]
+            Out[0, tx] = T.Cast(T.int64, T.match_any_sync(key))
+            # Values that differ only above bit 31 must not match.
+            Out[1, tx] = T.Cast(T.int64, T.match_any_sync(T.Cast(T.int64, key) * T.int64(2**32)))
+            Out[2, tx] = T.Cast(T.int64, T.match_any_sync(T.Cast(T.float32, key) * T.float32(0.5)))
+            Out[3, tx] = T.Cast(T.int64, T.match_all_sync(key))
+            Out[4, tx] = T.Cast(T.int64, T.match_any_sync(key, T.uint32(0x5555)))
+
+    return main
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("target", ["xpu", SUB_GROUP_32])
+def test_xpu_match_sync(target):
+    # The lanes of the sub-group whose value equals this lane's, bit for bit;
+    # match_all gives the mask when all are equal, else 0.
+    threads = 64
+    sub_group = 32 if target is SUB_GROUP_32 else 16
+    keys = torch.randint(0, 3, (threads,), generator=torch.Generator().manual_seed(1), dtype=torch.int32)
+    keys[sub_group : 2 * sub_group] = 7  # one sub-group all equal
+    kernel = tilelang.compile(_match(threads), target=target, out_idx=-1)
+    out = kernel(keys.to("xpu")).cpu().tolist()
+    full = 2**sub_group - 1
+    for t in range(threads):
+        first = t // sub_group * sub_group
+        group = keys[first : first + sub_group].tolist()
+        same = sum(1 << i for i, k in enumerate(group) if k == keys[t])
+        assert out[0][t] == out[1][t] == out[2][t] == same
+        assert out[3][t] == (full if len(set(group)) == 1 else 0)
+        assert out[4][t] == same & 0x5555
+
+
+def _raw_bits_copy(n):
+    @T.prim_func
+    def main(X: T.Tensor((n,), T.float32), Y: T.Tensor((5, n), T.float32)):
+        with T.Kernel(1, threads=n // 8):
+            tx = T.get_thread_binding()
+            S = T.alloc_shared((n,), T.float32)
+            base = tx * 8
+            T.stg32(Y[0, base], T.ldg32(X[base]))
+            T.stg64(Y[0, base + 2 : base + 4], T.ldg64(X[base + 2 : base + 4]))
+            T.stg128(Y[0, base + 4 : base + 8], T.ldg128(X[base + 4 : base + 8]))
+            T.stg256(Y[1, base : base + 8], T.ldg256(X[base : base + 8]))
+            # Predicated: odd threads load nothing (0) and store nothing.
+            odd = tx % 2 == 1
+            T.stg128(Y[2, base : base + 4], T.ldg128(X[base : base + 4], pred=odd == 0))
+            T.stg128(Y[2, base + 4 : base + 8], T.ldg128(X[base + 4 : base + 8]), pred=odd == 0)
+            T.sts32(S[base], T.ldg32(X[base]))
+            T.sts64(S[base + 2 : base + 4], T.ldg64(X[base + 2 : base + 4]))
+            T.sts128(S[base + 4 : base + 8], T.ldg128(X[base + 4 : base + 8]))
+            T.stg32(Y[3, base], T.lds32(S[base]))
+            T.stg64(Y[3, base + 2 : base + 4], T.lds64(S[base + 2 : base + 4]))
+            T.stg128(Y[3, base + 4 : base + 8], T.lds128(S[base + 4 : base + 8]))
+            for i in T.serial(8):
+                Y[4, base + i] = T.__ldg(X[base + i])
+
+    return main
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_raw_bit_loads_and_stores():
+    # T.ldg* / stg* / lds* / sts*, 32 to 256 bits, and T.__ldg, as plain
+    # loads and stores.
+    n = 256
+    x = torch.randn(n, device="xpu")
+    y = torch.full((5, n), -1.0, device="xpu")
+    kernel = tilelang.compile(_raw_bits_copy(n), target="xpu")
+    source = kernel.get_kernel_source()
+    for name in ("load_global_256", "store_global_128_conditional", "load_global_128_conditional", "load_shared_64"):
+        assert f"tl::{name}(" in source
+    kernel(x, y)
+    y = y.cpu()
+    xs = x.cpu()
+    for row in (1, 4):
+        assert torch.equal(y[row], xs)
+    # Rows 0 and 3 copy 32, 64 and 128 bits of each 8 words: word 1 is left.
+    want = xs.clone().view(-1, 8)
+    want[:, 1] = -1.0
+    for row in (0, 3):
+        assert torch.equal(y[row], want.view(-1))
+    want = xs.clone().view(-1, 8)
+    want[1::2, :4] = 0.0
+    want[1::2, 4:] = -1.0
+    assert torch.equal(y[2], want.view(-1))
+
+
+def _arrive():
+    from tilelang.language.builtin import named_barrier_arrive
+
+    @T.prim_func
+    def main(A: T.Tensor((128,), T.int32)):
+        with T.Kernel(1, threads=128):
+            tx = T.get_thread_binding()
+            if tx < 64:
+                named_barrier_arrive(1, 128)
+            else:
+                T.sync_threads(1, 128)
+            A[tx] = tx
+
+    return main
+
+
+def test_xpu_named_barrier_arrive_is_rejected():
+    with pytest.raises(Exception, match="named_barrier_arrive is not supported by the XPU backend"):
+        tilelang.compile(_arrive(), target="xpu")
+
+
 if __name__ == "__main__":
     tilelang.testing.main()
