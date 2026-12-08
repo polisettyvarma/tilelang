@@ -1002,15 +1002,19 @@ void CodeGenTileLangXPU::VisitExpr_(const SelectNode *op, std::ostream &os) {
     CodeGenC::VisitExpr_(op, os);
     return;
   }
-  // Vector condition: select lane by lane.
-  std::string cond = SSAGetID(PrintExpr(op->condition), op->condition.dtype());
+  // Vector condition: select lane by lane. The condition has no XPU type
+  // of its own (clang's bool vectors are bit-packed; a vector comparison
+  // gives a -1/0 integer vector of its operands' width), so it is held in
+  // an `auto` variable and indexed.
+  std::string cond = name_supply_->FreshName("_cond");
+  std::string cond_value = PrintExpr(op->condition);
+  PrintIndent();
+  stream << "auto " << cond << " = " << cond_value << ";\n";
   std::string tval = SSAGetID(PrintExpr(op->true_value), op->dtype);
   std::string fval = SSAGetID(PrintExpr(op->false_value), op->dtype);
   for (int i = 0; i < op->dtype.lanes(); ++i) {
     std::ostringstream elem;
-    elem << "(";
-    PrintVecElemLoad(cond, op->condition.dtype(), i, elem);
-    elem << " ? ";
+    elem << "(" << cond << "[" << i << "] ? ";
     PrintVecElemLoad(tval, op->dtype, i, elem);
     elem << " : ";
     PrintVecElemLoad(fval, op->dtype, i, elem);

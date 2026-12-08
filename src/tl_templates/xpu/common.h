@@ -142,6 +142,26 @@ TL_BF16_VEC_BINARY(*)
 TL_BF16_VEC_BINARY(/)
 #undef TL_BF16_VEC_BINARY
 
+// Comparisons give -1/0 int vectors, as clang's native vector comparisons
+// do, so a vectorized T.Select over bfloat16 works like the other types.
+#define TL_BF16_VEC_COMPARE(OP)                                                \
+  template <int N>                                                             \
+  TL_DEVICE auto operator OP(const bfloat16_vec<N> &a,                         \
+                             const bfloat16_vec<N> &b) {                       \
+    typedef int mask_t __attribute__((ext_vector_type(N)));                    \
+    mask_t r;                                                                  \
+    _Pragma("unroll") for (int i = 0; i < N; ++i) r[i] =                       \
+        float(a.data[i]) OP float(b.data[i]) ? -1 : 0;                         \
+    return r;                                                                  \
+  }
+TL_BF16_VEC_COMPARE(<)
+TL_BF16_VEC_COMPARE(<=)
+TL_BF16_VEC_COMPARE(>)
+TL_BF16_VEC_COMPARE(>=)
+TL_BF16_VEC_COMPARE(==)
+TL_BF16_VEC_COMPARE(!=)
+#undef TL_BF16_VEC_COMPARE
+
 typedef bfloat16_vec<2> bfloat16x2;
 typedef bfloat16_vec<3> bfloat16x3;
 typedef bfloat16_vec<4> bfloat16x4;

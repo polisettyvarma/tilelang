@@ -9,6 +9,7 @@ src/xpu/op/gemm.cc picks between them.
 from __future__ import annotations
 
 from tilelang.cuda.op.gemm.gemm_fma import GemmFMA
+from tilelang.utils.language import is_fragment
 from tilelang.tileop.gemm.registry import register_gemm_impl
 from tilelang.xpu.target import target_is_xpu
 
@@ -20,6 +21,26 @@ GEMM_INST_XPU_FMA = "xpu.fma"
 
 class GemmXPUFMA(GemmFMA):
     """Scalar FMA GEMM on the XPU vector engines."""
+
+    def infer_layout(self, target, thread_nums: int):
+        # The fallback deals fragment elements round-robin over the
+        # work-items (_linear_fragment), which is only a layout when there are
+        # no more of them than work-items or they divide evenly; otherwise
+        # layout inference fails with an opaque "not bijective" error.
+        for buf in (self.A, self.B, self.C):
+            if not is_fragment(buf):
+                continue
+            elems = 1
+            for dim in buf.shape:
+                elems *= int(dim)
+            if elems > thread_nums and elems % thread_nums != 0:
+                shape = "x".join(str(int(d)) for d in buf.shape)
+                raise ValueError(
+                    f"T.gemm uses the FMA fallback for this shape and dtype, which spreads the "
+                    f"{shape} fragment {buf.name} evenly over the work-items: its {elems} elements "
+                    f"do not divide among {thread_nums}. Use a thread count that divides it."
+                )
+        return super().infer_layout(target, thread_nums)
 
 
 register_gemm_impl("xpu.fma", GEMM_INST_XPU_FMA, target_is_xpu, GemmXPUFMA)

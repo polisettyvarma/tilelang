@@ -340,10 +340,15 @@ public:
     std::array<size_t, 3> global = {wl.grid_dim(2) * local[0],
                                     wl.grid_dim(1) * local[1],
                                     wl.grid_dim(0) * local[2]};
-    for (size_t extent : global) {
-      if (extent == 0) {
-        return;
-      }
+    // A zero extent is an error, as CUDA's launch rejects it (issue #1993):
+    // a dynamic grid dimension of 0 usually means an empty input the host
+    // code did not guard.
+    for (int i = 0; i < 3; ++i) {
+      TVM_FFI_CHECK(wl.grid_dim(i) > 0 && wl.block_dim(i) > 0, ValueError)
+          << "XPU kernel " << name_ << " launched with an empty grid=("
+          << wl.grid_dim(0) << ", " << wl.grid_dim(1) << ", " << wl.grid_dim(2)
+          << "), block=(" << wl.block_dim(0) << ", " << wl.block_dim(1) << ", "
+          << wl.block_dim(2) << "); every dimension must be at least 1";
     }
     if (lib.launch(queue, kernel, global.data(), local.data(),
                    static_cast<int>(arg_sizes_.size()), void_args,

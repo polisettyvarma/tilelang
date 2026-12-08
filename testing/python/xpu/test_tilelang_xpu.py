@@ -3158,5 +3158,134 @@ def test_xpu_named_barrier_arrive_is_rejected():
         tilelang.compile(_arrive(), target="xpu")
 
 
+def _fill_ones(static_blocks):
+    n = T.dynamic("n")
+
+    @T.prim_func
+    def main(out: T.Tensor[(n,), T.float32]):
+        with T.Kernel(n if static_blocks is None else static_blocks, threads=1) as pid:
+            out[pid] = T.float32(1.0)
+
+    return main
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_empty_grid_raises():
+    # A zero grid dimension is an error, as on CUDA (issue #1993), not a
+    # silent no-op: it usually means an empty input the host did not guard.
+    kernel = tilelang.compile(_fill_ones(None), target="xpu")
+    out = torch.zeros(4, device="xpu")
+    kernel(out)
+    assert out.eq(1).all()
+    with pytest.raises(ValueError, match="launched with an empty grid"):
+        kernel(torch.zeros(0, device="xpu"))
+    kernel = tilelang.compile(_fill_ones(0), target="xpu")
+    out = torch.zeros(4, device="xpu")
+    with pytest.raises(ValueError, match="launched with an empty grid"):
+        kernel(out)
+    assert out.eq(0).all()
+
+
+def _expression_shaped_outputs():
+    m = T.dynamic("m")
+    k = T.dynamic("k")
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((m,), T.float32),
+        D: T.Tensor((k,), T.float32),
+        B: T.Tensor((m * 2 + 1,), T.float32),
+        C: T.Tensor((T.ceildiv(m, 4), k), T.float32),
+    ):
+        with T.Kernel(1, threads=1):
+            for i in T.serial(m * 2 + 1):
+                B[i] = A[i % m] + 1.0
+            for i, j in T.grid(T.ceildiv(m, 4), k):
+                C[i, j] = T.Cast(T.float32, i * 10 + j)
+
+    return main
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_outputs_shaped_by_expressions():
+    # Outputs allocated by the adapter may have dimensions computed from the
+    # symbolic ones (m * 2 + 1, ceildiv(m, 4)).
+    kernel = tilelang.compile(_expression_shaped_outputs(), target="xpu", out_idx=[2, 3])
+    a = torch.arange(37, dtype=torch.float32, device="xpu")
+    b, c = kernel(a, torch.zeros(3, device="xpu"))
+    assert b.shape == (75,) and c.shape == (10, 3)
+    torch.testing.assert_close(b, a.repeat(3)[:75] + 1.0)
+    torch.testing.assert_close(c, (torch.arange(10)[:, None] * 10 + torch.arange(3)).float().to("xpu"))
+
+
+def _vector_select(dtype, lanes):
+    @T.prim_func
+    def main(A: T.Tensor((lanes,), dtype), B: T.Tensor((lanes,), dtype), C: T.Tensor((2, lanes), dtype)):
+        with T.Kernel(1, threads=1):
+            for i in T.vectorized(lanes):
+                a = A[i]
+                b = B[i]
+                C[0, i] = T.Select(a > b, a, b + T.cast(1, dtype))
+                C[1, i] = T.Select(T.And(a > T.cast(0, dtype), b > T.cast(0, dtype)), a, b)
+
+    return main
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("dtype", [T.float32, T.float16, T.bfloat16, T.int32, T.int8])
+@pytest.mark.parametrize("lanes", [4, 8])
+def test_xpu_vectorized_select(dtype, lanes):
+    # A vectorized T.Select has a vector condition, which has no XPU type of
+    # its own; it is selected lane by lane (issue #2682).
+    kernel = tilelang.compile(_vector_select(dtype, lanes), target="xpu")
+    assert "auto _cond" in kernel.get_kernel_source()
+    tdtype = getattr(torch, str(dtype))
+    gen = torch.Generator().manual_seed(lanes)
+    a = (torch.randn(lanes, generator=gen) * 4).to(tdtype).to("xpu")
+    b = (torch.randn(lanes, generator=gen) * 4).to(tdtype).to("xpu")
+    c = torch.empty(2, lanes, dtype=tdtype, device="xpu")
+    kernel(a, b, c)
+    assert torch.equal(c[0], torch.where(a > b, a, b + 1))
+    assert torch.equal(c[1], torch.where((a > 0) & (b > 0), a, b))
+
+
+def _single_block_gemm(M, N, threads, dtype, policy):
+    @T.prim_func
+    def main(A: T.Tensor((M, 32), dtype), B: T.Tensor((32, N), dtype), C: T.Tensor((M, N), T.float32)):
+        with T.Kernel(1, threads=threads):
+            A_shared = T.alloc_shared((M, 32), dtype)
+            B_shared = T.alloc_shared((32, N), dtype)
+            C_local = T.alloc_fragment((M, N), T.float32)
+            T.clear(C_local)
+            T.copy(A, A_shared)
+            T.copy(B, B_shared)
+            T.gemm(A_shared, B_shared, C_local, policy=policy)
+            T.copy(C_local, C)
+
+    return main
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("dtype", [T.float16, T.float32])
+@pytest.mark.parametrize("M,N", [(16, 104), (48, 64), (288, 8), (16, 16), (8, 16), (96, 40)])
+@pytest.mark.parametrize("threads", [64, 224, 256, 384])
+def test_xpu_gemm_partitions_cover_or_raise(dtype, M, N, threads):
+    # Issue #2537 on XPU: every warp partition either covers the whole tile
+    # or is rejected with a clear error, never leaving rows or columns
+    # unwritten.
+    from tilelang.language import GemmWarpPolicy
+
+    for policy in (GemmWarpPolicy.Square, GemmWarpPolicy.FullRow, GemmWarpPolicy.FullCol):
+        try:
+            kernel = tilelang.compile(_single_block_gemm(M, N, threads, dtype, policy), target="xpu", out_idx=[2])
+        except Exception as err:  # noqa: PERF203
+            assert re.search(r"cannot split a \d+x\d+ tile among|FMA fallback .* do not divide", str(err)), str(err)[-500:]
+            continue
+        tdtype = getattr(torch, str(dtype))
+        a = torch.randint(0, 3, (M, 32), dtype=tdtype, device="xpu")
+        b = torch.randint(0, 3, (32, N), dtype=tdtype, device="xpu")
+        assert torch.equal(kernel(a, b), a.float() @ b.float())
+
+
 if __name__ == "__main__":
     tilelang.testing.main()

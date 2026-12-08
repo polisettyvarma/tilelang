@@ -856,6 +856,17 @@ sequenceDiagram
   - kernel artefacts are always `XPUModuleNode` bytes (SPIR-V/zebin), never
     per-kernel host `.so` files, which keeps a single `libsycl` dependency
     (P9).
+  - outputs (`out_idx`, `T.empty`) are allocated by the adapter, not by the
+    kernel's host code: XPU does not declare
+    `supports_callee_allocated_outputs`. The host-code path allocates through
+    the DLPack exchange API's tensor allocator, and PyTorch 2.14's (like
+    tvm-ffi's fallback, `_build_optional_torch_c_dlpack.py`) cannot allocate
+    on XPU: its oneAPI device lookup needs a data pointer ("Can't get ATen
+    device for XPU without XPU data"). The adapter evaluates output dimensions
+    computed from symbolic ones, such as `m * 2 + 1`, itself.
+- **Empty launches raise.** A grid or block dimension of 0 is a
+  `ValueError` at launch, as CUDA's launch rejects it (issue #1993), rather
+  than a silent no-op.
 
 ### 7.7 Tile operations
 
@@ -967,6 +978,7 @@ a CRI host (and oneAPI ≥ 2026.2 for SYCL-side enum use) is needed for those te
 | | `src/transform/make_packed_api.cc:453`, `tvm_ffi_binder.cc:994` | host-mapped buffers: leave unsupported for XPU (clear error) |
 | Device utils | `tilelang/utils/device.py` | `IS_XPU`, `Event`, `get_current_device`, `device_synchronize` |
 | JIT adapters | `tilelang/jit/adapter/base.py:24,80,123`, `tvm_ffi.py:94` | `torch.xpu` device/stream functors, device switching |
+| | `tilelang/jit/adapter/tvm_ffi.py` | caller-allocated outputs: evaluate dimensions that are expressions of symbolic ones (all backends without callee-allocated outputs) |
 | | `tilelang/jit/kernel.py:582` | `get_kernel_source` for xpu |
 | Profiler | `tilelang/profiler/__init__.py:29,310`, `bench.py:29,86` | accept `xpu`; `torch.xpu.Event` timing; no cupti/cudagraph |
 | Autotuner | `tilelang/autotuner/tuner.py:500-600,767` | `torch.xpu.set_device`, multi-device |
