@@ -2234,20 +2234,27 @@ def _view_at(shape, dtype, offset_bytes, fill):
     return view
 
 
+def _misaligned_out_dtype(name, tdtype):
+    return torch.float32 if name.startswith("gemm") or name == "atomic" else tdtype
+
+
+# Only offsets that are a whole number of elements of the shifted tensor.
+_MISALIGNED_CASES = [
+    pytest.param(name, dtype, offset_bytes, which, id=f"{which}-{offset_bytes}-{dtype}-{name}")
+    for which in ("inputs", "outputs")
+    for offset_bytes in (0, 2, 4, 8, 16)
+    for dtype in (T.float16, T.bfloat16, T.float32)
+    for name in _MISALIGNED_KERNELS
+    if offset_bytes % (_TORCH_DTYPES[dtype] if which == "inputs" else _misaligned_out_dtype(name, _TORCH_DTYPES[dtype])).itemsize == 0
+]
+
+
 @tilelang.testing.requires_xpu
-@pytest.mark.parametrize("name", list(_MISALIGNED_KERNELS))
-@pytest.mark.parametrize("dtype", [T.float16, T.bfloat16, T.float32])
-@pytest.mark.parametrize("offset_bytes", [0, 2, 4, 8, 16])
-@pytest.mark.parametrize("which", ["inputs", "outputs"])
+@pytest.mark.parametrize(("name", "dtype", "offset_bytes", "which"), _MISALIGNED_CASES)
 def test_xpu_misaligned_arguments_never_corrupt(name, dtype, offset_bytes, which):
     make, in_shapes, out_shapes, pass_configs = _MISALIGNED_KERNELS[name]
-    if name.startswith("gemm") and dtype == T.float32:
-        pytest.skip("fp32 GEMMs use FMA, which the copy kernels cover")
     tdtype = _TORCH_DTYPES[dtype]
-    out_dtype = torch.float32 if name.startswith("gemm") or name == "atomic" else tdtype
-    shifted = tdtype if which == "inputs" else out_dtype
-    if offset_bytes % torch.tensor([], dtype=shifted).element_size():
-        pytest.skip("offset is not a whole number of elements")
+    out_dtype = _misaligned_out_dtype(name, tdtype)
     func, reference = make(dtype)
     kernel = tilelang.compile(func, target="xpu", pass_configs=pass_configs)
     inputs = [_view_at(shape, tdtype, offset_bytes if which == "inputs" else 0, True) for shape in in_shapes]
@@ -2380,8 +2387,6 @@ def _guarded(shape, dtype):
 @pytest.mark.parametrize("shape_index", [0, 1], ids=["rows_partial", "all_partial"])
 def test_xpu_partial_tiles_stay_inside_tensors(name, dtype, shape_index):
     make, shapes, out_dtype, pass_configs = _EDGE_KERNELS[name]
-    if name.startswith("gemm") and dtype == T.float32:
-        pytest.skip("fp32 GEMMs use FMA, which the copy kernels cover")
     tdtype = _TORCH_DTYPES[dtype]
     out_dtype = out_dtype or tdtype
     shape = shapes[shape_index]
@@ -2498,8 +2503,6 @@ _DYNAMIC_SIZES = {
 @pytest.mark.parametrize("dtype", [T.float16, T.bfloat16, T.float32])
 @pytest.mark.parametrize("name", ["copy", "row_sum", "gemm_shared", "gemm_global"])
 def test_xpu_dynamic_shapes_stay_inside_tensors(name, dtype):
-    if name.startswith("gemm") and dtype == T.float32:
-        pytest.skip("fp32 GEMMs use FMA, which the copy kernels cover")
     tdtype = _TORCH_DTYPES[dtype]
     if name == "copy":
         func, configs = _dynamic_copy(dtype), {}
