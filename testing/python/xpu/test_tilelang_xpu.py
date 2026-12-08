@@ -3907,6 +3907,65 @@ def test_xpu_gemms_with_different_n_share_row_layout():
     assert "xpu_full_row_split" not in str(row_sums)
 
 
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("full_row", [True, False], ids=["FullRow", "FullCol"])
+def test_xpu_full_row_col_split_depends_on_shared_dim(full_row):
+    # 16 rows cannot go to all 4 sub-groups, so FullRow splits them as far as
+    # the tile allows (2 ways) for both GEMMs, as on CUDA and ROCm. Picking
+    # the most square split instead gave 2x2 for 16x32 and 1x4 for 16x512:
+    # the scale, laid out by the 16x512 loop, then could not be computed from
+    # the 16x32 row sums (deepseek_v32 sparse_mla_fwd with 64 threads).
+    # FullCol likewise, by columns.
+    small, large, K = 32, 512, 32
+    policy = T.GemmWarpPolicy.FullRow if full_row else T.GemmWarpPolicy.FullCol
+
+    def shape(n):
+        return (16, n) if full_row else (n, 16)
+
+    dim = 1 if full_row else 0
+
+    @T.prim_func
+    def scaled(
+        A1: T.Tensor((shape(small)[0], K), T.float16),
+        B1: T.Tensor((K, shape(small)[1]), T.float16),
+        A2: T.Tensor((shape(large)[0], K), T.float16),
+        B2: T.Tensor((K, shape(large)[1]), T.float16),
+        Out: T.Tensor(shape(large), T.float32),
+    ):
+        with T.Kernel(1, threads=64):
+            A1_s = T.alloc_shared(shape(small)[0:1] + (K,), T.float16)
+            B1_s = T.alloc_shared((K,) + shape(small)[1:], T.float16)
+            A2_s = T.alloc_shared(shape(large)[0:1] + (K,), T.float16)
+            B2_s = T.alloc_shared((K,) + shape(large)[1:], T.float16)
+            C1 = T.alloc_fragment(shape(small), T.float32)
+            C2 = T.alloc_fragment(shape(large), T.float32)
+            s1 = T.alloc_fragment((16,), T.float32)
+            scale = T.alloc_fragment((16,), T.float32)
+            T.copy(A1, A1_s)
+            T.copy(B1, B1_s)
+            T.copy(A2, A2_s)
+            T.copy(B2, B2_s)
+            T.gemm(A1_s, B1_s, C1, clear_accum=True, policy=policy)
+            T.gemm(A2_s, B2_s, C2, clear_accum=True, policy=policy)
+            T.reduce_sum(C1, s1, dim=dim)
+            for i in T.Parallel(16):
+                scale[i] = s1[i] * 0.5
+            for i, j in T.Parallel(*shape(large)):
+                C2[i, j] = C2[i, j] * (scale[i] if full_row else scale[j])
+            T.copy(C2, Out)
+
+    kernel = tilelang.compile(scaled, target="xpu")
+    a1 = torch.randn(shape(small)[0], K, dtype=torch.float16, device="xpu")
+    b1 = torch.randn(K, shape(small)[1], dtype=torch.float16, device="xpu")
+    a2 = torch.randn(shape(large)[0], K, dtype=torch.float16, device="xpu")
+    b2 = torch.randn(K, shape(large)[1], dtype=torch.float16, device="xpu")
+    out = torch.empty(shape(large), dtype=torch.float32, device="xpu")
+    kernel(a1, b1, a2, b2, out)
+    scale = (a1.float() @ b1.float()).sum(dim) * 0.5
+    ref = (a2.float() @ b2.float()) * (scale[:, None] if full_row else scale[None, :])
+    torch.testing.assert_close(out, ref, rtol=1e-3, atol=5e-2)
+
+
 def _thread_allreduce_kernel(reduce_threads, groups, combine, init):
     @T.prim_func
     def kernel(X: T.Tensor((groups, reduce_threads), T.float32), Y: T.Tensor((groups,), T.float32)):

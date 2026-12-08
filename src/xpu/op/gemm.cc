@@ -110,15 +110,26 @@ std::pair<int, int> ComputeDpasWarpPartition(const GemmWarpPolicyNode &policy,
   };
 
   int m_warp = 0, n_warp = 0;
-  if (policy.IsFullRow() && fits(num_warps, 1)) {
-    m_warp = num_warps;
-    n_warp = 1;
-  } else if (policy.IsFullCol() && fits(1, num_warps)) {
-    m_warp = 1;
-    n_warp = num_warps;
+  if (policy.IsFullRow() || policy.IsFullCol()) {
+    // As many splits along M (FullRow) or N (FullCol) as the tile allows, as
+    // on CUDA and ROCm. The split then depends on that dimension only, so
+    // GEMMs sharing it (say, a 16-row S = Q K^T and O += P V) hold each row
+    // (column) on the same threads.
+    for (int s = num_warps; s >= 1; --s) {
+      if (num_warps % s != 0) {
+        continue;
+      }
+      const int m = policy.IsFullRow() ? s : num_warps / s;
+      const int n = num_warps / m;
+      if (fits(m, n)) {
+        m_warp = m;
+        n_warp = n;
+        break;
+      }
+    }
   } else {
-    // Square, or a full-row/col request that does not divide the tile: pick
-    // the split whose per-warp tile is closest to square in elements.
+    // Square: pick the split whose per-warp tile is closest to square in
+    // elements.
     float best = std::numeric_limits<float>::max();
     for (int m = 1; m <= num_warps; ++m) {
       if (num_warps % m != 0 || !fits(m, num_warps / m)) {
