@@ -2675,12 +2675,12 @@ def test_xpu_reduce_thread_sub_range(op, width, thread_offset, batch):
     # work-group barrier under the if hung, or gave wrong sums every run.
     kernel = tilelang.compile(_sub_range_reduce(op, width, thread_offset, batch), out_idx=-1, target="xpu")
     source = kernel.get_kernel_source()
-    assert "tl::reserve_named_barriers<" in source
     assert f"{thread_offset}, {width}" in source  # the AllReduce's range
     if thread_offset and batch == 1:
         # ThreadSync's barrier between the rows' reductions is under the if
         # too, so it is a named barrier as well.
-        assert f"tl::named_barrier_sync<3, {width}>" in source
+        assert "tl::named_barrier_wait" in source
+    assert f"tl::make_named_barrier<{width}>" in source
     a = torch.randint(-1000, 1000, (4, width, 1), dtype=torch.int32, device="xpu")
     expected = (a.sum(1) if op == "sum" else a.amax(1)).to(torch.int32)
     for _ in range(5):
@@ -2691,6 +2691,96 @@ def test_xpu_reduce_thread_sub_range_needs_whole_sub_groups():
     # A named barrier counts sub-groups, so the range must start on one.
     with pytest.raises(Exception, match="requires a warp-aligned participating thread range, got base 8"):
         tilelang.compile(_sub_range_reduce("sum", 64, 8, 1), out_idx=-1, target={"kind": "xpu", "arch": "bmg"})
+
+
+def _divergent_scan(threads, part, steps):
+    # A suffix scan by work-items 0 .. part - 1 under an if, between named
+    # barriers (T.sync_threads(id, count)), with an if that diverges within a
+    # sub-group between them, as in examples/deepseek_v32/topk_selector.py.
+    @T.prim_func
+    def main(A: T.Tensor((threads,), T.int32)):
+        with T.Kernel(1, threads=threads):
+            tx = T.get_thread_binding()
+            s = T.alloc_shared((threads,), T.int32)
+            v = T.alloc_var(T.int32)
+            s[tx] = 1
+            T.sync_threads()
+            if tx < part:
+                for i in T.serial(steps):
+                    T.sync_threads(3, part)
+                    if tx + (1 << i) < part:
+                        v = s[tx] + s[tx + (1 << i)]
+                    T.sync_threads(3, part)
+                    if tx + (1 << i) < part:
+                        s[tx] = v
+            T.sync_threads()
+            A[tx] = s[tx]
+
+    return main
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize(("threads", "part", "steps"), [(1024, 256, 8), (256, 256, 8), (64, 32, 2)])
+def test_xpu_named_barriers_around_divergent_code(threads, part, steps):
+    # IGC copied inline-asm named barriers into both sides of a branch that
+    # diverges within a sub-group; the sub-group signaled twice and the kernel
+    # hung. IGC's own named barriers are convergent.
+    kernel = tilelang.compile(_divergent_scan(threads, part, steps), target="xpu")
+    assert f"tl::make_named_barrier<{part}>" in kernel.get_kernel_source()
+    a = torch.zeros(threads, dtype=torch.int32, device="xpu")
+    kernel(a)
+    expected = torch.ones(threads, dtype=torch.int32)
+    expected[:part] = torch.clamp(part - torch.arange(part), max=1 << steps).int()
+    torch.testing.assert_close(a.cpu(), expected, rtol=0, atol=0)
+
+
+def _many_sub_group_reductions(count):
+    @T.prim_func
+    def main(A: T.Tensor((count, 64), T.float32), O: T.Tensor((count,), T.float32)):
+        with T.Kernel(1, threads=64):
+            f = T.alloc_fragment((1, 64), T.float32)
+            r = T.alloc_fragment((1,), T.float32)
+            for i in T.unroll(count, explicit=True):
+                T.copy(A[i : i + 1, :], f)
+                T.reduce_sum(f, r, dim=1)
+                O[i] = r[0]
+
+    return main
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_reductions_share_a_named_barrier():
+    # IGC gives each named_barrier_init call its own hardware barrier, of 31.
+    # Reductions over the same thread range share one, made at kernel entry,
+    # so 40 of them fit.
+    kernel = tilelang.compile(_many_sub_group_reductions(40), target="xpu")
+    source = kernel.get_kernel_source()
+    assert source.count("tl::make_named_barrier<") == 1
+    a = torch.randn(40, 64, device="xpu")
+    o = torch.empty(40, device="xpu")
+    kernel(a, o)
+    torch.testing.assert_close(o, a.sum(1), rtol=1e-5, atol=1e-4)
+
+
+def _distinct_partial_syncs(count):
+    @T.prim_func
+    def main(A: T.Tensor((64,), T.int32)):
+        with T.Kernel(1, threads=64):
+            tx = T.get_thread_binding()
+            if tx < 32:
+                for i in T.unroll(count, explicit=True):
+                    T.sync_threads(i + 1, 32)
+            A[tx] = tx
+
+    return main
+
+
+def test_xpu_named_barrier_limit():
+    # A work-group has 31 named barriers; IGC crashed on a 32nd.
+    xpu = {"kind": "xpu", "arch": "bmg"}
+    tilelang.compile(_distinct_partial_syncs(31), target=xpu)
+    with pytest.raises(ValueError, match="needs 32 named barriers, more than the 31 of a work-group"):
+        tilelang.compile(_distinct_partial_syncs(32), target=xpu)
 
 
 if __name__ == "__main__":

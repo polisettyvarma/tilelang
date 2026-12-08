@@ -673,8 +673,8 @@ branches.
   memory property), `local` → registers, `global` → USM pointer params.
 - Barriers / fences: `tvm_storage_sync("shared")` → `group_barrier`;
   `"warp"` → `sub_group` barrier; a partial `tvm_storage_sync("shared", id,
-  threads)` → Xe2 named barrier `id` (see the Phase 3 notes on named
-  barriers).
+  threads)` → an Xe2 named barrier over `threads` (see the Phase 3 notes on
+  named barriers).
 - Builtins: `tl.xpu_dpas` → `__spirv_SubgroupMatrixMultiplyAccumulateINTEL`
   (or `joint_matrix` in a first cut); block I/O builtins → SPIR-V 2D block
   intrinsics; math via `intrin_rule_xpu.cc` (`sycl::` / `sycl::native::`).
@@ -1633,18 +1633,18 @@ Measured on one B60, warmed, median of five rounds, same run, µs (torch alongsi
 
 A scan runs one segment of sub-group width at a time, so 32 lanes halve its steps: cumsum is 1.95x faster. Reductions gain 8%, and softmax reaches torch. Bandwidth-bound kernels are unchanged, apart from the bf16 add, which runs at bandwidth at 32 but 10% below it at 16. (Torch's row sum is not comparable: it converts the input to fp32 first.)
 
-**Named barriers for thread sub-ranges (2026-12-08).** When a fragment layout gives the data of a reduction to a range of work-items that does not start at 0, the lowering wraps the reduction in `if (first <= tid)`. Its steps across sub-groups, and ThreadSync's barrier between successive rows, then ran a work-group barrier the other work-items never reach. That is undefined in SYCL; on BMG the participants ran ahead and read partial sums, and `test_reduce_redux_layout_runtime[64-1-32]` (64 of 96 work-items) was wrong on every run, as was every other range tried that spans sub-groups. CUDA uses named barriers (`bar.sync id, threads`) here, and XPU now does the same with Xe2's: `tl::named_barrier_sync<id, threads>` (`common.h`) is `nbarrier.signal` / `nbarrier.wait` in inline vISA, after an SLM fence, as in sycl-tla's `cute/arch/xe_named_barrier.hpp`. The shared reduce lowering resolves the participating range when `Impl::UsesPartialBarrier` says so (by default when more than 32 threads reduce on a CUDA target with named barriers, as before; on XPU when more than a sub-group). `tl::AllReduce` takes the range as `thread_offset, all_threads` and synchronizes on barrier 1, as CUDA's does, and ThreadSync's partial `tvm_storage_sync(scope, id, threads)` prints barrier `id` (3 up). IGC must be told how many named barriers a kernel uses, through one `named_barrier_init` call per barrier; it adds up the calls, so the codegen reserves barriers 1 to the highest used once, at kernel entry (`tl::reserve_named_barriers`). Without that reservation the kernel hangs. A named barrier counts sub-groups, so a range must start and end on sub-group boundaries; other ranges are rejected at compile time by the shared lowering, as on CUDA.
+**Named barriers for thread sub-ranges (2026-12-08).** When a fragment layout gives the data of a reduction to a range of work-items that does not start at 0, the lowering wraps the reduction in `if (first <= tid)`. Its steps across sub-groups, and ThreadSync's barrier between successive rows, then ran a work-group barrier the other work-items never reach. That is undefined in SYCL; on BMG the participants ran ahead and read partial sums, and `test_reduce_redux_layout_runtime[64-1-32]` (64 of 96 work-items) was wrong on every run, as was every other range tried that spans sub-groups. CUDA uses named barriers (`bar.sync id, threads`) here, and XPU now does the same with Xe2's, through IGC's OpenCL named barriers: `tl::make_named_barrier<threads>()` (`named_barrier_init` with the sub-group count) and `tl::named_barrier_wait` (`work_group_named_barrier`, fencing SLM, and global memory where the kernel's work-group barriers do), in `common.h`. The shared reduce lowering resolves the participating range when `Impl::UsesPartialBarrier` says so (by default when more than 32 threads reduce on a CUDA target with named barriers, as before; on XPU when more than a sub-group). `tl::AllReduce` takes the range as `thread_offset, all_threads`. IGC gives each `named_barrier_init` call its own hardware barrier, so the codegen makes the kernel's barriers once at kernel entry, one per reduction range and one per ThreadSync id, and passes them by variable: `tl::AllReduce<...>::run(..., barrier)` and, for ThreadSync's partial `tvm_storage_sync(scope, id, threads)`, `tl::named_barrier_wait(barrier)`. Every reduction over a range shares its barrier, as all the rows of an unrolled loop do; making one per call instead needed 128 in one shared reduce test. A work-group has 31 barriers and IGC crashed on a 32nd, so the codegen rejects a kernel that needs more with a `ValueError` (`test_xpu_named_barrier_limit`). A first version used `nbarrier.signal` / `nbarrier.wait` in inline vISA, as sycl-tla's `cute/arch/xe_named_barrier.hpp` does, with barriers reserved at kernel entry. IGC does not treat inline assembly as convergent: in `examples/deepseek_v32/topk_selector.py`, whose scan between named barriers has an `if` that diverges within a sub-group, it copied the barrier into both sides of the branch, the sub-group signaled twice, and the kernel hung. IGC's own named barriers are convergent (`test_xpu_named_barriers_around_divergent_code`). A named barrier counts sub-groups, so a range must start and end on sub-group boundaries; other ranges are rejected at compile time by the shared lowering, as on CUDA.
 
 Reductions over the whole work-group use the named barrier too, since its count makes it equivalent there. That is faster on BMG: softmax over rows, whose reductions cross sub-groups, gains up to 15%. Attention's row statistics stay within a sub-group and have no such barrier; their source and time are unchanged. Same run, warmed, B60, ms, work-group barrier → named barrier:
 
 | Kernel | fp16 | bf16 |
 | --- | --- | --- |
-| softmax 16384x4096, 1 row / 256 work-items | 0.686 → 0.682 | 0.680 → 0.677 |
-| softmax, 2 rows / 256 | 0.748 → 0.714 | 0.742 → 0.704 |
-| softmax, 4 rows / 128 | 0.726 → 0.699 | 0.728 → 0.698 |
-| softmax, 8 rows / 256 | 0.976 → 0.836 | 0.988 → 0.840 |
-| fwd bhsd attention 128x128/256, B1 H32 S4096 D128 | 5.271 → 5.272 | 5.272 → 5.273 |
-| same, causal | 3.531 → 3.526 | 3.543 → 3.542 |
+| softmax 16384x4096, 1 row / 256 work-items | 0.687 → 0.679 | 0.681 → 0.675 |
+| softmax, 2 rows / 256 | 0.749 → 0.699 | 0.744 → 0.694 |
+| softmax, 4 rows / 128 | 0.725 → 0.698 | 0.729 → 0.697 |
+| softmax, 8 rows / 256 | 0.976 → 0.840 | 0.992 → 0.842 |
+| fwd bhsd attention 128x128/256, B1 H32 S4096 D128 | 5.284 → 5.272 | 5.280 → 5.280 |
+| same, causal | 3.540 → 3.532 | 3.536 → 3.540 |
 
 ## 10. Risks & Open Questions
 

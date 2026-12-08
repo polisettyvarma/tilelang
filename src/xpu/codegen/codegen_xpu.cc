@@ -12,11 +12,11 @@
 #include <tvm/tirx/op.h>
 #include <tvm/tirx/stmt_functor.h>
 
-#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <iomanip>
 #include <limits>
+#include <map>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -399,16 +399,47 @@ bool HasBarrierInLoop(const Stmt &body) {
 }
 
 /*!
- * \brief The highest named barrier id \p body uses, or 0 if none.
+ * \brief The key of the named barrier a tl::AllReduce call uses, or "" if
+ * it uses none.
  *
- * ThreadSync numbers the barriers of guarded thread sub-ranges from
- * ReservedNamedBarriers::kFirstUsedBarrier, as tvm_storage_sync(scope, id,
- * threads). A tl::AllReduce whose all_threads argument (its fifth) is
- * nonzero uses barrier 1 (tl_templates/xpu/reduce.h).
+ * A tl::AllReduce<Reducer, threads, scale, thread_offset, all_threads, ...>
+ * synchronizes its steps across sub-groups with a named barrier over its
+ * thread range when all_threads is nonzero (tl_templates/xpu/reduce.h).
+ * AllReduces over the same range share one, as CUDA's all use bar.sync 1.
  */
-int MaxNamedBarrierId(const Stmt &body) {
-  int max_id = 0;
-  PostOrderVisit(body, [&max_id](const ffi::ObjectRef &node) {
+std::string AllReduceBarrierKey(const std::string &name, int sub_group_size,
+                                int *threads) {
+  const std::string prefix = "tl::AllReduce<";
+  if (name.rfind(prefix, 0) != 0) {
+    return "";
+  }
+  std::vector<std::string> fields;
+  std::string args = name.substr(prefix.size(), name.find('>') - prefix.size());
+  for (size_t pos = 0; pos != std::string::npos;) {
+    size_t next = args.find(',', pos);
+    fields.push_back(args.substr(pos, next - pos));
+    pos = next == std::string::npos ? next : next + 1;
+  }
+  if (fields.size() < 5 || std::stoi(fields[1]) <= sub_group_size ||
+      std::stoi(fields[4]) == 0) {
+    return "";
+  }
+  *threads = std::stoi(fields[4]);
+  return "reduce:" + std::to_string(std::stoi(fields[3])) + ":" +
+         std::to_string(*threads);
+}
+
+/*!
+ * \brief The named barriers of a kernel, by key, with their thread counts.
+ *
+ * Besides the AllReduce ones, each id of ThreadSync's partial
+ * tvm_storage_sync(scope, id, threads) is one barrier: ThreadSync gives
+ * disjoint thread groups different ids.
+ */
+std::map<std::string, int> CollectNamedBarriers(const Stmt &body,
+                                                int sub_group_size) {
+  std::map<std::string, int> barriers;
+  PostOrderVisit(body, [&](const ffi::ObjectRef &node) {
     const auto *call = node.as<CallNode>();
     if (call == nullptr) {
       return;
@@ -416,36 +447,26 @@ int MaxNamedBarrierId(const Stmt &body) {
     if (call->op.same_as(builtin::tvm_storage_sync()) &&
         call->args.size() == 3) {
       const auto *id = call->args[1].as<IntImmNode>();
-      TVM_FFI_ICHECK(id != nullptr) << "named barrier id must be constant";
-      max_id = std::max(max_id, static_cast<int>(id->value));
+      const auto *threads = call->args[2].as<IntImmNode>();
+      TVM_FFI_CHECK(id != nullptr && threads != nullptr, ValueError)
+          << "T.sync_threads(barrier_id, thread_count) on XPU needs a "
+             "compile-time barrier id and thread count: Xe2 named barriers "
+             "are made at kernel entry";
+      barriers["sync:" + std::to_string(id->value)] =
+          static_cast<int>(threads->value);
     } else if (call->op.same_as(builtin::call_extern()) &&
                !call->args.empty()) {
-      const auto *name = call->args[0].as<StringImmNode>();
-      if (name == nullptr) {
-        return;
-      }
-      const std::string value = name->value;
-      if (value.rfind("tl::AllReduce<", 0) != 0) {
-        return;
-      }
-      // tl::AllReduce<Reducer, threads, scale, thread_offset, all_threads,
-      // ...>::run
-      std::string args = value.substr(14, value.find('>') - 14);
-      std::vector<std::string> fields;
-      for (size_t pos = 0; pos != std::string::npos;) {
-        size_t next = args.find(',', pos);
-        fields.push_back(args.substr(pos, next - pos));
-        pos = next == std::string::npos ? next : next + 1;
-      }
-      if (fields.size() >= 5 && std::stoi(fields[4]) != 0) {
-        max_id = std::max(max_id, 1);
+      if (const auto *name = call->args[0].as<StringImmNode>()) {
+        int threads = 0;
+        std::string key =
+            AllReduceBarrierKey(name->value, sub_group_size, &threads);
+        if (!key.empty()) {
+          barriers[key] = threads;
+        }
       }
     }
   });
-  TVM_FFI_CHECK(max_id < 32, ValueError)
-      << "XPU kernel needs named barrier " << max_id
-      << ", but Xe2 has named barriers 1 to 31";
-  return max_id;
+  return barriers;
 }
 
 /*!
@@ -529,6 +550,15 @@ void CodeGenTileLangXPU::AddFunction(const GlobalVar &gvar, const PrimFunc &f) {
     }
   }
 
+  std::map<std::string, int> named_barriers =
+      CollectNamedBarriers(f->body, sub_group_size_);
+  TVM_FFI_CHECK(named_barriers.size() <= 31, ValueError)
+      << "XPU kernel " << global_symbol.value() << " needs "
+      << named_barriers.size()
+      << " named barriers, more than the 31 of a work-group. Each thread range "
+         "that a reduction across sub-groups runs on, and each barrier over "
+         "part of the work-group, takes one.";
+
   slm_bytes_ = 0;
   barrier_fences_global_ =
       GlobalOrderingAnalyzer::NeedsGlobalFence(f, non_restrict);
@@ -583,9 +613,13 @@ void CodeGenTileLangXPU::AddFunction(const GlobalVar &gvar, const PrimFunc &f) {
             "sycl::ext::oneapi::this_work_item::get_nd_item<3>();\n";
   PrintIndent();
   stream << "(void)__tl_item;\n";
-  if (int named_barriers = MaxNamedBarrierId(f->body)) {
+  named_barrier_vars_.clear();
+  for (const auto &[key, threads] : named_barriers) {
+    std::string var = name_supply_->FreshName("__tl_named_barrier");
+    named_barrier_vars_[key] = var;
     PrintIndent();
-    stream << "tl::reserve_named_barriers<" << named_barriers << ">();\n";
+    stream << "tl::named_barrier_t " << var << " = tl::make_named_barrier<"
+           << threads << ">();\n";
   }
   PreFunctionBody(f);
   PrintStmt(f->body);
@@ -644,9 +678,13 @@ void CodeGenTileLangXPU::PrintStorageSync(const CallNode *op) {
   } else if ((sync == "shared" || sync == "shared.dyn") &&
              op->args.size() == 3) {
     // ThreadSync's barrier over a guarded thread sub-range: (id, threads).
+    const auto *id = op->args[1].as<IntImmNode>();
+    auto it = named_barrier_vars_.find("sync:" + std::to_string(id->value));
+    TVM_FFI_ICHECK(it != named_barrier_vars_.end());
     PrintIndent();
-    stream << "tl::named_barrier_sync<" << op->args[1] << ", " << op->args[2]
-           << (barrier_fences_global_ ? ", true" : "") << ">();\n";
+    stream << "tl::named_barrier_wait"
+           << (barrier_fences_global_ ? "<true>" : "") << "(" << it->second
+           << ");\n";
   } else if (sync == "shared" || sync == "shared.dyn") {
     PrintIndent();
     if (barrier_fences_global_) {
@@ -981,6 +1019,21 @@ void CodeGenTileLangXPU::PrintCallExtern(Type ret_type,
                                          const ffi::Array<PrimExpr> &args,
                                          bool skip_first_arg,
                                          std::ostream &os) { // NOLINT(*)
+  int barrier_threads = 0;
+  std::string barrier_key =
+      AllReduceBarrierKey(static_cast<std::string>(global_symbol),
+                          sub_group_size_, &barrier_threads);
+  if (!barrier_key.empty()) {
+    // The AllReduce takes the kernel's named barrier over its range.
+    auto it = named_barrier_vars_.find(barrier_key);
+    TVM_FFI_ICHECK(it != named_barrier_vars_.end());
+    os << global_symbol << "(";
+    for (size_t i = static_cast<size_t>(skip_first_arg); i < args.size(); ++i) {
+      os << PrintExpr(args[i]) << ", ";
+    }
+    os << it->second << ")";
+    return;
+  }
   DataType ret_dtype = GetRuntimeDataType(ret_type);
   if (!ret_dtype.is_vector()) {
     CodeGenC::PrintCallExtern(ret_type, global_symbol, args, skip_first_arg,

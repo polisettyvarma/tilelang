@@ -13,6 +13,7 @@
 #include <tvm/target/codegen.h>
 #include <tvm/target/target.h>
 
+#include <map>
 #include <string>
 
 #include "backend/common/codegen/codegen_c_base.h"
@@ -86,6 +87,11 @@ private:
   // its name for diagnostics.
   int64_t slm_bytes_{0};
   std::string kernel_name_;
+  // The kernel's named barriers (tl_templates/xpu/common.h), made once at
+  // kernel entry: the variable of each, keyed by "reduce:<thread_offset>:
+  // <all_threads>" for tl::AllReduce calls and "sync:<id>" for ThreadSync's
+  // partial syncs (CollectNamedBarriers in codegen_xpu.cc).
+  std::map<std::string, std::string> named_barrier_vars_;
   // Whether the kernel's work-group barriers must fence global memory too
   // (GlobalOrderingAnalyzer in codegen_xpu.cc).
   bool barrier_fences_global_{true};
