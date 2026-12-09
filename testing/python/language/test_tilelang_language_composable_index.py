@@ -1,6 +1,7 @@
 import tilelang
 import tilelang.testing
 import tilelang.language as T
+from tilelang.utils.device import get_current_device
 import torch
 
 
@@ -32,7 +33,7 @@ def run_tilelang_composable_copy(M=1024, N=1024, block_M=128, block_N=128, dtype
         out_idx=[1],
         pass_configs={tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True},
     )
-    a = torch.randn(M, N, device="cuda", dtype=getattr(torch, dtype))
+    a = torch.randn(M, N, device=get_current_device(), dtype=getattr(torch, dtype))
     b = kernel(a)
     torch.testing.assert_close(b.flatten(), a.flatten(), rtol=1e-2, atol=1e-2)
 

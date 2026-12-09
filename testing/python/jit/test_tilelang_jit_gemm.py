@@ -1,6 +1,7 @@
 from tilelang import language as T
 import tilelang.testing
 import tilelang
+from tilelang.utils.device import get_current_device
 import torch
 
 
@@ -84,8 +85,8 @@ def run_gemm_kernel_jit(
         num_threads,
     )
 
-    A = torch.randn(M, K, dtype=torch.__getattribute__(in_dtype)).cuda()
-    B = torch.randn(K, N, dtype=torch.__getattribute__(in_dtype)).cuda()
+    A = torch.randn(M, K, dtype=torch.__getattribute__(in_dtype)).to(get_current_device())
+    B = torch.randn(K, N, dtype=torch.__getattribute__(in_dtype)).to(get_current_device())
 
     if trans_A:
         A = A.T

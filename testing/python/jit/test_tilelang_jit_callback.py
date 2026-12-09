@@ -2,6 +2,7 @@ from tilelang import language as T
 import tilelang.testing
 import tilelang
 from tilelang.engine.callback import register_cuda_postproc_callback, register_hip_postproc_callback
+from tilelang.utils.device import get_current_device
 import torch
 import pytest
 
@@ -200,8 +201,8 @@ def run_gemm_jit_kernel(
 
     matmul_kernel = tilelang.compile(program, out_idx=-1)
 
-    A = torch.randn(M, K, dtype=torch.__getattribute__(in_dtype)).cuda()
-    B = torch.randn(K, N, dtype=torch.__getattribute__(in_dtype)).cuda()
+    A = torch.randn(M, K, dtype=torch.__getattribute__(in_dtype)).to(get_current_device())
+    B = torch.randn(K, N, dtype=torch.__getattribute__(in_dtype)).to(get_current_device())
 
     if trans_A:
         A = A.T

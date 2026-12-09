@@ -4,9 +4,14 @@ import pytest
 import tilelang
 import tilelang.testing
 import tilelang.language as T
+from tilelang.utils.device import IS_CUDA, IS_XPU, get_current_device
+
+# The kernels reduce over 32 lanes. Intel XPU sub-groups are 16 lanes unless
+# the target asks for 32.
+TARGET = {"kind": "xpu", "thread_warp_size": 32} if IS_XPU and not IS_CUDA else None
 
 
-@tilelang.jit
+@tilelang.jit(target=TARGET)
 def get_kernel(reduce_op: str, dtype: str):
     assert reduce_op in ["sum", "max", "min", "bitand", "bitor"]
 
@@ -33,7 +38,7 @@ def get_kernel(reduce_op: str, dtype: str):
 
 
 def test_warp_reduce_sum():
-    a = torch.randn((32,), dtype=torch.float32, device="cuda")
+    a = torch.randn((32,), dtype=torch.float32, device=get_current_device())
     kernel = get_kernel("sum", T.float32)
     ref = torch.full_like(a, a.sum())
     kernel(a)
@@ -41,7 +46,7 @@ def test_warp_reduce_sum():
 
 
 def test_warp_reduce_max():
-    a = torch.randn((32,), dtype=torch.float32, device="cuda")
+    a = torch.randn((32,), dtype=torch.float32, device=get_current_device())
     kernel = get_kernel("max", T.float32)
     print(kernel.get_kernel_source())
     ref = torch.full_like(a, a.max())
@@ -50,7 +55,7 @@ def test_warp_reduce_max():
 
 
 def test_warp_reduce_min():
-    a = torch.randn((32,), dtype=torch.float32, device="cuda")
+    a = torch.randn((32,), dtype=torch.float32, device=get_current_device())
     kernel = get_kernel("min", T.float32)
     ref = torch.full_like(a, a.min())
     kernel(a)
@@ -61,7 +66,7 @@ def test_warp_reduce_min():
 @pytest.mark.parametrize("reduce_op", ["max", "min"])
 @pytest.mark.parametrize(("dtype", "step"), [("float16", 2**-4), ("bfloat16", 2**-3), ("float64", 2**-40)])
 def test_warp_reduce_float_precision(reduce_op, dtype, step):
-    values = (1.0 + torch.arange(1, 33, dtype=torch.float64, device="cuda") * step).to(getattr(torch, dtype))
+    values = (1.0 + torch.arange(1, 33, dtype=torch.float64, device=get_current_device()) * step).to(getattr(torch, dtype))
     reduced = values.max() if reduce_op == "max" else values.min()
     expected = torch.full_like(values, reduced)
     kernel = get_kernel(reduce_op, getattr(T, dtype))
@@ -70,7 +75,7 @@ def test_warp_reduce_float_precision(reduce_op, dtype, step):
 
 
 def test_warp_reduce_bitand():
-    a = torch.randint(0, 100, size=(32,), dtype=torch.int32, device="cuda")
+    a = torch.randint(0, 100, size=(32,), dtype=torch.int32, device=get_current_device())
     kernel = get_kernel("bitand", T.int32)
     ref_val = a[0]
     for i in range(1, a.shape[0]):
@@ -81,7 +86,7 @@ def test_warp_reduce_bitand():
 
 
 def test_warp_reduce_bitor():
-    a = torch.randint(0, 100, size=(32,), dtype=torch.int32, device="cuda")
+    a = torch.randint(0, 100, size=(32,), dtype=torch.int32, device=get_current_device())
     kernel = get_kernel("bitor", T.int32)
     ref_val = a[0]
     for i in range(1, a.shape[0]):
@@ -128,7 +133,7 @@ def test_warp_reduce_64(op, dtype, N):
     torch_dtype = getattr(torch, dtype)
     tl_dtype = getattr(T, dtype)
 
-    a = torch.randint(1 << 32, (1 << 63) - 1, (N,), dtype=torch_dtype, device="cuda")
+    a = torch.randint(1 << 32, (1 << 63) - 1, (N,), dtype=torch_dtype, device=get_current_device())
     ref = warp_reduce_ref(a)
 
     kernel = get_kernel(op, tl_dtype)

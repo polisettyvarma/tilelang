@@ -3,6 +3,7 @@ from tilelang import tvm as tvm
 import tilelang.testing
 import tilelang as tl
 import tilelang.language as T
+from tilelang.utils.device import get_current_device
 
 
 @tl.jit
@@ -38,9 +39,9 @@ def tensor_null_test(M, N, K, block_M, block_N, block_K, dtype=T.float16, accum_
 
 
 def run_test(M, N, K, block_M, block_N, block_K, dtype=T.float16, accum_dtype=T.float32):
-    a = torch.randn(M, K, device="cuda", dtype=dtype.as_torch())
-    b = torch.randn(N, K, device="cuda", dtype=dtype.as_torch())
-    c = torch.zeros(M, N, device="cuda", dtype=accum_dtype.as_torch())
+    a = torch.randn(M, K, device=get_current_device(), dtype=dtype.as_torch())
+    b = torch.randn(N, K, device=get_current_device(), dtype=dtype.as_torch())
+    c = torch.zeros(M, N, device=get_current_device(), dtype=accum_dtype.as_torch())
     kernel = tensor_null_test(M, N, K, block_M, block_N, block_K, dtype, accum_dtype, with_bias=False)
     kernel(a, b, c, None)
 

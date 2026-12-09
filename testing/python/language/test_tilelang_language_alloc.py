@@ -1,5 +1,6 @@
 import tilelang.testing
 from tilelang import language as T
+from tilelang.utils.device import get_current_device
 import torch
 
 
@@ -188,7 +189,7 @@ def run_alloc_global(
     # print(kernel.get_host_source())
     # code = kernel.get_kernel_source()
     # print(code)
-    A = torch.randn(N, device="cuda", dtype=getattr(torch, dtype))
+    A = torch.randn(N, device=get_current_device(), dtype=getattr(torch, dtype))
     B = kernel(A)
     torch.testing.assert_close(B, A, rtol=1e-2, atol=1e-2)
 
@@ -222,7 +223,7 @@ def run_alloc_global_eagerjit(
     block_N,
     dtype,
 ):
-    A = torch.randn(N, device="cuda", dtype=getattr(torch, dtype))
+    A = torch.randn(N, device=get_current_device(), dtype=getattr(torch, dtype))
     B = alloc_global_eagerjit(A, block_N, dtype)
     torch.testing.assert_close(B, A, rtol=1e-2, atol=1e-2)
 
@@ -233,7 +234,6 @@ def test_alloc_global():
 
 
 def alloc_barrier_kernel(arrive_count):
-
     @T.prim_func
     def main(A: T.Tensor((128,), T.float16)):
         with T.Kernel(1, threads=128):

@@ -11,6 +11,7 @@ import pytest
 import tilelang as tl
 import tilelang.language as T
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 
 
 def make_kernel(reduce_threads, dtype, reduce_op, reduce_id):
@@ -49,7 +50,7 @@ BF16_VALS = [3.0, 8.0, 5.0, 2.0, 7.0, 6.0, 4.0, 6.0]  # sum = 41 (exact in bf16)
 )
 def test_thread_allreduce_syncwarp_sum(dt, vals):
     dtype = getattr(torch, dt)
-    A = torch.tensor(vals, device="cuda").to(dtype)
+    A = torch.tensor(vals, device=get_current_device()).to(dtype)
     got = make_kernel(8, dt, lambda x, y: x + y, 0)(A).to(dtype)[0].item()
     ref = A.sum().to(dtype).item()
     torch.testing.assert_close(got, ref, rtol=1e-3, atol=1e-3)
@@ -68,7 +69,7 @@ def test_thread_allreduce_syncwarp_sum(dt, vals):
 )
 def test_thread_allreduce_syncwarp_mul(dt, vals):
     dtype = getattr(torch, dt)
-    A = torch.tensor(vals, device="cuda").to(dtype)
+    A = torch.tensor(vals, device=get_current_device()).to(dtype)
     got = make_kernel(8, dt, lambda x, y: x * y, 1)(A).to(dtype)[0].item()
     ref = torch.prod(A).to(dtype).item()
     torch.testing.assert_close(got, ref, rtol=1e-3, atol=1e-3)

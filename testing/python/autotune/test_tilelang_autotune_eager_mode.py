@@ -4,6 +4,7 @@ import tilelang
 import tilelang.testing
 from tilelang.autotuner import set_autotune_inputs
 import tilelang.language as T
+from tilelang.utils.device import get_current_device
 
 # Configure logger
 logger = logging.getLogger(__name__)
@@ -104,8 +105,8 @@ def run_autotune(M, N, K, M_value=None, N_value=None, K_value=None, return_kerne
     actual_N = _resolve(N, N_value, "N")
     actual_K = _resolve(K, K_value, "K")
 
-    a = torch.randn(actual_M, actual_K, dtype=torch.float16).cuda()
-    b = torch.randn(actual_N, actual_K, dtype=torch.float16).cuda()
+    a = torch.randn(actual_M, actual_K, dtype=torch.float16).to(get_current_device())
+    b = torch.randn(actual_N, actual_K, dtype=torch.float16).to(get_current_device())
 
     if return_kernel:
         with set_autotune_inputs([a, b]):

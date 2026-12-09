@@ -4,6 +4,7 @@ import tilelang
 import tilelang.language as T
 import tilelang.testing
 from tilelang.autotuner import set_autotune_inputs
+from tilelang.utils.device import get_current_device
 
 
 @tilelang.autotune(configs=[{"threads": 128}, {"threads": 256}], warmup=1, rep=1, timeout=60)
@@ -27,12 +28,12 @@ def test_autotune_scalar_inputs_require_explicit_supply():
 
 
 def test_autotune_scalar_inputs_with_set_autotune_inputs():
-    tune_a = torch.randn((4096,), device="cuda", dtype=torch.float32)
+    tune_a = torch.randn((4096,), device=get_current_device(), dtype=torch.float32)
     tune_s = 0.1
     with set_autotune_inputs(tune_a, tune_s):
         kernel = add_scalar()
 
-    a = torch.randn((4096,), device="cuda", dtype=torch.float32)
+    a = torch.randn((4096,), device=get_current_device(), dtype=torch.float32)
     before = a.clone()
     kernel(a, tune_s)
 

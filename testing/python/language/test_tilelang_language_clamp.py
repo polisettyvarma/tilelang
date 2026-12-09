@@ -2,6 +2,7 @@ import pytest
 
 import tilelang.testing
 from tilelang import language as T
+from tilelang.utils.device import get_current_device
 
 
 def clamp_within_bounds(
@@ -101,7 +102,7 @@ def run_clamp_value_range(
         output = torch.clamp(A, min_val, max_val)
         return output
 
-    A = torch.randint(-5, 5, (1, N)).cuda().to(dtype=torch_dtype)
+    A = torch.randint(-5, 5, (1, N)).to(get_current_device()).to(dtype=torch_dtype)
     B = kernel(A)
     ref_b = ref_program(A)
     torch.testing.assert_close(B, ref_b)
@@ -134,7 +135,7 @@ def test_clamp_symmetric(threads, dtype):
     torch_dtype = getattr(torch, dtype)
     subnormal = torch.finfo(torch_dtype).tiny / 2
     values = [0.0, -0.0, 0.5, -0.5, 4.0, -4.0, float("inf"), -float("inf"), float("nan"), -float("nan"), subnormal, -subnormal]
-    a = torch.tensor(values, device="cuda", dtype=torch_dtype).repeat(11)[:128].contiguous()
+    a = torch.tensor(values, device=get_current_device(), dtype=torch_dtype).repeat(11)[:128].contiguous()
     int_dtype = torch.int32 if dtype == "float32" else torch.int16
     sign_mask = torch.iinfo(int_dtype).min
     # Construct negative NaNs by bits: narrowing may canonicalize their sign.
@@ -185,8 +186,8 @@ def run_fp8_min_max_clamp(N, block_N, dtype, op):
 
     # Integers are exactly representable in both float8 formats, so the
     # reference comparison can be exact.
-    a = torch.randint(-4, 5, (N,), device="cuda").to(torch.float32)
-    b = torch.randint(-4, 5, (N,), device="cuda").to(torch.float32)
+    a = torch.randint(-4, 5, (N,), device=get_current_device()).to(torch.float32)
+    b = torch.randint(-4, 5, (N,), device=get_current_device()).to(torch.float32)
     if op == "max":
         ref = torch.maximum(a, b)
     elif op == "min":
@@ -196,7 +197,7 @@ def run_fp8_min_max_clamp(N, block_N, dtype, op):
 
     # Allocate the output here instead of using out_idx: rebuilding a torch
     # tensor from an fp8 DLPack tensor is not supported on every torch version.
-    C = torch.empty(N, device="cuda", dtype=torch_dtype)
+    C = torch.empty(N, device=get_current_device(), dtype=torch_dtype)
     kernel(a.to(torch_dtype), b.to(torch_dtype), C)
     torch.testing.assert_close(C.float(), ref.to(torch_dtype).float(), atol=0, rtol=0)
 

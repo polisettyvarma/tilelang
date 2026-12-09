@@ -6,6 +6,7 @@ import tilelang
 import tilelang.testing
 from tilelang import language as T
 from tilelang.transform import PassConfigKey
+from tilelang.utils.device import get_current_device
 
 
 def test_out_idx_via_attr_lazy(monkeypatch, tmp_path):
@@ -32,7 +33,7 @@ def test_out_idx_via_attr_lazy(monkeypatch, tmp_path):
     assert "tilelang_out_idx" in kernel.attrs
     assert list(kernel.attrs["tilelang_out_idx"]) == [-1]
 
-    a = torch.randn(128, 128, device="cuda")
+    a = torch.randn(128, 128, device=get_current_device())
     for disk_cache_hit in (False, True):
         # Keep the disk entry, but prevent the second compile from returning
         # the in-memory JITKernel created by the first compile.
@@ -67,7 +68,7 @@ def test_empty_dynamic_shape_is_allocated_by_tvm_ffi():
                 B[i] = A[i % m] + 1.0
         return B
 
-    a = torch.arange(37, dtype=torch.float32, device="cuda")
+    a = torch.arange(37, dtype=torch.float32, device=get_current_device())
     b = kernel(a)
 
     assert b.shape == (75,)
@@ -89,7 +90,7 @@ def test_empty_dynamic_shape_from_scalar_uses_ffi_allocator_anchor():
     b = kernel(23)
 
     assert b.shape == (24,)
-    torch.testing.assert_close(b, torch.arange(24, dtype=torch.float32, device="cuda"))
+    torch.testing.assert_close(b, torch.arange(24, dtype=torch.float32, device=get_current_device()))
 
 
 @pytest.mark.parametrize(
@@ -173,13 +174,13 @@ def test_multiple_empty_outputs_are_returned_from_tvm_ffi():
                 C[i] = T.cast(i, T.float32)
         return B, C
 
-    a = torch.arange(29, dtype=torch.float32, device="cuda")
+    a = torch.arange(29, dtype=torch.float32, device=get_current_device())
     outputs = kernel(a)
 
     assert isinstance(outputs, list)
     assert [tuple(value.shape) for value in outputs] == [(29,), (30,)]
     torch.testing.assert_close(outputs[0], a + 1.0)
-    torch.testing.assert_close(outputs[1], torch.arange(30, dtype=torch.float32, device="cuda"))
+    torch.testing.assert_close(outputs[1], torch.arange(30, dtype=torch.float32, device=get_current_device()))
 
 
 def test_all_attrs_together_lazy():
@@ -203,7 +204,7 @@ def test_all_attrs_together_lazy():
     assert "tilelang_compile_flags" in attrs
 
     compiled = tilelang.compile(kernel)
-    a = torch.randn(64, 64, device="cuda")
+    a = torch.randn(64, 64, device=get_current_device())
     b = compiled(a)
     torch.testing.assert_close(b, a * 2.0)
 
@@ -223,7 +224,7 @@ def test_eager_mode_attrs():
                     B[i, j] = A[i, j] + 1.0
         return B
 
-    a = torch.randn(32, 32, device="cuda")
+    a = torch.randn(32, 32, device=get_current_device())
     result = kernel(a)
     torch.testing.assert_close(result, a + 1.0)
 
@@ -267,13 +268,13 @@ def test_manual_out_idx_multiple_dynamic_outputs_are_allocated_by_tvm_ffi():
     assert list(compiled.adapter.prim_func.attrs["tilelang_out_idx"]) == [1, 2]
     assert compiled.adapter.dynamic_symbolic_map is None
 
-    a = torch.arange(19, dtype=torch.float32, device="cuda")
+    a = torch.arange(19, dtype=torch.float32, device=get_current_device())
     outputs = compiled(a)
 
     assert isinstance(outputs, list)
     assert [tuple(value.shape) for value in outputs] == [(39,), (20,)]
     torch.testing.assert_close(outputs[0], a.repeat(3)[:39] + 1.0)
-    torch.testing.assert_close(outputs[1], torch.arange(20, dtype=torch.float32, device="cuda"))
+    torch.testing.assert_close(outputs[1], torch.arange(20, dtype=torch.float32, device=get_current_device()))
 
 
 def test_pass_configs_only_lazy():
@@ -293,7 +294,7 @@ def test_pass_configs_only_lazy():
     assert kernel.attrs is None or "tilelang_out_idx" not in kernel.attrs
 
     compiled = tilelang.compile(kernel, out_idx=[-1])
-    a = torch.randn(32, 32, device="cuda")
+    a = torch.randn(32, 32, device=get_current_device())
     b = compiled(a)
     torch.testing.assert_close(b, a + 1.0)
 
@@ -314,7 +315,7 @@ def test_compile_flags_only_lazy():
     assert "tilelang_compile_flags" in kernel.attrs
 
     compiled = tilelang.compile(kernel, out_idx=[-1])
-    a = torch.randn(32, 32, device="cuda")
+    a = torch.randn(32, 32, device=get_current_device())
     b = compiled(a)
     torch.testing.assert_close(b, a + 1.0)
 
@@ -337,7 +338,7 @@ def test_annotations_before_tensor_type():
     assert "tilelang_compile_flags" in kernel.attrs
 
     compiled = tilelang.compile(kernel, out_idx=[-1])
-    a = torch.randn(32, 32, device="cuda")
+    a = torch.randn(32, 32, device=get_current_device())
     b = compiled(a)
     torch.testing.assert_close(b, a + 1.0)
 
@@ -360,7 +361,7 @@ def test_annotations_after_tensor_type():
     assert "tilelang_compile_flags" in kernel.attrs
 
     compiled = tilelang.compile(kernel, out_idx=[-1])
-    a = torch.randn(32, 32, device="cuda")
+    a = torch.randn(32, 32, device=get_current_device())
     b = compiled(a)
     torch.testing.assert_close(b, a + 1.0)
 

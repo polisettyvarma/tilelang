@@ -4,6 +4,7 @@ import torch
 import tilelang.testing
 from tilelang import tvm
 from tilelang.layout import make_gemm_fragment_8x8_transposed
+from tilelang.utils.device import get_current_device
 
 print(torch.__version__)
 
@@ -35,7 +36,7 @@ def run_tilelang_copy(M=1024, N=1024, block_M=128, block_N=128, dtype=T.float16)
     )
     source = kernel.get_kernel_source()
     print(source)
-    a = torch.randn(M, N, device="cuda", dtype=getattr(torch, dtype))
+    a = torch.randn(M, N, device=get_current_device(), dtype=getattr(torch, dtype))
     b = kernel(a)
     torch.testing.assert_close(b, a, rtol=1e-2, atol=1e-2)
 
@@ -64,7 +65,7 @@ def test_scalar_copy_annotations_preserved():
 def run_tilelang_copy_cross_dtype(M=256, N=256, block_M=128, block_N=128, src_dtype=T.float16, dst_dtype=T.bfloat16):
     program = tilelang_copy(M, N, block_M, block_N, src_dtype=src_dtype, dst_dtype=dst_dtype)
     kernel = tilelang.compile(program, out_idx=[1])
-    a = torch.randn(M, N, device="cuda", dtype=getattr(torch, src_dtype))
+    a = torch.randn(M, N, device=get_current_device(), dtype=getattr(torch, src_dtype))
     b = kernel(a)
     torch.testing.assert_close(b, a.to(getattr(torch, dst_dtype)), rtol=1e-2, atol=1e-2)
 
@@ -129,11 +130,11 @@ def run_tilelang_copy_oob_safe_value(
         out_idx=[1],
         pass_configs={tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True},
     )
-    a = torch.randn(M, N, device="cuda", dtype=getattr(torch, src_dtype))
+    a = torch.randn(M, N, device=get_current_device(), dtype=getattr(torch, src_dtype))
     b = kernel(a)
     torch_dst_dtype = getattr(torch, dst_dtype)
     fallback_value = 0 if pad_value is None else pad_value
-    ref_b = torch.full((padded_M, padded_N), fallback_value, device="cuda", dtype=torch_dst_dtype)
+    ref_b = torch.full((padded_M, padded_N), fallback_value, device=get_current_device(), dtype=torch_dst_dtype)
     ref_b[:M, :N] = a.to(torch_dst_dtype)
     torch.testing.assert_close(b[:M, :N], ref_b[:M, :N], rtol=1e-2, atol=1e-2)
     torch.testing.assert_close(b[M:, :N], ref_b[M:, :N], rtol=1e-2, atol=1e-2)
@@ -180,9 +181,9 @@ def test_tilelang_elementwise_copy_oob_safe_value_non_regression():
         out_idx=[1],
         pass_configs={tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True},
     )
-    a = torch.randn(M, N, device="cuda", dtype=torch.float32)
+    a = torch.randn(M, N, device=get_current_device(), dtype=torch.float32)
     b = kernel(a)
-    ref_b = torch.full((padded_M, padded_N), -99, device="cuda", dtype=torch.float32)
+    ref_b = torch.full((padded_M, padded_N), -99, device=get_current_device(), dtype=torch.float32)
     ref_b[:M, :N] = a
     torch.testing.assert_close(b, ref_b, rtol=1e-2, atol=1e-2)
 
@@ -221,7 +222,7 @@ def test_tilelang_copy_oob_safe_value_lexical_scope():
         out_idx=[1],
         pass_configs={tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True},
     )
-    a = torch.arange(M * N, dtype=torch.int32, device="cuda").reshape(M, N)
+    a = torch.arange(M * N, dtype=torch.int32, device=get_current_device()).reshape(M, N)
     out = kernel(a)
     assert out.shape == (BM, BN)
     assert "-1" in kernel.get_kernel_source()
@@ -256,7 +257,7 @@ def run_tilelang_copy_with_stride(M=1024, N=1024, NN=2048, block_M=128, block_N=
     )
     if isinstance(NN, T.Var):
         NN = N * 2
-    a = torch.randn(M, NN, device="cuda", dtype=getattr(torch, dtype))
+    a = torch.randn(M, NN, device=get_current_device(), dtype=getattr(torch, dtype))
     b = kernel(a[:, :N])
     torch.testing.assert_close(b, a[:, :N], rtol=1e-2, atol=1e-2)
 
@@ -317,7 +318,7 @@ def run_tilelang_copy_bufferload_cross_dtype(num_tokens=128, index_dtype=T.int64
     )
     # Keep the range within the (possibly narrow) index dtype.
     hi = 30000 if index_dtype == T.int16 else 1_000_000
-    indices = torch.randint(0, hi, (num_tokens,), dtype=index_dtype.as_torch(), device="cuda")
+    indices = torch.randint(0, hi, (num_tokens,), dtype=index_dtype.as_torch(), device=get_current_device())
     out = kernel(indices)
     torch.testing.assert_close(out, indices.to(torch.int32))
 
@@ -350,7 +351,7 @@ def run_tilelang_copy_buffer_load_with_parallel(M=1024, N=1024, block_M=128, blo
         out_idx=[1],
         pass_configs={tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True},
     )
-    a = torch.randn(M, N, device="cuda", dtype=getattr(torch, dtype))
+    a = torch.randn(M, N, device=get_current_device(), dtype=getattr(torch, dtype))
     b = kernel(a)
     torch.testing.assert_close(b, a, rtol=1e-2, atol=1e-2)
 
@@ -379,7 +380,7 @@ def run_tilelang_copy_shape_mismatched(M=1024, N=1024, dtype=T.float16):
         out_idx=[1],
         pass_configs={tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True},
     )
-    a = torch.randn(M, N, device="cuda", dtype=getattr(torch, dtype))
+    a = torch.randn(M, N, device=get_current_device(), dtype=getattr(torch, dtype))
     b = kernel(a)
     torch.testing.assert_close(b[:, :1], a[:, :1], rtol=1e-2, atol=1e-2)
 
@@ -396,7 +397,7 @@ def run_tilelang_copy_fp8_e8m0(M=1024, N=1024, block_M=128, block_N=128, src_dty
     )
     source = kernel.get_kernel_source()
     assert "fp8_e8_t" in source
-    dummy_input = torch.randint(0, 100, (M, N), device="cuda", dtype=torch.int8).view(torch.float8_e8m0fnu)
+    dummy_input = torch.randint(0, 100, (M, N), device=get_current_device(), dtype=torch.int8).view(torch.float8_e8m0fnu)
     output = kernel(dummy_input)
     assert output is not None
 
@@ -416,7 +417,7 @@ def run_tilelang_copy_fp4(M=1024, N=1024, block_M=128, block_N=128, src_dtype=T.
     source = kernel.get_kernel_source()
     assert "fp4_e2_t" in source
     # For FP4, use same shape as kernel expects, since int8 is used as storage type
-    dummy_input = torch.randint(0, 100, (M, N // 2), device="cuda", dtype=torch.int8)
+    dummy_input = torch.randint(0, 100, (M, N // 2), device=get_current_device(), dtype=torch.int8)
     output = kernel(dummy_input)
     if src_dtype == dst_dtype:
         assert torch.allclose(output.view(torch.int8), dummy_input)

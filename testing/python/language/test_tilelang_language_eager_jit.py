@@ -1,6 +1,7 @@
 import tilelang.testing
 import tilelang
 import tilelang.language as T
+from tilelang.utils.device import get_current_device
 from itertools import product
 import torch
 
@@ -36,9 +37,9 @@ def test_jit2_gemm():
 
             T.copy(C_local, C[by * block_M, bx * block_N])
 
-    A = torch.randn(1024, 1024, dtype=torch.float16, device="cuda")
-    B = torch.randn(1024, 1024, dtype=torch.float16, device="cuda")
-    C = torch.randn(1024, 1024, dtype=torch.float16, device="cuda")
+    A = torch.randn(1024, 1024, dtype=torch.float16, device=get_current_device())
+    B = torch.randn(1024, 1024, dtype=torch.float16, device=get_current_device())
+    C = torch.randn(1024, 1024, dtype=torch.float16, device=get_current_device())
     gemm(A, B, C)
     C_ref = A @ B
     torch.testing.assert_close(C, C_ref, atol=1e-2, rtol=1e-2)
@@ -84,10 +85,10 @@ def test_jit2_gemm_ptr():
     for in_dtype, out_dtype in prod:
         in_dtype = in_dtype.as_torch()
         out_dtype = out_dtype.as_torch()
-        A = torch.randn(1024, 1024, dtype=in_dtype, device="cuda")
-        B = torch.randn(1024, 1024, dtype=in_dtype, device="cuda")
+        A = torch.randn(1024, 1024, dtype=in_dtype, device=get_current_device())
+        B = torch.randn(1024, 1024, dtype=in_dtype, device=get_current_device())
         C_ref = out_dtype(A @ B)
-        C = torch.empty(1024, 1024, dtype=out_dtype, device="cuda")
+        C = torch.empty(1024, 1024, dtype=out_dtype, device=get_current_device())
         gemm_ptr(A, B, C, 1024, 1024, 1024, in_dtype, out_dtype)
         torch.testing.assert_close(C, C_ref, atol=1e-2, rtol=1e-2)
 
@@ -150,14 +151,14 @@ def test_jit2_many_annot():
     tilelang.par_compile([copy.get_tir(T.Tensor((128, 128)), T.Tensor((128, 128))) for copy in [copy1, copy2, copy3, copy4]])
 
     for copy in [copy1, copy2, copy3, copy4]:
-        A = torch.randn(128, 128, device="cuda")
-        B = torch.empty(128, 128, device="cuda")
+        A = torch.randn(128, 128, device=get_current_device())
+        B = torch.empty(128, 128, device=get_current_device())
         copy(A, B)
         assert torch.equal(B, A)
 
     for copy in [copy5, copy6]:
-        A = torch.randn(128, 2, 128, 2, device="cuda")
-        B = torch.randn(128, 2, 128, 2, device="cuda")
+        A = torch.randn(128, 2, 128, 2, device=get_current_device())
+        B = torch.randn(128, 2, 128, 2, device=get_current_device())
         copy(A[:, 0, :, 0], B[:, 0, :, 0])
         assert torch.equal(A[:, 0, :, 0], B[:, 0, :, 0])
 
@@ -209,12 +210,12 @@ def test_jit2_return():
         return copy_impl(A)
 
     for copy in [copy1, copy2, copy3, copy4]:
-        A = torch.randn(128, 128, device="cuda")
+        A = torch.randn(128, 128, device=get_current_device())
         B = copy(A)
         assert torch.equal(B, A)
 
     for copy in [copy5, copy6]:
-        A = torch.randn(128, 2, 128, 2, device="cuda")
+        A = torch.randn(128, 2, 128, 2, device=get_current_device())
         B = copy(A[:, 0, :, 0])
         assert torch.equal(A[:, 0, :, 0], B)
 
@@ -310,8 +311,8 @@ def test_jit2_phase1_does_not_execute_kernel_body():
             T.copy(C_local, C[bx * block_M, 0])
         return C
 
-    a = torch.randn(256, 128, device="cuda", dtype=torch.float16)
-    b = torch.randn(128, 64, device="cuda", dtype=torch.float16)
+    a = torch.randn(256, 128, device=get_current_device(), dtype=torch.float16)
+    b = torch.randn(128, 64, device=get_current_device(), dtype=torch.float16)
     c = gemm_full_n(a, b, 64, 32)
     torch.testing.assert_close(c, (a.float() @ b.float()).half(), rtol=1e-2, atol=1e-2)
 

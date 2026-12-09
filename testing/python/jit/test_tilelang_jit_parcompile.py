@@ -7,6 +7,7 @@ import tilelang
 import torch
 from tilelang import env
 from tilelang import language as T
+from tilelang.utils.device import get_current_device
 
 
 @tilelang.jit(
@@ -69,8 +70,8 @@ def test_par_compile():
     ]
     kernels = matmul_kernel_jit.par_compile(configs)
     for (M, N, K, _, _, _), kernel in zip(configs, kernels):
-        A = torch.randn(M, K, dtype=torch.float16).cuda()
-        B = torch.randn(N, K, dtype=torch.float16).cuda()
+        A = torch.randn(M, K, dtype=torch.float16).to(get_current_device())
+        B = torch.randn(N, K, dtype=torch.float16).to(get_current_device())
         ref = (A @ B.T).float()
         C = kernel(A, B)
         tilelang.testing.torch_assert_close(C, ref, rtol=1e-2, atol=1e-2)
@@ -119,8 +120,8 @@ def test_par_compile_process_executor(monkeypatch, tmp_path):
 
     for (N, _), kernel in zip(configs, kernels):
         assert Path(kernel._tilelang_cache_path).is_relative_to(tmp_path)
-        a = torch.randn(N, device="cuda", dtype=torch.float32)
-        b = torch.randn(N, device="cuda", dtype=torch.float32)
+        a = torch.randn(N, device=get_current_device(), dtype=torch.float32)
+        b = torch.randn(N, device=get_current_device(), dtype=torch.float32)
         tilelang.testing.torch_assert_close(kernel(a, b), a + b)
 
     # Clear in-memory caches so the second call exercises parent-side disk-cache lookup
@@ -136,8 +137,8 @@ def test_par_compile_process_executor(monkeypatch, tmp_path):
     monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", _unexpected_pool)
     cached_kernels = vec_add_kernel_jit.par_compile(configs, num_workers=2, executor="process")
     for (N, _), kernel in zip(configs, cached_kernels):
-        a = torch.randn(N, device="cuda", dtype=torch.float32)
-        b = torch.randn(N, device="cuda", dtype=torch.float32)
+        a = torch.randn(N, device=get_current_device(), dtype=torch.float32)
+        b = torch.randn(N, device=get_current_device(), dtype=torch.float32)
         tilelang.testing.torch_assert_close(kernel(a, b), a + b)
 
 
@@ -184,8 +185,8 @@ def test_par_compile_process_validation_and_error_handling(monkeypatch, tmp_path
     )
     assert mixed[0] is not None
     assert mixed[1] is None
-    a = torch.randn(128, device="cuda", dtype=torch.float32)
-    b = torch.randn(128, device="cuda", dtype=torch.float32)
+    a = torch.randn(128, device=get_current_device(), dtype=torch.float32)
+    b = torch.randn(128, device=get_current_device(), dtype=torch.float32)
     tilelang.testing.torch_assert_close(mixed[0](a, b), a + b)
 
 

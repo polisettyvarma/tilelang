@@ -1,6 +1,7 @@
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 import torch
 import pytest
 
@@ -30,7 +31,7 @@ def make_kernel(op, dt):
     ],
 )
 def test_reduce_absmax_abssum_with_positive_input(op: str, dtype: str):
-    A = torch.tensor([100, 10, 20, 30], dtype=getattr(torch, dtype), device="cuda")
+    A = torch.tensor([100, 10, 20, 30], dtype=getattr(torch, dtype), device=get_current_device())
     raw_op = tilelang.compile(make_kernel(op.replace("abs", ""), dtype), out_idx=[1])(A)
     abs_op = tilelang.compile(make_kernel(op, dtype), out_idx=[1])(A)
     torch.testing.assert_close(raw_op, abs_op, rtol=0, atol=0)

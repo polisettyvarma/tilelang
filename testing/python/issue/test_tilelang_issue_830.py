@@ -4,6 +4,7 @@ import torch
 import tilelang
 import tilelang.testing
 import tilelang.language as T
+from tilelang.utils.device import get_current_device
 
 
 @tilelang.jit
@@ -43,7 +44,7 @@ def _empty_with_dead_code_kernel():
 
 def test_empty_with_dead_code_kernel():
     kernel = _empty_with_dead_code_kernel()
-    x = torch.randn((128,), dtype=torch.float32, device="cuda")
+    x = torch.randn((128,), dtype=torch.float32, device=get_current_device())
     kernel(x)
 
 

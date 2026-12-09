@@ -1,6 +1,7 @@
 import tilelang.testing
 import tilelang as tl
 from tilelang import language as T
+from tilelang.utils.device import get_current_device
 import torch
 import pytest
 
@@ -279,7 +280,7 @@ def test_reduce_absmax_after_reshape_3d():
             T.copy(B_local, B)
 
     jit_kernel = tl.compile(main, out_idx=-1)
-    A_torch = torch.randint(-100, 100, (M, N), dtype=getattr(torch, dtype)).cuda()
+    A_torch = torch.randint(-100, 100, (M, N), dtype=getattr(torch, dtype)).to(get_current_device())
     B_torch = jit_kernel(A_torch)
 
     ref = A_torch.abs().reshape(M, num_groups, num_per_channels).max(dim=2).values

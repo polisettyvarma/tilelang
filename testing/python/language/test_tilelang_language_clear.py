@@ -5,6 +5,7 @@ import pytest
 import torch
 from tilelang import tvm
 from tilelang.contrib import nvcc
+from tilelang.utils.device import get_current_device
 
 
 # add decorator @tilelang.jit if you want to return a torch function
@@ -49,8 +50,8 @@ def run_matmul(M, N, K, block_M, block_N, block_K, dtype=T.float16, accum_dtype=
     kernel = tilelang.compile(program, out_idx=[2])
     import torch
 
-    a = torch.randn((M, K), dtype=dtype.as_torch()).cuda()
-    b = torch.randn((N, K), dtype=dtype.as_torch()).cuda()
+    a = torch.randn((M, K), dtype=dtype.as_torch()).to(get_current_device())
+    b = torch.randn((N, K), dtype=dtype.as_torch()).to(get_current_device())
     c = kernel(a, b)
     assert torch.allclose(c, torch.zeros_like(c))
 
@@ -76,7 +77,7 @@ def test_shared_fill_cast_zero_uses_st_bulk():
     kernel = tilelang.compile(main, target="cuda")
     assert "tl::st_bulk_shared<512, 0>" in kernel.get_kernel_source()
 
-    out = torch.empty((128,), dtype=torch.float32, device="cuda")
+    out = torch.empty((128,), dtype=torch.float32, device=get_current_device())
     kernel(out)
     torch.cuda.synchronize()
     assert torch.allclose(out, torch.zeros_like(out))
@@ -100,7 +101,7 @@ def test_fill_int8_negative():
         kernel = tilelang.compile(program(value), out_idx=[0])
         out = kernel()
         torch.cuda.synchronize()
-        ref = torch.full((M, N), value, dtype=torch.int8, device="cuda")
+        ref = torch.full((M, N), value, dtype=torch.int8, device=get_current_device())
         torch.testing.assert_close(out, ref)
 
 

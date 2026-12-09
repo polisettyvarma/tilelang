@@ -2,6 +2,7 @@ from tilelang import tvm as tvm
 import tilelang.language as T
 import tilelang.testing
 import tilelang
+from tilelang.utils.device import get_current_device
 import torch
 import pytest
 
@@ -134,8 +135,8 @@ def run_gemm_jit_kernel(
     in_dtype = T.dtype(in_dtype).as_torch()
     out_dtype = T.dtype(out_dtype).as_torch()
 
-    A = torch.randn(M, K, dtype=in_dtype).cuda()
-    B = torch.randn(K, N, dtype=in_dtype).cuda()
+    A = torch.randn(M, K, dtype=in_dtype).to(get_current_device())
+    B = torch.randn(K, N, dtype=in_dtype).to(get_current_device())
 
     if trans_A:
         A = A.T
@@ -233,19 +234,20 @@ def run_tvm_ffi_kernel_multi_stream(
     matmul_kernel = tilelang.compile(program, execution_backend="tvm_ffi")
     in_dtype = T.dtype(in_dtype).as_torch()
     out_dtype = T.dtype(out_dtype).as_torch()
-    tensor_a = torch.randn(M, K, dtype=in_dtype).cuda()
-    tensor_b = torch.randn(K, N, dtype=in_dtype).cuda()
+    tensor_a = torch.randn(M, K, dtype=in_dtype).to(get_current_device())
+    tensor_b = torch.randn(K, N, dtype=in_dtype).to(get_current_device())
 
     if trans_A:
         tensor_a = tensor_a.T
     if trans_B:
         tensor_b = tensor_b.T
-    tensor_c = torch.randn(M, N, dtype=out_dtype).cuda()
+    tensor_c = torch.randn(M, N, dtype=out_dtype).to(get_current_device())
 
+    device_module = torch.get_device_module(tensor_a.device)
     num_streams = 4
     for _ in range(num_streams):
-        stream = torch.cuda.Stream()
-        with torch.cuda.stream(stream):
+        stream = device_module.Stream()
+        with device_module.stream(stream):
             matmul_kernel(tensor_a, tensor_b, tensor_c)
 
 
@@ -283,14 +285,14 @@ def run_tvm_ffi_dynamic_shape(
     in_dtype = T.dtype(in_dtype).as_torch()
     out_dtype = T.dtype(out_dtype).as_torch()
 
-    tensor_a = torch.randn(M, K, dtype=in_dtype).cuda()
-    tensor_b = torch.randn(K, N, dtype=in_dtype).cuda()
+    tensor_a = torch.randn(M, K, dtype=in_dtype).to(get_current_device())
+    tensor_b = torch.randn(K, N, dtype=in_dtype).to(get_current_device())
 
     if trans_A:
         tensor_a = tensor_a.T
     if trans_B:
         tensor_b = tensor_b.T
-    tensor_c = torch.randn(M, N, dtype=out_dtype).cuda()
+    tensor_c = torch.randn(M, N, dtype=out_dtype).to(get_current_device())
 
     matmul_kernel(tensor_a, tensor_b, tensor_c)
 
@@ -354,8 +356,8 @@ def run_tvm_ffi_im2col_tma_desc(N, C, H, W, F, K, S, D, P, block_M, block_N, blo
 
     conv_kernel = tilelang.compile(program, out_idx=-1, execution_backend="tvm_ffi")
 
-    a = torch.randn(N, H, W, C).cuda().half()
-    b = torch.randn(K, K, C, F).cuda().half()
+    a = torch.randn(N, H, W, C).to(get_current_device()).half()
+    b = torch.randn(K, K, C, F).to(get_current_device()).half()
 
     out_c = conv_kernel(a, b)
 
@@ -431,8 +433,8 @@ def test_tvm_ffi_l2_persistent_map():
     )
 
     # Create test tensors
-    a = torch.randn(M, N, dtype=torch.float32).cuda()
-    b = torch.randn(M, N, dtype=torch.float32).cuda()
+    a = torch.randn(M, N, dtype=torch.float32).to(get_current_device())
+    b = torch.randn(M, N, dtype=torch.float32).to(get_current_device())
 
     # Run kernel with out_idx=[-1], C is returned not passed in
     c = kernel(a, b)
@@ -479,9 +481,9 @@ def test_tvm_ffi_pdl():
     kernel = multi_kernels_with_pdl(N)
 
     # Create test tensors
-    a = torch.randn(N, dtype=torch.float32).cuda()
-    b = torch.randn(N, dtype=torch.float32).cuda()
-    c = torch.randn(N, dtype=torch.float32).cuda()
+    a = torch.randn(N, dtype=torch.float32).to(get_current_device())
+    b = torch.randn(N, dtype=torch.float32).to(get_current_device())
+    c = torch.randn(N, dtype=torch.float32).to(get_current_device())
 
     ref_b = a + 1.0
     ref_c = ref_b * 2.0
@@ -521,7 +523,7 @@ def test_tvm_ffi_dynamic_shape_output_before_input():
 
         return main
 
-    a = torch.arange(128, dtype=torch.float32).cuda()
+    a = torch.arange(128, dtype=torch.float32).to(get_current_device())
     out = kernel()(a)
     tilelang.testing.torch_assert_close(out, a + 9, atol=0, rtol=0)
 

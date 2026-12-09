@@ -2,8 +2,11 @@ from tilelang import tvm as tvm
 import tilelang.language as T
 import tilelang.testing
 import tilelang
+from tilelang.utils.device import IS_CUDA, IS_XPU, get_current_device
 import torch
 import pytest
+
+pytestmark = pytest.mark.skipif(IS_XPU and not IS_CUDA, reason="XPU runs kernels through tvm_ffi only, not the cython adapter")
 
 
 def matmul(
@@ -136,8 +139,8 @@ def run_gemm_jit_kernel(
     in_dtype = T.dtype(in_dtype).as_torch()
     out_dtype = T.dtype(out_dtype).as_torch()
 
-    A = torch.randn(M, K, dtype=in_dtype).cuda()
-    B = torch.randn(K, N, dtype=in_dtype).cuda()
+    A = torch.randn(M, K, dtype=in_dtype).to(get_current_device())
+    B = torch.randn(K, N, dtype=in_dtype).to(get_current_device())
 
     if trans_A:
         A = A.T
@@ -236,14 +239,14 @@ def run_cython_kernel_multi_stream(
     in_dtype = T.dtype(in_dtype).as_torch()
     out_dtype = T.dtype(out_dtype).as_torch()
 
-    tensor_a = torch.randn(M, K, dtype=in_dtype).cuda()
-    tensor_b = torch.randn(K, N, dtype=in_dtype).cuda()
+    tensor_a = torch.randn(M, K, dtype=in_dtype).to(get_current_device())
+    tensor_b = torch.randn(K, N, dtype=in_dtype).to(get_current_device())
 
     if trans_A:
         tensor_a = tensor_a.T
     if trans_B:
         tensor_b = tensor_b.T
-    tensor_c = torch.randn(M, N, dtype=out_dtype).cuda()
+    tensor_c = torch.randn(M, N, dtype=out_dtype).to(get_current_device())
 
     num_streams = 4
     for _ in range(num_streams):
@@ -286,14 +289,14 @@ def run_cython_dynamic_shape(
     in_dtype = T.dtype(in_dtype).as_torch()
     out_dtype = T.dtype(out_dtype).as_torch()
 
-    tensor_a = torch.randn(M, K, dtype=in_dtype).cuda()
-    tensor_b = torch.randn(K, N, dtype=in_dtype).cuda()
+    tensor_a = torch.randn(M, K, dtype=in_dtype).to(get_current_device())
+    tensor_b = torch.randn(K, N, dtype=in_dtype).to(get_current_device())
 
     if trans_A:
         tensor_a = tensor_a.T
     if trans_B:
         tensor_b = tensor_b.T
-    tensor_c = torch.randn(M, N, dtype=out_dtype).cuda()
+    tensor_c = torch.randn(M, N, dtype=out_dtype).to(get_current_device())
 
     matmul_kernel(tensor_a, tensor_b, tensor_c)
 
@@ -336,8 +339,8 @@ def run_cython_dynamic_shape_with_out_idx(
     in_dtype = T.dtype(in_dtype).as_torch()
     out_dtype = T.dtype(out_dtype).as_torch()
 
-    tensor_a = torch.randn(M, K, dtype=in_dtype).cuda()
-    tensor_b = torch.randn(K, N, dtype=in_dtype).cuda()
+    tensor_a = torch.randn(M, K, dtype=in_dtype).to(get_current_device())
+    tensor_b = torch.randn(K, N, dtype=in_dtype).to(get_current_device())
 
     if trans_A:
         tensor_a = tensor_a.T
@@ -413,8 +416,8 @@ def run_matmul_int_variable(M, N, K, block_M, block_N, block_K, trans_A, trans_B
     in_dtype = T.dtype(in_dtype).as_torch()
     out_dtype = T.dtype(out_dtype).as_torch()
 
-    tensor_a = torch.randn(M, K, dtype=in_dtype).cuda()
-    tensor_b = torch.randn(K, N, dtype=in_dtype).cuda()
+    tensor_a = torch.randn(M, K, dtype=in_dtype).to(get_current_device())
+    tensor_b = torch.randn(K, N, dtype=in_dtype).to(get_current_device())
 
     tensor_c = matmul_kernel(tensor_a, tensor_b, 1)
 
@@ -484,8 +487,8 @@ def run_matmul_float_variable(M, N, K, block_M, block_N, block_K, trans_A, trans
     in_dtype = T.dtype(in_dtype).as_torch()
     out_dtype = T.dtype(out_dtype).as_torch()
 
-    tensor_a = torch.randn(M, K, dtype=in_dtype).cuda()
-    tensor_b = torch.randn(K, N, dtype=in_dtype).cuda()
+    tensor_a = torch.randn(M, K, dtype=in_dtype).to(get_current_device())
+    tensor_b = torch.randn(K, N, dtype=in_dtype).to(get_current_device())
 
     tensor_c = matmul_kernel(tensor_a, tensor_b, 1.0)
 

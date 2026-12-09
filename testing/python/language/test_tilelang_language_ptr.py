@@ -1,9 +1,14 @@
 import math
+import pytest
 import torch
 from tilelang import tvm as tvm
 import tilelang.testing
 import tilelang as tl
 import tilelang.language as T
+from tilelang.utils.device import IS_CUDA, IS_XPU, get_current_device
+
+# These compare the cython adapter with tvm_ffi.
+requires_cython_adapter = pytest.mark.skipif(IS_XPU and not IS_CUDA, reason="XPU runs kernels through tvm_ffi only, not the cython adapter")
 
 
 def matmul_test(M, N, K, block_M, block_N, block_K, dtype=T.float16, accum_dtype=T.float32):
@@ -117,10 +122,10 @@ def run_matmul(M, N, K, block_M, block_N, block_K, dtype=T.float16, accum_dtype=
     def ref_program(a, b):
         return (a @ b.T).to(torch.float32)
 
-    a = torch.randn(M, K, device="cuda", dtype=dtype.as_torch())
-    b = torch.randn(N, K, device="cuda", dtype=dtype.as_torch())
-    ffi_c = torch.zeros(M, N, device="cuda", dtype=accum_dtype.as_torch())
-    cython_c = torch.zeros(M, N, device="cuda", dtype=accum_dtype.as_torch())
+    a = torch.randn(M, K, device=get_current_device(), dtype=dtype.as_torch())
+    b = torch.randn(N, K, device=get_current_device(), dtype=dtype.as_torch())
+    ffi_c = torch.zeros(M, N, device=get_current_device(), dtype=accum_dtype.as_torch())
+    cython_c = torch.zeros(M, N, device=get_current_device(), dtype=accum_dtype.as_torch())
 
     ffi_jit_kernel(a, b, ffi_c, M, N, K)
     cython_jit_kernel(a.data_ptr(), b.data_ptr(), cython_c.data_ptr(), M, N, K)
@@ -132,10 +137,10 @@ def run_pointer_table_copy(N, dtype=T.float16):
     program = pointer_table_copy_test(N, dtype)
     cython_jit_kernel = tl.compile(program, execution_backend="cython")
     ffi_jit_kernel = tl.compile(program, execution_backend="tvm_ffi")
-    src = torch.randn(N, device="cuda", dtype=dtype.as_torch())
-    src_ptrs = torch.tensor([src.data_ptr()], device="cuda", dtype=torch.int64)
-    ffi_out = torch.empty(N, device="cuda", dtype=dtype.as_torch())
-    cython_out = torch.empty(N, device="cuda", dtype=dtype.as_torch())
+    src = torch.randn(N, device=get_current_device(), dtype=dtype.as_torch())
+    src_ptrs = torch.tensor([src.data_ptr()], device=get_current_device(), dtype=torch.int64)
+    ffi_out = torch.empty(N, device=get_current_device(), dtype=dtype.as_torch())
+    cython_out = torch.empty(N, device=get_current_device(), dtype=dtype.as_torch())
 
     ffi_jit_kernel(src_ptrs, ffi_out)
     cython_jit_kernel(src_ptrs, cython_out)
@@ -149,11 +154,11 @@ def run_pointer_table_multi_copy(G, N, dtype=T.float16):
     program = pointer_table_multi_copy_test(G, N, dtype)
     cython_jit_kernel = tl.compile(program, execution_backend="cython")
     ffi_jit_kernel = tl.compile(program, execution_backend="tvm_ffi")
-    srcs = [torch.randn(N, device="cuda", dtype=dtype.as_torch()) for _ in range(G)]
-    src_ptrs = torch.tensor([src.data_ptr() for src in srcs], device="cuda", dtype=torch.int64)
+    srcs = [torch.randn(N, device=get_current_device(), dtype=dtype.as_torch()) for _ in range(G)]
+    src_ptrs = torch.tensor([src.data_ptr() for src in srcs], device=get_current_device(), dtype=torch.int64)
     ref = torch.stack(srcs, dim=0)
-    ffi_out = torch.empty((G, N), device="cuda", dtype=dtype.as_torch())
-    cython_out = torch.empty((G, N), device="cuda", dtype=dtype.as_torch())
+    ffi_out = torch.empty((G, N), device=get_current_device(), dtype=dtype.as_torch())
+    cython_out = torch.empty((G, N), device=get_current_device(), dtype=dtype.as_torch())
 
     ffi_jit_kernel(src_ptrs, ffi_out)
     cython_jit_kernel(src_ptrs, cython_out)
@@ -206,6 +211,7 @@ def run_pointer_table_grouped_matmul(batch_sizes_list, N, K, block_M, block_N, b
         torch.testing.assert_close(out[:size].to(torch_accum_dtype), expected, atol=1e-2, rtol=1e-2)
 
 
+@requires_cython_adapter
 def test_matmul():
     run_matmul(256, 256, 256, 64, 64, 32)
 
@@ -218,10 +224,12 @@ def test_pointer_table_annotation_lowers_to_int64_buffer():
     assert [int(dim) for dim in src_ptrs.shape] == [4]
 
 
+@requires_cython_adapter
 def test_pointer_table_copy():
     run_pointer_table_copy(64)
 
 
+@requires_cython_adapter
 def test_pointer_table_multi_copy():
     run_pointer_table_multi_copy(2, 64)
 

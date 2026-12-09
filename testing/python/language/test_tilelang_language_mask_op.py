@@ -1,5 +1,6 @@
 import tilelang
 import tilelang.language as T
+from tilelang.utils.device import get_current_device
 import torch
 
 
@@ -29,7 +30,7 @@ def tilelang_copy_mask_parallel(M, N, block_M, block_N, dtype=T.float16):
 def run_tilelang_copy_mask_parallel(M=1024, N=1024, block_M=128, block_N=128, dtype=T.float16):
     program = tilelang_copy_mask_parallel(M, N, block_M, block_N, dtype)
     kernel = tilelang.compile(program, out_idx=[1], pass_configs={"tl.disable_warp_specialized": True})
-    a = torch.randn(M, N, device="cuda", dtype=getattr(torch, dtype))
+    a = torch.randn(M, N, device=get_current_device(), dtype=getattr(torch, dtype))
     b = kernel(a)
     torch.testing.assert_close(b, a, rtol=1e-2, atol=1e-2)
 
@@ -63,7 +64,7 @@ def tilelang_copy_mask_copy(M, N, block_M, block_N, dtype=T.float16):
 def run_tilelang_copy_mask_copy(M=1024, N=1024, block_M=128, block_N=128, dtype=T.float16):
     program = tilelang_copy_mask_copy(M, N, block_M, block_N, dtype)
     kernel = tilelang.compile(program, out_idx=[1], pass_configs={"tl.disable_warp_specialized": True})
-    a = torch.randn(M, N, device="cuda", dtype=getattr(torch, dtype))
+    a = torch.randn(M, N, device=get_current_device(), dtype=getattr(torch, dtype))
     b = kernel(a)
     torch.testing.assert_close(b, a, rtol=1e-2, atol=1e-2)
 
@@ -98,7 +99,7 @@ def tilelang_copy_mask_parallel_range(M, N, block_M, block_N, dtype=T.float16):
 def run_tilelang_copy_mask_parallel_range(M=1024, N=1024, block_M=128, block_N=128, dtype=T.float16):
     program = tilelang_copy_mask_parallel_range(M, N, block_M, block_N, dtype)
     kernel = tilelang.compile(program, out_idx=[1], pass_configs={"tl.disable_warp_specialized": True})
-    a = torch.randn(M, N, device="cuda", dtype=getattr(torch, dtype))
+    a = torch.randn(M, N, device=get_current_device(), dtype=getattr(torch, dtype))
     b = kernel(a)
     torch.testing.assert_close(b, a, rtol=1e-2, atol=1e-2)
 
@@ -132,7 +133,7 @@ def tilelang_copy_mask_copy_range(M, N, block_M, block_N, dtype=T.float16):
 def run_tilelang_copy_mask_copy_range(M=1024, N=1024, block_M=128, block_N=128, dtype=T.float16):
     program = tilelang_copy_mask_copy_range(M, N, block_M, block_N, dtype)
     kernel = tilelang.compile(program, out_idx=[1], pass_configs={"tl.disable_warp_specialized": True})
-    a = torch.randn(M, N, device="cuda", dtype=getattr(torch, dtype))
+    a = torch.randn(M, N, device=get_current_device(), dtype=getattr(torch, dtype))
     b = kernel(a)
     torch.testing.assert_close(b, a, rtol=1e-2, atol=1e-2)
 

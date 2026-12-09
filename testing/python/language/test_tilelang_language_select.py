@@ -1,6 +1,7 @@
 import torch
 import tilelang.testing
 import tilelang.language as T
+from tilelang.utils.device import get_current_device
 
 
 @tilelang.jit
@@ -29,8 +30,8 @@ def get_select_kernel_1():
 
 
 def test_select_correctness():
-    A = torch.randn((128, 8), dtype=torch.float32, device="cuda")
-    B = torch.empty((128, 8), dtype=torch.float32, device="cuda")
+    A = torch.randn((128, 8), dtype=torch.float32, device=get_current_device())
+    B = torch.empty((128, 8), dtype=torch.float32, device=get_current_device())
     kernel = get_select_kernel_1()
 
     A = torch.clamp(A, min=1e-4)
@@ -93,7 +94,7 @@ def test_parallel_select_uniform_condition():
     assert ") ? " in source
     assert "*(float4*)" in source or "load_global_256" in source
 
-    A = torch.randn((1024,), dtype=torch.float32, device="cuda")
+    A = torch.randn((1024,), dtype=torch.float32, device=get_current_device())
     B = torch.empty_like(A)
 
     kernel(A, B)
@@ -126,7 +127,7 @@ def test_parallel_data_dependent_select_disables_auto_vectorization():
     assert "*(float4*)" not in source
     assert "load_global_256" not in source
 
-    A = torch.randn((256,), dtype=torch.float32, device="cuda")
+    A = torch.randn((256,), dtype=torch.float32, device=get_current_device())
     B = torch.empty_like(A)
     kernel(A, B)
 

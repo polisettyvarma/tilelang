@@ -1,6 +1,7 @@
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 import torch
 
 
@@ -22,9 +23,9 @@ def test_tensor_annot_mul():
         return kernel
 
     ker = example_tensor_annot()
-    A = torch.arange(16, dtype=torch.int32, device="cuda")
+    A = torch.arange(16, dtype=torch.int32, device=get_current_device())
     ker(A)
-    expected = torch.zeros(16, dtype=torch.int32, device="cuda")
+    expected = torch.zeros(16, dtype=torch.int32, device=get_current_device())
     assert torch.equal(A, expected)
 
 
@@ -46,9 +47,9 @@ def test_tensor_annot_add():
         return kernel
 
     ker = example_tensor_annot()
-    A = torch.arange(16, dtype=torch.int32, device="cuda")
+    A = torch.arange(16, dtype=torch.int32, device=get_current_device())
     ker(A)
-    expected = torch.zeros(16, dtype=torch.int32, device="cuda")
+    expected = torch.zeros(16, dtype=torch.int32, device=get_current_device())
     assert torch.equal(A, expected)
 
 
@@ -70,9 +71,9 @@ def test_tensor_annot_mul_add():
         return kernel
 
     ker = example_tensor_annot()
-    A = torch.arange(16, dtype=torch.int32, device="cuda")
+    A = torch.arange(16, dtype=torch.int32, device=get_current_device())
     ker(A)
-    expected = torch.zeros(16, dtype=torch.int32, device="cuda")
+    expected = torch.zeros(16, dtype=torch.int32, device=get_current_device())
     assert torch.equal(A, expected)
 
 

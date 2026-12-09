@@ -6,6 +6,7 @@ from tvm import DataType
 import tilelang.language as T
 from tilelang.cuda.intrinsics import get_swizzle_layout
 from tilelang.transform import simplify_prim_func
+from tilelang.utils.device import get_current_device
 
 tilelang.testing.set_random_seed(0)
 
@@ -139,11 +140,11 @@ def assert_tl_matmul_correctness(M, N, K, in_dtype, out_dtype, accum_dtype):
     assert src_code is not None
 
     if in_dtype == T.int8:
-        A = torch.randint(-128, 127, (M, K), device="cuda", dtype=torch.int8)
-        B = torch.randint(-128, 127, (N, K), device="cuda", dtype=torch.int8)
+        A = torch.randint(-128, 127, (M, K), device=get_current_device(), dtype=torch.int8)
+        B = torch.randint(-128, 127, (N, K), device=get_current_device(), dtype=torch.int8)
     else:
-        A = torch.rand(M, K, device="cuda", dtype=getattr(torch, in_dtype))
-        B = torch.rand(N, K, device="cuda", dtype=getattr(torch, in_dtype))
+        A = torch.rand(M, K, device=get_current_device(), dtype=getattr(torch, in_dtype))
+        B = torch.rand(N, K, device=get_current_device(), dtype=getattr(torch, in_dtype))
 
     C = kernel(A, B)
 

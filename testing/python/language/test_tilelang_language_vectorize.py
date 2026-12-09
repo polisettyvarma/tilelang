@@ -3,6 +3,7 @@ import tilelang.testing
 import tilelang.language as T
 
 from tilelang.cuda.intrinsics import make_mma_swizzle_layout
+from tilelang.utils.device import get_current_device
 import pytest
 
 
@@ -29,8 +30,8 @@ def run_vectorize(N, M, stride_A, stride_B):
 
     jit_kernel = vectorize_test(N, M, stride_A, stride_B)
 
-    base_a = torch.randn(stride_A, M, device="cuda", dtype=torch.float32)
-    base_b = torch.zeros(stride_B, M, device="cuda", dtype=torch.float32)
+    base_a = torch.randn(stride_A, M, device=get_current_device(), dtype=torch.float32)
+    base_b = torch.zeros(stride_B, M, device=get_current_device(), dtype=torch.float32)
     a = torch.as_strided(base_a, size=(N, M), stride=(1, stride_A))
     b = torch.as_strided(base_b, size=(N, M), stride=(1, stride_B))
 
@@ -82,9 +83,9 @@ def run_vectorize_invariant_index(N, M, K):
 
     jit_kernel = vectorize_test_invariant_index(N, M, K)
 
-    a = torch.randn(N, M, device="cuda", dtype=torch.float32)
-    b = torch.zeros(N, M, device="cuda", dtype=torch.float32)
-    c = torch.randn(N, M // K, device="cuda", dtype=torch.float32)
+    a = torch.randn(N, M, device=get_current_device(), dtype=torch.float32)
+    b = torch.zeros(N, M, device=get_current_device(), dtype=torch.float32)
+    c = torch.randn(N, M // K, device=get_current_device(), dtype=torch.float32)
 
     jit_kernel(a, b, c)
 
@@ -150,8 +151,8 @@ def vectorize_local_invariant_store_accumulate(M, K):
 def run_vectorize_invariant_store_accumulate(kernel_factory):
     M, K = 128, 4
     kernel = kernel_factory(M, K)
-    a = torch.ones((M, K), device="cuda", dtype=torch.float32)
-    b = torch.empty((M,), device="cuda", dtype=torch.float32)
+    a = torch.ones((M, K), device=get_current_device(), dtype=torch.float32)
+    b = torch.empty((M,), device=get_current_device(), dtype=torch.float32)
 
     kernel(a, b)
 
@@ -194,7 +195,7 @@ def vectorize_test_all_dtypes(dtype, vec_num):
 )
 @pytest.mark.parametrize("vec_num", [1, 2, 4, 8])
 def test_vectorize_all_dtypes(dtype, vec_num):
-    x = torch.empty((64,), dtype=dtype, device="cuda")
+    x = torch.empty((64,), dtype=dtype, device=get_current_device())
     kernel = vectorize_test_all_dtypes(dtype, vec_num)
     kernel(x)
 
@@ -265,7 +266,7 @@ def test_fill_int4_buffer(dtype, fill_value):
     M, N = 16, 64
     kernel = tilelang.compile(fill_int4_buffer(dtype, fill_value))
     # int4 buffer packs two nibbles per byte, so N columns -> N // 2 bytes.
-    out = torch.empty(M, N // 2, dtype=torch.int8, device="cuda")
+    out = torch.empty(M, N // 2, dtype=torch.int8, device=get_current_device())
     kernel(out)
     expected = fill_value & 0x0F
     low = out & 0x0F

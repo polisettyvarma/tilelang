@@ -8,6 +8,7 @@ from tvm.script.ir_builder.base import IRBuilderFrame
 from tvm.tirx.expr import IntImm, Var, Not, Or
 from tvm import tirx
 from tilelang.language.dtypes import _all_dtypes
+from tilelang.utils.device import get_current_device
 
 ALL_DTYPE_NAMES = tuple(_all_dtypes)
 
@@ -268,7 +269,7 @@ def test_serial_for_with_step():
         return A
 
     res = stepped_serial()
-    ref = torch.tensor([1, 2, 1, 2, 1, 2, 1, 2, 1, 2], dtype=torch.int32, device="cuda")
+    ref = torch.tensor([1, 2, 1, 2, 1, 2, 1, 2, 1, 2], dtype=torch.int32, device=get_current_device())
     assert torch.all(res == ref), f"Expected {ref}, but got {res}"
 
     @tilelang.jit
@@ -281,7 +282,7 @@ def test_serial_for_with_step():
         return A
 
     res = stepped_serial_neg()
-    ref = torch.tensor([10, 9, 8, 7, 6, 5, 4, 3, 2, 1], dtype=torch.int32, device="cuda")
+    ref = torch.tensor([10, 9, 8, 7, 6, 5, 4, 3, 2, 1], dtype=torch.int32, device=get_current_device())
     assert torch.all(res == ref), f"Expected {ref}, but got {res}"
 
     assert isinstance(T.serial(1, 10, 1), IRBuilderFrame)
@@ -306,15 +307,15 @@ def test_swap_logic():
         with T.Kernel(1, threads=1) as _:
             A[0], A[1] = A[1], A[0]
 
-    data = torch.tensor([1.0, 2.0], dtype=torch.float32).cuda()
+    data = torch.tensor([1.0, 2.0], dtype=torch.float32).to(get_current_device())
     swap_var(data)
-    ref = torch.tensor([2.0, 1.0], dtype=torch.float32).cuda()
+    ref = torch.tensor([2.0, 1.0], dtype=torch.float32).to(get_current_device())
 
     torch.testing.assert_close(data, ref)
 
-    data = torch.tensor([1.0, 2.0], dtype=torch.float32).cuda()
+    data = torch.tensor([1.0, 2.0], dtype=torch.float32).to(get_current_device())
     swap_idx(data)
-    ref = torch.tensor([2.0, 1.0], dtype=torch.float32).cuda()
+    ref = torch.tensor([2.0, 1.0], dtype=torch.float32).to(get_current_device())
     torch.testing.assert_close(data, ref)
 
 
@@ -464,9 +465,9 @@ def test_constexpr_if():
             else:
                 A[0] = v + 1
 
-    A = torch.tensor([10, 20], dtype=torch.int32).cuda()
-    expect_1 = torch.tensor([10, 11], dtype=torch.int32).cuda()
-    expect_2 = torch.tensor([12, 11], dtype=torch.int32).cuda()
+    A = torch.tensor([10, 20], dtype=torch.int32).to(get_current_device())
+    expect_1 = torch.tensor([10, 11], dtype=torch.int32).to(get_current_device())
+    expect_2 = torch.tensor([12, 11], dtype=torch.int32).to(get_current_device())
     probe(A, True)
     assert torch.equal(A, expect_1)
     probe(A, False)
