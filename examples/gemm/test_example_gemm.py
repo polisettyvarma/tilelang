@@ -1,5 +1,6 @@
 import tilelang.testing
 import example_gemm_intrinsics
+import example_gemm_intrinsics_xpu
 import example_gemm
 
 
@@ -7,6 +8,11 @@ import example_gemm
 @tilelang.testing.requires_cuda
 def test_example_gemm_intrinsics():
     example_gemm_intrinsics.main(M=1024, N=1024, K=1024)
+
+
+@tilelang.testing.requires_xpu
+def test_example_gemm_intrinsics_xpu():
+    example_gemm_intrinsics_xpu.main(M=1024, N=1024, K=1024)
 
 
 def test_example_gemm():

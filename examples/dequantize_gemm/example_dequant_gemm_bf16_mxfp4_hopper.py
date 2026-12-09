@@ -4,6 +4,7 @@ from tilelang import tvm as tvm
 from tvm import DataType
 from tvm import tirx
 import torch
+from tilelang.utils.device import get_current_device
 from dequantize_utils import torch_convert_bit_twiddling, torch_convert
 
 
@@ -475,7 +476,7 @@ def ref_program_simple_with_bias(A, qB, Scale, Bias):
     return C
 
 
-def main(m=256, n=256, k=256, scale_size=32, fast_dequant=True, with_bias=False, tune=False):
+def main(m=256, n=256, k=256, scale_size=32, fast_dequant=None, with_bias=False, tune=False):
     """
     Run and validate the tiled quantized matmul kernel, then benchmark its latency and report TFLOPS.
 
@@ -486,13 +487,15 @@ def main(m=256, n=256, k=256, scale_size=32, fast_dequant=True, with_bias=False,
         n (int): Number of columns of B / output columns. Default 256.
         k (int): Reduction dimension. Default 256.
         scale_size (int): Size of the per-block scale vector used for dequantization. Default 32.
-        fast_dequant (bool): If True validate against the twiddling (fast dequant) reference and exercise the fast dequant path; otherwise use the simple dequant reference. Default True.
+        fast_dequant (bool): If True validate against the twiddling (fast dequant) reference and exercise the fast dequant path; otherwise use the simple dequant reference. The fast path is inline PTX, so the default (None) takes it on CUDA only.
         tune (bool): If True obtain a tuned/autotuned kernel; otherwise use a fixed-parameter kernel. Default False.
 
     Returns:
         None
     """
     total_flops = 2 * m * n * k
+    if fast_dequant is None:
+        fast_dequant = torch.device(get_current_device()).type == "cuda"
 
     if tune:
         kernel = matmul(

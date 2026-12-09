@@ -173,8 +173,10 @@ class SparseFlashAttn(torch.nn.Module):
         self.dim_v = dim_v
         self.block_size = block_size
         self.block_H = 64
-        props = torch.cuda.get_device_properties(torch.device("cuda:0"))
-        self.num_sm = props.multi_processor_count
+        device = torch.device(get_current_device())
+        props = torch.get_device_module(device).get_device_properties(device)
+        # Compute units: SMs on CUDA, Xe cores on XPU.
+        self.num_sm = props.gpu_subslice_count if device.type == "xpu" else props.multi_processor_count
 
     def forward(self, query, key, value, block_indices, cache_seqlens):
         batch = self.batch
@@ -384,7 +386,6 @@ def main(batch=8, heads=32, heads_kv=8, max_cache_seqlen=8192, dim=128, dim_v=12
 
 def run_regression_perf(batch=8, heads=32, heads_kv=8, max_cache_seqlen=8192, dim=128, dim_v=128, sparse_ratio=0.8, block_size=32):
     torch.manual_seed(42)
-    torch.cuda.manual_seed_all(42)
     batch, heads, heads_kv, max_cache_seqlen, dim, dim_v = batch, heads, heads_kv, max_cache_seqlen, dim, dim_v
     sparse_ratio = sparse_ratio
     block_size = block_size

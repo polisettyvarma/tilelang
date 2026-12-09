@@ -2,9 +2,11 @@ import tilelang
 from tilelang import language as T
 from typing import Optional, Callable, Any
 import torch
+from tilelang.utils.device import get_current_device
 from tilelang import DataType
 from quantize import (
     _tir_packed_int_to_int_convert,
+    _tir_packed_to_unsigned_convert,
 )
 
 
@@ -35,6 +37,8 @@ def dequantize_gemv(
     assert trans_A is False, "Dequantize only implement for trans_A=False currently"
     assert trans_B is True, "Dequantize only implement for trans_B=TRue currently"
     storage_type = "".join(c for c in storage_dtype if not c.isdigit())
+    # The TIR decode path: "uint" nibbles are 0..15, "int" ones sign-extended.
+    convert = _tir_packed_to_unsigned_convert if source_format == "uint" else _tir_packed_int_to_int_convert
     storage_nbit = int("".join(c for c in storage_dtype if c.isdigit()))
     num_elems_per_byte = storage_nbit // num_bits
 
@@ -119,7 +123,7 @@ def dequantize_gemv(
                     )
                 else:
                     for ki in T.serial(micro_size_k):
-                        B_dequantize_local[ki] = _tir_packed_int_to_int_convert(storage_type, storage_nbit)(
+                        B_dequantize_local[ki] = convert(storage_type, storage_nbit)(
                             num_bits, B_quant_local[ki // num_elems_per_byte], ki % num_elems_per_byte, in_dtype
                         )
 
@@ -167,7 +171,9 @@ def main() -> None:
     source_format = "uint"
     n_partition = 4
     reduce_thread = 32
-    fast_decoding = True
+    device = get_current_device()
+    # The fast decoder is CUDA C source (lop3); other devices unpack in TIR.
+    fast_decoding = torch.device(device).type == "cuda"
     trans_A = False
     trans_B = True
     group_size = -1
@@ -194,9 +200,9 @@ def main() -> None:
 
     storage_nbit = int("".join(c for c in storage_dtype if c.isdigit()))
     num_elems_per_byte = storage_nbit // num_bits
-    A = torch.rand(M, K, dtype=getattr(torch, in_dtype)).cuda()
-    qB = torch.randint(0, 127, (N, K // num_elems_per_byte), dtype=getattr(torch, storage_dtype)).cuda()
-    C = torch.zeros(M, N, dtype=getattr(torch, accum_dtype)).cuda()
+    A = torch.rand(M, K, dtype=getattr(torch, in_dtype)).to(device)
+    qB = torch.randint(0, 127, (N, K // num_elems_per_byte), dtype=getattr(torch, storage_dtype)).to(device)
+    C = torch.zeros(M, N, dtype=getattr(torch, accum_dtype)).to(device)
 
     if fast_decoding:
         from quantize.utils import interleave_weight
