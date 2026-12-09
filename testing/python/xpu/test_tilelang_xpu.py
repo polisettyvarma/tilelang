@@ -1353,27 +1353,28 @@ def _row_reads(case, M=256, N=256):
 
 
 @tilelang.testing.requires_xpu
-@pytest.mark.parametrize("case", ["plain", "cast"])
+@pytest.mark.parametrize("case", ["plain", "cast", "partial_tile"])
 def test_xpu_direct_global_reads(case):
-    # The row is read from global memory: no shared buffer, no barrier.
-    kernel = tilelang.compile(_row_reads(case), target="xpu")
+    # The row is read from global memory: no shared buffer, no barrier. A
+    # tile that may run past the tensor (N = 200, 64-column tiles) reads the
+    # columns past its end as zero, as the copy does.
+    N = 200 if case == "partial_tile" else 256
+    kernel = tilelang.compile(_row_reads(case, N=N), target="xpu")
     src = kernel.get_kernel_source()
     assert "group_local_memory" not in src and "group_barrier" not in src
-    x = torch.randn(256, 256, device="xpu")
-    bias = torch.randn(4, 256, device="xpu").to(torch.float16 if case == "cast" else torch.float32)
+    x = torch.randn(256, N, device="xpu")
+    bias = torch.randn(4, N, device="xpu").to(torch.float16 if case == "cast" else torch.float32)
     out = torch.empty_like(x)
     kernel(x, bias, out)
     torch.testing.assert_close(out, x + bias[1].float()[None, :])
 
 
-@pytest.mark.parametrize("case", ["large", "source_written", "rewritten", "tile_read", "into_shared", "partial_tile"])
+@pytest.mark.parametrize("case", ["large", "source_written", "rewritten", "tile_read", "into_shared"])
 def test_xpu_direct_global_reads_declines(case):
     # 2 KB is past the size limit; a write to the source or the buffer
-    # between the copy and the reads, a tile op reading the buffer, reads
-    # stored to another shared buffer, or a tile that may run past the tensor
-    # (the copy reads those columns as zero) keeps the copy.
-    func = _row_reads(case, N=200) if case == "partial_tile" else _row_reads(case)
-    assert " row = " in _lower_source(func)
+    # between the copy and the reads, a tile op reading the buffer, or reads
+    # stored to another shared buffer keep the copy.
+    assert " row = " in _lower_source(_row_reads(case))
 
 
 def _staged_epilogue(case):

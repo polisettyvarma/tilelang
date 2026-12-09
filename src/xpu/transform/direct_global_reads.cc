@@ -27,10 +27,13 @@
  *    other use of the buffer is an element read in the statements that
  *    follow the copy in the same statement sequence (directly, or nested in
  *    them);
- *  - the source region is provably inside the tensor (an element read does
- *    not read outside rows as zero, as the copy does) and its indices do
+ *  - the source region provably starts inside the tensor and its indices do
  *    not read memory, and nothing between the copy and the last read
- *    touches the source tensor, except other copies reading it;
+ *    touches the source tensor, except other copies reading it. Where the
+ *    region's end is not provably inside the tensor (a row of a
+ *    variable-length sequence, whose loop bound is read at run time), the
+ *    copy reads the elements past the tensor's end as zero, and so does
+ *    each replacing read: if_then_else(index < extent, element, 0);
  *  - the region's dimensions that are not indexed (extent 1) have the
  *    buffer's shape, in order;
  *  - the buffer is at most kMaxBytes: rows like these are what was
@@ -130,11 +133,14 @@ bool ReadStoredToShared(const Stmt &stmt, const Buffer &buf) {
 
 // Replaces reads of `shared` with reads of the source region `src`, whose
 // non-indexed dimensions `spanned` line up with the buffer's dimensions.
+// Source dimensions in `guarded` may end past the tensor: reads there are
+// zero, as the copy's are.
 class ReadReplacer : public StmtExprMutator {
 public:
   ReadReplacer(const Buffer &shared, const BufferRegion &src,
-               std::vector<size_t> spanned)
-      : shared_(shared), src_(src), spanned_(std::move(spanned)) {}
+               std::vector<size_t> spanned, std::vector<size_t> guarded)
+      : shared_(shared), src_(src), spanned_(std::move(spanned)),
+        guarded_(std::move(guarded)) {}
 
 private:
   PrimExpr VisitExpr_(const BufferLoadNode *op) final {
@@ -155,12 +161,21 @@ private:
     if (value.dtype() != load->dtype) {
       value = Cast(load->dtype, value);
     }
+    PrimExpr inside;
+    for (size_t d : guarded_) {
+      PrimExpr cond = indices[d] < src_->buffer->shape[d];
+      inside = inside.defined() ? (inside && cond) : cond;
+    }
+    if (inside.defined()) {
+      value = if_then_else(inside, value, make_zero(value.dtype()));
+    }
     return value;
   }
 
   const Buffer &shared_;
   const BufferRegion &src_;
   std::vector<size_t> spanned_;
+  std::vector<size_t> guarded_;
 };
 
 class DirectGlobalReadRewriter : public StmtExprMutator {
@@ -236,8 +251,8 @@ private:
     }
     const BufferRegion src = NormalizeToBufferRegion(copy.value()->args[0]);
     const BufferRegion dst = NormalizeToBufferRegion(copy.value()->args[1]);
-    std::vector<size_t> spanned;
-    if (!Qualifies(src, dst, &spanned)) {
+    std::vector<size_t> spanned, guarded;
+    if (!Qualifies(src, dst, &spanned, &guarded)) {
       return false;
     }
     const Buffer &shared = dst->buffer;
@@ -267,7 +282,7 @@ private:
         return false;
       }
     }
-    ReadReplacer replacer(shared, src, spanned);
+    ReadReplacer replacer(shared, src, spanned, guarded);
     for (size_t j = i + 1; j <= last; ++j) {
       (*seq)[j] = replacer((*seq)[j]);
     }
@@ -276,9 +291,10 @@ private:
   }
 
   // Whether the copy `src` -> `dst` can be replaced by reading `src`;
-  // `spanned` gets the source dimensions that line up with `dst`'s.
+  // `spanned` gets the source dimensions that line up with `dst`'s, and
+  // `guarded` those whose end is not provably inside the tensor.
   bool Qualifies(const BufferRegion &src, const BufferRegion &dst,
-                 std::vector<size_t> *spanned) {
+                 std::vector<size_t> *spanned, std::vector<size_t> *guarded) {
     const Buffer &sbuf = src->buffer;
     const Buffer &dbuf = dst->buffer;
     if (!IsGlobalBuffer(sbuf) || !IsSharedBuffer(dbuf) ||
@@ -301,9 +317,11 @@ private:
     }
     for (size_t d = 0; d < sbuf->shape.size(); ++d) {
       const Range &r = src->region[d];
-      if (ReadsMemory(r->min) || !analyzer_.CanProve(r->min >= 0) ||
-          !analyzer_.CanProve(r->min + r->extent <= sbuf->shape[d])) {
+      if (ReadsMemory(r->min) || !analyzer_.CanProve(r->min >= 0)) {
         return false;
+      }
+      if (!analyzer_.CanProve(r->min + r->extent <= sbuf->shape[d])) {
+        guarded->push_back(d);
       }
       if (!is_one(r->extent)) {
         spanned->push_back(d);

@@ -1631,16 +1631,28 @@ GQA gradients match float32 SDPA as closely as the atomic version's (3e-4 relati
 
 | case | non-varlen split dQ | varlen split dQ |
 | --- | --- | --- |
-| B1 S4096 D128, 8 KV heads, non-causal | 21.75 (86%) / 21.71 (88%) | 31.30 (60%) / 45.64 (42%) |
-| B8 S1024 D128, 8 KV heads, non-causal | 10.86 (105%) / 10.90 (106%) | 18.45 (62%) / 21.86 (53%) |
-| B1 S4096 D128, 8 KV heads, causal | 13.17 (154%) / 13.15 (156%) | 15.96 (127%) / 19.46 (105%) |
-| B8 S1024 D128, 8 KV heads, causal | 7.40 (164%) / 7.41 (166%) | 11.92 (102%) / 14.26 (86%) |
-| B1 S4096 D192/128, 2 KV heads, non-causal | | 58.17 (136%) / 65.44 (121%) |
-| B1 S4096 D192/128, 2 KV heads, causal | | 28.56 (264%) / 35.32 (214%) |
+| B1 S4096 D128, 8 KV heads, non-causal | 21.75 (86%) / 21.71 (88%) | 31.08 (60%) / 36.71 (52%) |
+| B8 S1024 D128, 8 KV heads, non-causal | 10.86 (105%) / 10.90 (106%) | 18.45 (62%) / 20.84 (55%) |
+| B1 S4096 D128, 8 KV heads, causal | 13.17 (154%) / 13.15 (156%) | 15.97 (127%) / 19.32 (106%) |
+| B8 S1024 D128, 8 KV heads, causal | 7.40 (164%) / 7.41 (166%) | 11.92 (101%) / 14.04 (87%) |
+| B1 S4096 D192/128, 2 KV heads, non-causal | | 57.67 (137%) / 67.33 (118%) |
+| B1 S4096 D192/128, 2 KV heads, causal | | 28.40 (266%) / 35.31 (214%) |
 
-The varlen backward includes unpadding dO and padding the gradients. Its kernels, at B1 S4096 D128 non-causal: dK/dV 16.0 ms (non-varlen 12.0), dQ 11.0 ms (9.6) in fp16; dK/dV 29.3 ms (11.8) and dQ 12.7 ms (9.6) in bf16. The fp16 and bf16 dK/dV sources differ only in the fp32-to-16-bit conversion, and the 256-register mode (already IGC's choice) changes nothing, so the bf16 gap is in IGC's code for this kernel. Not resolved.
+The varlen backward includes unpadding dO and padding the gradients. Its kernels, at B1 S4096 D128 non-causal: dK/dV 16.1 ms (non-varlen 12.0), dQ 11.0 ms (9.6) in fp16; dK/dV 20.1 ms (11.8) and dQ 12.7 ms (9.6) in bf16. With the sequence offsets and lengths replaced by constants, the bf16 dK/dV kernel takes 11.5 ms; constant offsets alone give 18.5 ms and constant lengths alone 19.5 ms (measured before the guarded reads below, from 29.2 ms), so the rest of the bf16 gap is spread over the runtime bounds of the loads, the masks and the loop. The 256-register mode (already IGC's choice) changes nothing.
 
-**Rows read from global memory (2026-12-07).** Each iteration of the backward loop copies a 128-byte row of lse, and one of Δ, to shared memory before reading it element by element (`T.copy(lse[...], lse_shared)`). That costs a work-group barrier before each copy, so the previous iteration's reads finish, and one after it. The new pass `DirectGlobalReads` (`src/xpu/transform/direct_global_reads.cc`), run right after GemmGlobalOperands, replaces the reads with reads of the global row and drops the copy. Every sub-group reads the same few cache lines from L1. The backward loop goes from 4 to 2 barriers per iteration, and the kernel from 24.7 to 21.8 ms in fp16 and bf16 alike. The pass fires only when the buffer is at most 1 KB, is filled whole by one T.copy from a region provably inside the tensor, and is otherwise only read element by element in the statements that follow, with nothing in between writing the source. A read as a tile-op operand, such as `T.copy(row, row_frag)`, keeps the buffer, and so does a read stored to another shared buffer. That store needs the same barriers, so nothing is saved, and in a `T.Pipelined` loop it would become a copy from global memory that PipelinePlanning puts in an earlier stage than the buffer's other writers (an in-place `T.cumsum`, for example), which it rejects. Forward attention and the GEMMs have no such rows, so their kernels are unchanged. The backward examples end to end, B1 H32 S4096 D128, same run, ms (percent of SDPA):
+*Guarded direct reads (2026-12-09).* In the varlen dK/dV kernel the per-iteration lse and Δ rows `lse[bz, head, k * block_N : (k + 1) * block_N]` end at a block of a loop whose bound is read from `cu_seqlens`, so DirectGlobalReads could not prove them inside the tensor and kept the shared copies, with a barrier before and after each. The pass now also takes such a copy when only the end of the region is unproven. T.copy reads the elements past the tensor's end as zero, and so does each replacing read, `if_then_else(index < extent, element, 0)`. Copies that qualified before give the same code as before. In the examples the change reaches five kernels, timed with the guard path switched off and on (same run, ms):
+
+| kernel | copies | guarded reads |
+| --- | --- | --- |
+| varlen GQA split dK/dV, B1 S4096 D128 bf16 | 29.2 | 20.1 |
+| varlen GQA split dK/dV, same, fp16 | 15.9 | 16.1 |
+| attention_sink gqa_sink_bwd_varlen (example main) | 8.15, 8.12 | 7.94, 8.13 |
+| deepseek_v4 sparse_attn_fwd_sm90 (benchmark_fwd) | 0.477, 0.470 | 0.453, 0.460 |
+| flash_decoding gqa_decode_varlen_logits, B8, fp16 (9 runs) | 1.716-1.791 | 1.734-1.819 |
+
+The varlen dQ kernel reads its rows once per work-group, as does the decode kernel its 64-head `s_aux` row (of which only `valid_block_H` heads exist). The decode kernel loses 1-2% with it; the others gain or are unchanged.
+
+**Rows read from global memory (2026-12-07).** Each iteration of the backward loop copies a 128-byte row of lse, and one of Δ, to shared memory before reading it element by element (`T.copy(lse[...], lse_shared)`). That costs a work-group barrier before each copy, so the previous iteration's reads finish, and one after it. The new pass `DirectGlobalReads` (`src/xpu/transform/direct_global_reads.cc`), run right after GemmGlobalOperands, replaces the reads with reads of the global row and drops the copy. Every sub-group reads the same few cache lines from L1. The backward loop goes from 4 to 2 barriers per iteration, and the kernel from 24.7 to 21.8 ms in fp16 and bf16 alike. The pass fires only when the buffer is at most 1 KB, is filled whole by one T.copy from a region provably starting inside the tensor (a region that may end past it is read with a guard, see *Guarded direct reads* below), and is otherwise only read element by element in the statements that follow, with nothing in between writing the source. A read as a tile-op operand, such as `T.copy(row, row_frag)`, keeps the buffer, and so does a read stored to another shared buffer. That store needs the same barriers, so nothing is saved, and in a `T.Pipelined` loop it would become a copy from global memory that PipelinePlanning puts in an earlier stage than the buffer's other writers (an in-place `T.cumsum`, for example), which it rejects. Forward attention and the GEMMs have no such rows, so their kernels are unchanged. The backward examples end to end, B1 H32 S4096 D128, same run, ms (percent of SDPA):
 
 | example | fp16 before | fp16 after | bf16 before | bf16 after |
 | --- | --- | --- | --- | --- |
