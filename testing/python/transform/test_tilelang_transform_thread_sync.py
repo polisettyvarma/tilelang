@@ -110,7 +110,7 @@ def _assert_shared_write_sync_read(branch, call):
     _assert_stmt_order(branch, writes[0], _sync_stmt(branch, call), reads[0])
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_no_sync_between_atomic_adds_to_shared():
     """Atomic WAW (and RMW) should not trigger thread-level sync insertion.
 
@@ -148,7 +148,7 @@ def test_no_sync_between_atomic_adds_to_shared():
     assert not _storage_syncs(mod["main"])
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_thread_sync_shared_dyn_alias_different_element_sizes():
     """Reused shared.dyn aliases with different dtypes need byte-based checks."""
 
@@ -185,7 +185,7 @@ def test_thread_sync_shared_dyn_alias_different_element_sizes():
         _assert_stmt_order(lowered, _sync_stmt(lowered, call), fp8_writes[0])
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_thread_sync_handles_int64_tvm_access_ptr_offset():
     """Regression: shared/shared.dyn pointer offsets may be int64.
 
@@ -222,7 +222,7 @@ def test_thread_sync_handles_int64_tvm_access_ptr_offset():
     assert not _storage_syncs(mod["main"], "shared.dyn")
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_sync_if_with_same_index():
     @T.prim_func(check_well_formed=False)
     def func(p0_arg: T.Buffer((1, 2, 1, 1), "float32"), p1: T.Buffer(2, "float32")) -> None:
@@ -278,7 +278,7 @@ def test_no_sync_if_with_same_index_with_modulo_if():
     assert not _storage_syncs(_device_func(mod))
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_sync_read_thread_id_independent_location():
     @T.prim_func
     def func(p0_arg: T.Buffer((1, 2, 1, 1), "float32"), p1: T.Buffer(2, "float32")) -> None:
@@ -303,7 +303,7 @@ def test_sync_read_thread_id_independent_location():
     assert _storage_syncs(_device_func(mod))
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_sync_shared():
     @T.prim_func(private=True)
     def func(A: T.Buffer((4, 4), "float32"), E: T.Buffer((4, 4), "float32")):
@@ -348,7 +348,7 @@ def test_sync_shared():
     tvm.ir.assert_structural_equal(mod["main"], expected)
 
 
-@tvm.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_sync_let_stmt():
     @T.prim_func(private=True)
     def func(A: T.Buffer((16 * 512), "float32")):
@@ -428,7 +428,7 @@ def test_sync_let_stmt():
     tvm.ir.assert_structural_equal(mod["main"], expected)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_sync_shared_dyn_stmatrix_loop_hoist():
     @T.prim_func
     def func():
@@ -475,7 +475,7 @@ def test_sync_shared_dyn_stmatrix_loop_hoist():
         _assert_stmt_order(lowered, _sync_stmt(lowered, call), loops[0])
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_loop_carry_no_dependency_same_index():
     """Test that A[i] write followed by A[i] read in a loop does NOT need barrier.
 
@@ -509,7 +509,7 @@ def test_loop_carry_no_dependency_same_index():
     assert not _storage_syncs(lowered)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_loop_carry_with_cross_thread_dependency():
     """Test loop-carried dependency where different threads access overlapping locations.
 
@@ -561,7 +561,7 @@ def test_loop_carry_with_cross_thread_dependency():
     ],
 )
 @pytest.mark.parametrize("canonicalize", [False, True])
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_loop_carry_respects_loop_step(start, stop, step, expected_syncs, canonicalize):
     """Raw and canonicalized steps must agree on adjacent-iteration hazards."""
 
@@ -601,7 +601,7 @@ def test_loop_carry_respects_loop_step(start, stop, step, expected_syncs, canoni
 
 
 @pytest.mark.parametrize("canonicalize", [False, True])
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_loop_carry_non_unit_step_last_pair(canonicalize):
     """The final valid pair must remain in the loop-carried dependency domain."""
 
@@ -641,7 +641,7 @@ def test_loop_carry_non_unit_step_last_pair(canonicalize):
     _assert_stmt_order(loop.body, _sync_stmt(loop, syncs[0]), writes[0])
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_loop_carry_modulo_buffering():
     """Test that A[i%2] write followed by A[i%2] read does NOT need barrier (double buffering).
 
@@ -674,7 +674,7 @@ def test_loop_carry_modulo_buffering():
     assert not _storage_syncs(lowered)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_loop_carry_different_indices():
     """Test that A[i] write followed by A[i+1] read does NOT need barrier.
 
@@ -711,7 +711,7 @@ def test_loop_carry_different_indices():
 # =============================================================================
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_sync_hoist_non_uniform_if_with_threadidx():
     """Test that sync is hoisted when if condition directly depends on threadIdx.
 
@@ -784,7 +784,7 @@ def test_no_sync_for_thread_private_read_inside_non_uniform_if():
     assert not _storage_syncs(lowered)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_sync_inside_uniform_if_blockidx():
     """Test that sync can stay inside if when condition is uniform (blockIdx).
 
@@ -816,7 +816,7 @@ def test_sync_inside_uniform_if_blockidx():
     assert _storage_syncs(lowered)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_sync_inside_uniform_if_runtime_block_uniform_condition():
     """Runtime-loaded but block-uniform conditions should keep syncs in the if."""
 
@@ -843,7 +843,7 @@ def test_sync_inside_uniform_if_runtime_block_uniform_condition():
     _assert_shared_write_sync_read(guard.then_case, syncs[0])
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_sync_hoist_nested_non_uniform_if():
     """Test sync hoisting with nested if statements where outer is non-uniform."""
 
@@ -908,7 +908,7 @@ def test_no_sync_for_thread_private_read_inside_non_uniform_if_in_loop():
     assert not _storage_syncs(lowered)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_no_sync_needed_uniform_accesses():
     """Test that no extra sync is added when accesses are already safe.
 
@@ -966,7 +966,7 @@ def test_no_sync_for_thread_private_write_read_by_if_condition_in_loop():
     assert not _storage_syncs(lowered)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_cross_thread_waw_with_shifted_partition_requires_sync():
     """A later writer can target a slot owned by another thread."""
 
@@ -989,7 +989,7 @@ def test_cross_thread_waw_with_shifted_partition_requires_sync():
     _assert_stmt_order(lowered, first_write, _sync_stmt(lowered, syncs[0]), guard)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_provably_disjoint_waw_partitions_need_no_sync():
     """Disjoint write partitions should not acquire a conservative barrier."""
 
@@ -1008,7 +1008,7 @@ def test_provably_disjoint_waw_partitions_need_no_sync():
 
 
 @pytest.mark.parametrize("active_threads", [6, 64])
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_thread_private_waw_needs_no_sync(active_threads):
     """Thread-private writes remain ordered even when participation differs."""
 
@@ -1027,7 +1027,7 @@ def test_thread_private_waw_needs_no_sync(active_threads):
     assert not _storage_syncs(lowered), "Thread-private writes need no barrier"
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_waw_bind_definition_uses_per_thread_instances():
     """Bind definitions must not collapse the two WAW thread instances."""
 
@@ -1047,7 +1047,7 @@ def test_waw_bind_definition_uses_per_thread_instances():
     assert _storage_syncs(lowered), "Bind sharing hid a cross-thread WAW hazard"
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_partial_sync_non_warp_multiple_rejected():
     """Regression test for issue #2556: a required barrier inside a divergent
     region that splits a warp must be a compile-time error, not silently
@@ -1075,7 +1075,7 @@ def test_partial_sync_non_warp_multiple_rejected():
         tilelang.transform.ThreadSync("shared")(mod)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_partial_sync_warp_multiple_still_lowered():
     """Control for issue #2556: the same pattern with a warp-multiple
     participating thread count must still lower to a partial barrier."""
@@ -1230,7 +1230,13 @@ def test_partial_sync_distinct_sparse_groups_not_merged(predicate_form):
 
 @pytest.mark.parametrize(
     "condition_source",
-    ["parameter", "load", pytest.param("warp_idx", marks=tilelang.testing.requires_cuda.marks())],
+    [
+        "parameter",
+        "load",
+        pytest.param(
+            "warp_idx", marks=tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu).marks()
+        ),
+    ],
 )
 def test_partial_sync_dense_proof_requires_uniform_bind(condition_source):
     """Neither memory reads nor pure thread intrinsics imply uniform values."""
@@ -1842,7 +1848,7 @@ def test_sync_may_stay_inside_block_uniform_guard():
     _assert_syncs_inside(lowered, guard.then_case)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_unbounded_atomic_touched_range_stays_conservative():
     """Regression: an atomic whose address is data-dependent relaxes its
     touched interval to (-inf, +inf), and those symbolic infinity sentinels
@@ -1886,7 +1892,7 @@ def test_unbounded_atomic_touched_range_stays_conservative():
     assert _storage_syncs(lowered)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_sync_grid_acts_as_shared_barrier():
     """grid.sync() synchronizes every thread of every block, so the planner
     must treat it as a block-level barrier too: accesses on the two sides of
@@ -2000,7 +2006,7 @@ def test_partial_sync_assertion_checks_id_and_participant_count(barrier_id, thre
             _assert_partial_sync_params([call], 32)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("axis", ["y", "z"])
 @pytest.mark.parametrize("shift", [0, 1])
 def test_waw_uses_all_thread_axes(axis, shift):

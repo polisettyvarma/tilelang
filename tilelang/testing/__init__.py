@@ -242,14 +242,19 @@ def requires_any(*features: Feature):
     its own decorator would check it.
     """
 
-    def decorate(func):
+    def marks():
+        """The skip marks, for gating one ``pytest.param``, like ``Feature.marks()``."""
         reasons = [_feature_skip_reasons(feature) for feature in features]
         if any(not r for r in reasons):
-            return func
+            return []
         names = " or ".join(feature.long_name for feature in features)
         details = "; ".join(dict.fromkeys(r[0] for r in reasons))
-        return _compose([func], [pytest.mark.skipif(True, reason=f"Requires {names} ({details})")])
+        return [pytest.mark.skipif(True, reason=f"Requires {names} ({details})")]
 
+    def decorate(func):
+        return _compose([func], marks())
+
+    decorate.marks = marks
     return decorate
 
 
