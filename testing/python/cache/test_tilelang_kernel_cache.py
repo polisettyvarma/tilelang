@@ -29,6 +29,11 @@ import uuid
 from pathlib import Path
 from tilelang.env import env
 from tilelang.cache import _dispatch_map
+from tilelang.utils.device import IS_CUDA, IS_XPU, get_current_device
+
+# Intel XPU compiles through its own postproc hook and runs kernels through
+# tvm_ffi only.
+ON_XPU = IS_XPU and not IS_CUDA
 
 BACKENDS = [
     "tvm_ffi",
@@ -53,7 +58,12 @@ class PostProcCounter:
     def register_callback(self, backend: str):
         """Register postproc callback for the given backend."""
         comment_prefix = "#" if backend == "cutedsl" else "//"
-        global_func = "tilelang_callback_cutedsl_postproc" if backend == "cutedsl" else "tilelang_callback_cuda_postproc"
+        if backend == "cutedsl":
+            global_func = "tilelang_callback_cutedsl_postproc"
+        elif ON_XPU:
+            global_func = "tilelang_callback_xpu_postproc"
+        else:
+            global_func = "tilelang_callback_cuda_postproc"
 
         def callback(code, _):
             self.count += 1
@@ -81,6 +91,7 @@ def setup_module_env():
     # Restore default postproc callbacks
     tvm_ffi.register_global_func("tilelang_callback_cuda_postproc", f=lambda code, _: code, override=True)
     tvm_ffi.register_global_func("tilelang_callback_cutedsl_postproc", f=lambda code, _: code, override=True)
+    tvm_ffi.register_global_func("tilelang_callback_xpu_postproc", f=lambda code, _: code, override=True)
 
 
 @pytest.fixture(scope="function")
@@ -105,10 +116,13 @@ def clean_cache_env(tmp_path, request):
     # Clear memory caches to force disk I/O
     _dispatch_map[backend]._memory_cache.clear()
 
+    if ON_XPU and backend != "tvm_ffi":
+        pytest.skip("XPU runs kernels through tvm_ffi only")
+
     return cache_dir
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_disk_cache_with_postproc(clean_cache_env, backend):
     """Test disk cache for multiple backends using postproc callback.
@@ -176,8 +190,8 @@ def test_disk_cache_with_postproc(clean_cache_env, backend):
     assert counter.marker in source2, f"Expected cached marker '{counter.marker}' in source"
 
     # === Verify functional correctness ===
-    a = torch.randn(M, N, dtype=torch.float32).cuda()
-    b = torch.randn(M, N, dtype=torch.float32).cuda()
+    a = torch.randn(M, N, dtype=torch.float32, device=get_current_device())
+    b = torch.randn(M, N, dtype=torch.float32, device=get_current_device())
 
     c1 = kernel1(a, b)
     c2 = kernel2(a, b)
@@ -266,7 +280,7 @@ def test_tvm_ffi_export_library_after_disk_cache_hit(tmp_path, monkeypatch):
     assert tilelang.tvm.runtime.load_module(str(cached_library)) is not None
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_cache_miss_detection(clean_cache_env, backend):
     """Verify cache correctly misses when function changes.
@@ -317,7 +331,7 @@ def test_cache_miss_detection(clean_cache_env, backend):
     assert counter.count == 2, f"Different function should cause cache miss, expected 2 calls, got {counter.count}"
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("backend", BACKENDS)
 def test_cache_isolation_between_tests(clean_cache_env, backend):
     """Verify cache isolation between tests.
