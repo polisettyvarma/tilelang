@@ -19,7 +19,37 @@ import tilelang.language as T
 import pytest
 import torch
 import tilelang.testing
-from tilelang.utils.device import get_current_device
+from tilelang.utils.device import IS_CUDA, IS_XPU, get_current_device
+
+# The kernels vote over 32 lanes. Intel XPU sub-groups are 16 lanes unless the
+# target asks for 32.
+TARGET = {"kind": "xpu", "thread_warp_size": 32} if IS_XPU and not IS_CUDA else None
+
+# XPU (SYCL) source calls tl:: helpers where CUDA calls intrinsics. The mask
+# overloads of tl::ffs follow the argument type, as __ffs/__ffsll do.
+_XPU_TO_CUDA_SPELLING = {
+    "tl::any_sync(": "__any_sync(",
+    "tl::all_sync(": "__all_sync(",
+    "tl::ballot(": "__ballot_sync(",
+    "tl::activemask(": "__activemask(",
+    "tl::ffs(": "__ffsll(",
+    "tl::fns(": "__fns(",
+    "tl::match_any_sync(": "__match_any_sync(",
+    "tl::match_all_sync(": "__match_all_sync(",
+    "tl::syncthreads_count(": "__syncthreads_count(",
+    "tl::syncthreads_and(": "__syncthreads_and(",
+    "tl::syncthreads_or(": "__syncthreads_or(",
+}
+
+
+def _kernel_source(kernel):
+    """Kernel source with XPU spellings replaced by CUDA ones, so one set of
+    source checks covers both."""
+    src = kernel.get_kernel_source()
+    if "__tl_item" in src:
+        for xpu, cuda in _XPU_TO_CUDA_SPELLING.items():
+            src = src.replace(xpu, cuda)
+    return src
 
 
 PREDICATE_INTRINSICS = [
@@ -54,7 +84,7 @@ def test_predicate_intrinsics_accept_integer_or_boolean(intrinsic, predicate):
 # ---------------------------------------------------------------------------
 
 
-@tilelang.jit
+@tilelang.jit(target=TARGET)
 def kernel_any_sync():
     """Lane 0 has a non-zero predicate; any_sync should return non-zero for all lanes."""
 
@@ -70,11 +100,11 @@ def kernel_any_sync():
     return main
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_any_sync():
     b = torch.zeros((32,), device=get_current_device(), dtype=torch.int32)
     kernel = kernel_any_sync()
-    src = kernel.get_kernel_source()
+    src = _kernel_source(kernel)
     assert "__any_sync" in src or "__any" in src, f"Expected __any_sync/__any in source:\n{src}"
     kernel(b)
     # any lane (lane 0) has predicate==1 → result must be non-zero for all lanes
@@ -86,7 +116,7 @@ def test_any_sync():
 # ---------------------------------------------------------------------------
 
 
-@tilelang.jit
+@tilelang.jit(target=TARGET)
 def kernel_all_sync():
     """All lanes always pass predicate 1 → all_sync should return non-zero."""
 
@@ -102,11 +132,11 @@ def kernel_all_sync():
     return main
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_all_sync():
     b = torch.zeros((32,), device=get_current_device(), dtype=torch.int32)
     kernel = kernel_all_sync()
-    src = kernel.get_kernel_source()
+    src = _kernel_source(kernel)
     assert "__all_sync" in src or "__all" in src, f"Expected __all_sync/__all in source:\n{src}"
     kernel(b)
     assert torch.all(b != 0), f"Expected all non-zero, got {b}"
@@ -117,7 +147,7 @@ def test_all_sync():
 # ---------------------------------------------------------------------------
 
 
-@tilelang.jit
+@tilelang.jit(target=TARGET)
 def kernel_ballot_sync():
     """Only lane 0 has a non-zero predicate → bit 0 of ballot must be set."""
 
@@ -133,11 +163,11 @@ def kernel_ballot_sync():
     return main
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_ballot_sync():
     b = torch.zeros((32,), device=get_current_device(), dtype=torch.int64)
     kernel = kernel_ballot_sync()
-    src = kernel.get_kernel_source()
+    src = _kernel_source(kernel)
     assert "__ballot_sync" in src or "__ballot" in src, f"Expected __ballot_sync/__ballot in source:\n{src}"
     kernel(b)
     # All lanes read the same ballot value; bit 0 must be set (lane 0 had pred=1)
@@ -151,7 +181,7 @@ def test_ballot_sync():
 # ---------------------------------------------------------------------------
 
 
-@tilelang.jit
+@tilelang.jit(target=TARGET)
 def kernel_ballot():
     """All lanes pass predicate 1 → lower 32 bits of ballot must all be set."""
 
@@ -167,11 +197,11 @@ def kernel_ballot():
     return main
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_ballot():
     b = torch.zeros((32,), device=get_current_device(), dtype=torch.int64)
     kernel = kernel_ballot()
-    src = kernel.get_kernel_source()
+    src = _kernel_source(kernel)
     assert "__ballot_sync" in src or "__ballot" in src, f"Expected __ballot_sync/__ballot in source:\n{src}"
     kernel(b)
     # With predicate=1 for all 32 lanes the lower 32 bits should be 0xFFFFFFFF;
@@ -185,7 +215,7 @@ def test_ballot():
 # ---------------------------------------------------------------------------
 
 
-@tilelang.jit
+@tilelang.jit(target=TARGET)
 def kernel_ffs_ballot_sync():
     """Find the first lane whose ballot predicate is true."""
 
@@ -201,11 +231,11 @@ def kernel_ffs_ballot_sync():
     return main
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_ffs_ballot_sync():
     b = torch.zeros((32,), device=get_current_device(), dtype=torch.int32)
     kernel = kernel_ffs_ballot_sync()
-    src = kernel.get_kernel_source()
+    src = _kernel_source(kernel)
     assert "__ballot_sync" in src, f"Expected __ballot_sync in source:\n{src}"
     assert "__ffsll" in src, f"Expected __ffsll for uint64 ballot mask in source:\n{src}"
     kernel(b)
@@ -217,7 +247,7 @@ def test_ffs_ballot_sync():
 # ---------------------------------------------------------------------------
 
 
-@tilelang.jit
+@tilelang.jit(target=TARGET)
 def kernel_fns_ballot_sync():
     """Find the third active lane in a ballot mask."""
 
@@ -233,11 +263,11 @@ def kernel_fns_ballot_sync():
     return main
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_fns_ballot_sync():
     b = torch.zeros((32,), device=get_current_device(), dtype=torch.int32)
     kernel = kernel_fns_ballot_sync()
-    src = kernel.get_kernel_source()
+    src = _kernel_source(kernel)
     assert "__ballot_sync" in src, f"Expected __ballot_sync in source:\n{src}"
     assert "__fns(" in src, f"Expected __fns in source:\n{src}"
     kernel(b)
@@ -249,7 +279,7 @@ def test_fns_ballot_sync():
 # ---------------------------------------------------------------------------
 
 
-@tilelang.jit
+@tilelang.jit(target=TARGET)
 def kernel_activemask():
     """All 32 threads are active → lower 32 bits of activemask must all be set."""
 
@@ -265,11 +295,11 @@ def kernel_activemask():
     return main
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_activemask():
     b = torch.zeros((32,), device=get_current_device(), dtype=torch.int64)
     kernel = kernel_activemask()
-    src = kernel.get_kernel_source()
+    src = _kernel_source(kernel)
     assert "__activemask" in src or "__ballot" in src, f"Expected __activemask/__ballot in source:\n{src}"
     kernel(b)
     # All 32 lanes active → lower 32 bits = 0xFFFFFFFF; upper 32 bits = 0 on CUDA.
@@ -282,7 +312,7 @@ def test_activemask():
 # ---------------------------------------------------------------------------
 
 
-@tilelang.jit
+@tilelang.jit(target=TARGET)
 def kernel_syncthreads_count():
     """Exactly half the threads (lanes 0–15) pass predicate 1."""
 
@@ -298,11 +328,11 @@ def kernel_syncthreads_count():
     return main
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_syncthreads_count():
     b = torch.zeros((32,), device=get_current_device(), dtype=torch.int32)
     kernel = kernel_syncthreads_count()
-    src = kernel.get_kernel_source()
+    src = _kernel_source(kernel)
     assert "__syncthreads_count" in src, f"Expected __syncthreads_count in source:\n{src}"
     kernel(b)
     assert torch.all(b == 16), f"Expected all 16, got {b}"
@@ -313,7 +343,7 @@ def test_syncthreads_count():
 # ---------------------------------------------------------------------------
 
 
-@tilelang.jit
+@tilelang.jit(target=TARGET)
 def kernel_syncthreads_and_true():
     """All threads pass predicate 1 → syncthreads_and returns non-zero."""
 
@@ -329,7 +359,7 @@ def kernel_syncthreads_and_true():
     return main
 
 
-@tilelang.jit
+@tilelang.jit(target=TARGET)
 def kernel_syncthreads_and_false():
     """Thread 0 passes predicate 0 → syncthreads_and returns 0."""
 
@@ -345,11 +375,11 @@ def kernel_syncthreads_and_false():
     return main
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_syncthreads_and():
     b = torch.zeros((32,), device=get_current_device(), dtype=torch.int32)
     kernel = kernel_syncthreads_and_true()
-    src = kernel.get_kernel_source()
+    src = _kernel_source(kernel)
     assert "__syncthreads_and" in src, f"Expected __syncthreads_and in source:\n{src}"
     kernel(b)
     assert torch.all(b != 0), f"Expected all non-zero, got {b}"
@@ -365,7 +395,7 @@ def test_syncthreads_and():
 # ---------------------------------------------------------------------------
 
 
-@tilelang.jit
+@tilelang.jit(target=TARGET)
 def kernel_syncthreads_or_true():
     """At least one thread (lane 0) passes predicate 1 → syncthreads_or != 0."""
 
@@ -381,7 +411,7 @@ def kernel_syncthreads_or_true():
     return main
 
 
-@tilelang.jit
+@tilelang.jit(target=TARGET)
 def kernel_syncthreads_or_false():
     """No thread passes predicate 1 → syncthreads_or returns 0."""
 
@@ -397,11 +427,11 @@ def kernel_syncthreads_or_false():
     return main
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_syncthreads_or():
     b = torch.zeros((32,), device=get_current_device(), dtype=torch.int32)
     kernel = kernel_syncthreads_or_true()
-    src = kernel.get_kernel_source()
+    src = _kernel_source(kernel)
     assert "__syncthreads_or" in src, f"Expected __syncthreads_or in source:\n{src}"
     kernel(b)
     assert torch.all(b != 0), f"Expected all non-zero, got {b}"
@@ -417,7 +447,7 @@ def test_syncthreads_or():
 # ---------------------------------------------------------------------------
 
 
-@tilelang.jit
+@tilelang.jit(target=TARGET)
 def kernel_match_any_sync():
     """Lanes 0-15 share value 1; lanes 16-31 share value 2. match_any_sync
     should return 0x0000FFFF for the first half and 0xFFFF0000 for the
@@ -436,11 +466,11 @@ def kernel_match_any_sync():
     return main
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_match_any_sync():
     b = torch.zeros((32,), device=get_current_device(), dtype=torch.int32)
     kernel = kernel_match_any_sync()
-    src = kernel.get_kernel_source()
+    src = _kernel_source(kernel)
     assert "__match_any_sync" in src, f"Expected __match_any_sync in source:\n{src}"
     kernel(b)
     # Reinterpret the int32 buffer as uint32 to compare against bitmasks
@@ -455,7 +485,7 @@ def test_match_any_sync():
 # ---------------------------------------------------------------------------
 
 
-@tilelang.jit
+@tilelang.jit(target=TARGET)
 def kernel_match_all_sync_true():
     """All lanes share value 7 → match_all_sync returns the full mask."""
 
@@ -471,7 +501,7 @@ def kernel_match_all_sync_true():
     return main
 
 
-@tilelang.jit
+@tilelang.jit(target=TARGET)
 def kernel_match_all_sync_false():
     """Lanes disagree → match_all_sync returns 0."""
 
@@ -487,11 +517,11 @@ def kernel_match_all_sync_false():
     return main
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_match_all_sync():
     b = torch.zeros((32,), device=get_current_device(), dtype=torch.int32)
     kernel = kernel_match_all_sync_true()
-    src = kernel.get_kernel_source()
+    src = _kernel_source(kernel)
     assert "__match_all_sync" in src, f"Expected __match_all_sync in source:\n{src}"
     kernel(b)
     assert torch.all(b == -1), f"Expected all 0xFFFFFFFF (sign-extended -1), got {b}"
