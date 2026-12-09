@@ -1907,6 +1907,11 @@ void CodeGenTileLangXPU::VisitStmt_(const AttrStmtNode *op) {
     PrintStmt(op->body);
     return;
   }
+  if (op->attr_key == "pragma_unroll_factor") {
+    const auto *factor = op->value.as<IntImmNode>();
+    ICHECK(factor) << "pragma_unroll_factor must be a constant";
+    unroll_factor_[op->node.as<VarNode>()] = factor->value;
+  }
   CodeGenC::VisitStmt_(op);
 }
 
@@ -1958,7 +1963,12 @@ void CodeGenTileLangXPU::VisitStmt_(const ForNode *op) {
       extent->value <= kMaxRegisterLoopExtent && IndexesRegisterArray(op);
   if (op->kind == ForKind::kUnrolled || unroll_register_loop) {
     PrintIndent();
-    stream << "#pragma unroll\n";
+    auto factor = unroll_factor_.find(op->loop_var.get());
+    if (op->kind == ForKind::kUnrolled && factor != unroll_factor_.end()) {
+      stream << "#pragma unroll " << factor->second << "\n";
+    } else {
+      stream << "#pragma unroll\n";
+    }
   }
   Stmt body = op->body;
   while (const auto *attr = body.as<AttrStmtNode>()) {

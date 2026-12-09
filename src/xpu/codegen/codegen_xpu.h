@@ -134,6 +134,9 @@ private:
   // kernel of the module draws random numbers (the preamble then includes
   // tl_templates/xpu/random.h).
   std::unordered_map<const CallNode *, std::string> rng_state_vars_;
+  // The unroll factor of each T.unroll(..., unroll_factor=N) loop, from its
+  // pragma_unroll_factor attribute, printed as `#pragma unroll N`.
+  std::unordered_map<const VarNode *, int64_t> unroll_factor_;
   std::string rng_state_;
   bool any_rng_{false};
   // Whether the module uses an fp8 / fp4 type (the preamble then includes
