@@ -1,6 +1,7 @@
 import tilelang
 import tilelang.language as T
 import pytest
+from tilelang.utils.device import IS_CUDA, IS_XPU, get_current_device
 
 
 @tilelang.jit(out_idx=[-1])
@@ -33,8 +34,8 @@ def test_profiler():
 
     import torch
 
-    a = torch.randn(1024, 1024).cuda().half()
-    b = torch.randn(1024, 1024).cuda().half()
+    a = torch.randn(1024, 1024, device=get_current_device()).half()
+    b = torch.randn(1024, 1024, device=get_current_device()).half()
 
     c = kernel(a, b)
     ref_c = a @ b
@@ -43,12 +44,13 @@ def test_profiler():
     # benchmark
     profiler = kernel.get_profiler()
 
-    # use cupti backend
-    cupti_latency = profiler.do_bench(backend="cupti")
+    # use cupti backend; XPU has no CUPTI, so it replays an XPU graph instead
+    device_backend = "xpugraph" if IS_XPU and not IS_CUDA else "cupti"
+    device_latency = profiler.do_bench(backend=device_backend)
 
     # use event backend
     event_latency = profiler.do_bench(backend="event")
-    print(f"cupti Latency: {cupti_latency}ms")
+    print(f"{device_backend} Latency: {device_latency}ms")
     print(f"event Latency: {event_latency}ms")
 
 
