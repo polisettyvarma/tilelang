@@ -1,7 +1,12 @@
 from tilelang import language as T
 import tilelang.testing
 import tilelang
-from tilelang.engine.callback import register_cuda_postproc_callback, register_hip_postproc_callback
+from tilelang.engine.callback import (
+    register_cuda_postproc_callback,
+    register_hip_postproc_callback,
+    register_xpu_postproc,
+    register_xpu_postproc_callback,
+)
 from tilelang.utils.device import get_current_device
 import torch
 import pytest
@@ -96,6 +101,11 @@ def run_gemm(
         code = f"// {stramp}\n" + code
         return code
 
+    @register_xpu_postproc_callback
+    def tilelang_callback_xpu_postproc(code, _):
+        code = f"// {stramp}\n" + code
+        return code
+
     with tilelang.testing.without_kernel_cache():
         matmul_kernel = tilelang.compile(program, out_idx=-1)
 
@@ -120,6 +130,14 @@ def test_cuda_postproc_callback():
         32,
         2,
     )
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_postproc_callback():
+    try:
+        run_gemm(512, 1024, 768, False, False, T.float16, T.float16, T.float32, 128, 256, 32, 2)
+    finally:
+        register_xpu_postproc(lambda code, _: code)
 
 
 def matmu_jit_kernel(
