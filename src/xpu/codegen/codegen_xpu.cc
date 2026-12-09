@@ -1502,6 +1502,12 @@ void CodeGenTileLangXPU::PrintCallExtern(Type ret_type,
 }
 
 void CodeGenTileLangXPU::VisitExpr_(const CallNode *op, std::ostream &os) {
+  if (op->op.same_as(builtin::bitwise_not()) && op->dtype.is_bool()) {
+    TVM_FFI_ICHECK_EQ(op->args.size(), 1U);
+    // C++ promotes bool to int for ~, which gives -1/-2 instead of a bool.
+    PrintExpr(Not(op->args[0]), os);
+    return;
+  }
   auto print_call = [&](const std::string &name, size_t begin = 0) {
     os << name << "(";
     for (size_t i = begin; i < op->args.size(); ++i) {

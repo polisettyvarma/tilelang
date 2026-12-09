@@ -256,6 +256,22 @@ def test_xpu_shared_memory_codegen():
     assert "sycl::group_barrier(__tl_item.get_group());" not in src
 
 
+def test_xpu_bool_bitwise_not():
+    """~ on a bool is a logical not: C++ would promote the bool to int and
+    give -1/-2."""
+
+    @T.prim_func
+    def main(A: T.Tensor((2,), "bool"), B: T.Tensor((2,), "int32")):
+        with T.Kernel(1, threads=1):
+            for i in T.serial(2):
+                B[i] = T.Cast("int32", ~A[i])
+
+    kernel = tilelang.compile(main, out_idx=[1], target="xpu")
+    assert "~" not in kernel.get_kernel_source().split("B[i] =")[1].splitlines()[0]
+    a = torch.tensor([False, True], device="xpu")
+    torch.testing.assert_close(kernel(a), (~a).to(torch.int32))
+
+
 def test_xpu_barrier_fences_global_memory_read_back():
     # Threads hand data to each other through a global tensor across
     # T.sync_threads(): that barrier must order global memory too.
