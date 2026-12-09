@@ -4,6 +4,7 @@ import pytest
 
 import tilelang
 import tilelang.language as T
+from tilelang.utils.device import IS_CUDA, IS_XPU, get_current_device
 
 
 # 2^32 bf16 elements = 8 GiB. This is the upper-bound stress target; the
@@ -29,10 +30,10 @@ def _select_int64_stress_n(
     """
     import torch
 
-    if not torch.cuda.is_available():
-        pytest.skip("int64 stress test requires a CUDA device")
+    if not (IS_CUDA or IS_XPU):
+        pytest.skip("int64 stress test requires a CUDA or XPU device")
 
-    free_bytes, total_bytes = torch.cuda.mem_get_info()
+    free_bytes, total_bytes = (torch.cuda if IS_CUDA else torch.xpu).mem_get_info()
     # Reserve headroom so the kernel launch / Torch caching / cuBLAS
     # workspaces don't push us into OOM at the boundary. On an 8 GiB part
     # only ~7 GiB is typically free even at idle.
@@ -84,7 +85,7 @@ def fill_symbolic(value: float, dtype=T.bfloat16):
 def run_fill_symbolic(n: int):
     import torch
 
-    x = torch.zeros(n, dtype=torch.bfloat16, device="cuda")
+    x = torch.zeros(n, dtype=torch.bfloat16, device=get_current_device())
     fill_symbolic(1.0)(x)
     assert x.min() == 1.0 and x.max() == 1.0
 
@@ -113,7 +114,7 @@ def fill_static(n: int, value: float, dtype=T.bfloat16):
 def run_fill_static(n: int):
     import torch
 
-    x = torch.zeros(n, dtype=torch.bfloat16, device="cuda")
+    x = torch.zeros(n, dtype=torch.bfloat16, device=get_current_device())
     fill_static(n, 1.0)(x)
     assert x.min() == 1.0 and x.max() == 1.0
 

@@ -4,6 +4,7 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+from tilelang.utils.device import IS_CUDA, IS_XPU, get_current_device
 
 
 @tilelang.jit
@@ -22,19 +23,19 @@ def dynamic_smem_kernel():
     return main
 
 
-def _require_cuda_tensor(shape, dtype):
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA not available")
+def _require_device_tensor(shape, dtype):
+    if not (IS_CUDA or IS_XPU):
+        pytest.skip("CUDA or XPU not available")
     try:
-        return torch.randint(0, 100, shape, dtype=dtype, device="cuda")
+        return torch.randint(0, 100, shape, dtype=dtype, device=get_current_device())
     except RuntimeError as err:
-        pytest.skip(f"CUDA runtime unavailable: {err}")
+        pytest.skip(f"GPU runtime unavailable: {err}")
 
 
 def _run_and_check(kernel, n):
-    a = _require_cuda_tensor((n,), torch.int32)
+    a = _require_device_tensor((n,), torch.int32)
     kernel(a)
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
 
 
 def test_dynamic_shared_memory_varies_across_calls():

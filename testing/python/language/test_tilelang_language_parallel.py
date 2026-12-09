@@ -3,6 +3,7 @@ import tilelang.language as T
 import torch
 import tilelang.testing
 import pytest
+from tilelang.utils.device import IS_CUDA, IS_XPU, get_current_device
 
 tilelang.testing.set_random_seed()
 
@@ -39,13 +40,13 @@ def parallel_elementwise_dynamic(max_len=512, threads=256, dtype=T.float32):
     return main
 
 
-def _require_cuda_tensor(shape, dtype=torch.float32):
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA not available")
+def _require_device_tensor(shape, dtype=torch.float32):
+    if not (IS_CUDA or IS_XPU):
+        pytest.skip("CUDA or XPU not available")
     try:
-        return torch.randn(*shape, device="cuda", dtype=dtype)
+        return torch.randn(*shape, device=get_current_device(), dtype=dtype)
     except RuntimeError as err:
-        pytest.skip(f"CUDA runtime unavailable: {err}")
+        pytest.skip(f"GPU runtime unavailable: {err}")
 
 
 PARALLEL_DYNAMIC_VALID_LENGTHS = [0, 13, 200, 600]
@@ -53,7 +54,7 @@ PARALLEL_DYNAMIC_VALID_LENGTHS = [0, 13, 200, 600]
 
 def test_parallel_static_extent():
     kernel = parallel_elementwise_static(length=256)
-    data = _require_cuda_tensor((256,), torch.float32)
+    data = _require_device_tensor((256,), torch.float32)
     result = kernel(data)
     torch.testing.assert_close(result, data + 1.0, atol=1e-5, rtol=1e-5)
 
@@ -61,8 +62,8 @@ def test_parallel_static_extent():
 @pytest.mark.parametrize("enable_let_inline", [False, True])
 @pytest.mark.parametrize("rows,cols,threads,thread_start", [(1, 2, 2, 0), (2, 8, 4, 0), (3, 5, 8, 0), (2, 8, 8, 4)])
 def test_parallel_let_indices(rows, cols, threads, thread_start, enable_let_inline):
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA or ROCm runtime unavailable")
+    if not (IS_CUDA or IS_XPU):
+        pytest.skip("CUDA, ROCm or XPU runtime unavailable")
     size = 2 * rows * cols + 8
 
     @T.prim_func
@@ -79,9 +80,9 @@ def test_parallel_let_indices(rows, cols, threads, thread_start, enable_let_inli
                     B[idx] = B[idx] + 5
 
     config = {tilelang.PassConfigKey.TL_SIMPLIFY: {tilelang.PassConfigKey.TL_SIMPLIFY_ENABLE_LET_INLINE: enable_let_inline}}
-    target = "hip" if torch.version.hip else "cuda"
+    target = "hip" if torch.version.hip else "cuda" if IS_CUDA else "xpu"
     kernel = tilelang.compile(main, target=target, execution_backend="tvm_ffi", pass_configs=config)
-    data = torch.arange(size, dtype=torch.int32, device="cuda")
+    data = torch.arange(size, dtype=torch.int32, device=get_current_device())
     output = torch.full_like(data, -7)
     kernel(data, output)
     expected = torch.full_like(data, -7)
@@ -96,7 +97,7 @@ def test_parallel_let_indices(rows, cols, threads, thread_start, enable_let_inli
 )
 def test_parallel_dynamic_extent(valid_len):
     kernel = parallel_elementwise_dynamic(max_len=512, threads=256)
-    data = _require_cuda_tensor((512,), torch.float32)
+    data = _require_device_tensor((512,), torch.float32)
     out = kernel(data, valid_len)
     reference = torch.zeros_like(data)
     clip = min(valid_len, data.shape[0])

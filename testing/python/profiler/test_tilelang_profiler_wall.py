@@ -5,6 +5,7 @@ import pytest
 import torch
 
 from tilelang.profiler import do_bench, wall
+from tilelang.utils.device import IS_CUDA, IS_XPU
 
 
 @pytest.fixture
@@ -188,9 +189,9 @@ def _check_device_wall_clock(device):
     torch.testing.assert_close(output, source + 1)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires a CUDA or ROCm runtime")
+@pytest.mark.skipif(not (IS_CUDA or IS_XPU), reason="Requires a CUDA, ROCm or XPU runtime")
 def test_wall_gpu_runtime():
-    _check_device_wall_clock(torch.device("cuda"))
+    _check_device_wall_clock(torch.device("cuda" if IS_CUDA else "xpu"))
 
 
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason="Requires an MPS runtime")
