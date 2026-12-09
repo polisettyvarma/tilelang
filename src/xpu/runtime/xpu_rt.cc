@@ -294,6 +294,14 @@ TL_XPU_RT_EXPORT int tl_xpu_rt_free_device(int device_id, void *queue,
     }
     auto *q = queue != nullptr ? static_cast<sycl::queue *>(queue)
                                : DefaultQueue(device_id);
+    if (q->ext_oneapi_get_state() ==
+        sycl::ext::oneapi::experimental::queue_state::recording) {
+      // A recording queue cannot be waited for, and freeing the workspace
+      // would leave the graph's replays using released memory.
+      return Fail("T.alloc_global workspaces cannot be captured in an XPU "
+                  "graph (torch.xpu.graph): pass a buffer allocated with "
+                  "torch as a kernel argument instead");
+    }
     q->wait();
     sycl::free(ptr, XPUContext(XPUDevice(device_id)));
     return 0;

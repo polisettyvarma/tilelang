@@ -2278,6 +2278,51 @@ def test_xpu_uses_current_stream_and_device():
 
 
 @tilelang.testing.requires_xpu
+def test_xpu_graph_capture_and_replay():
+    # Launches go to the current queue, so torch.xpu.graph records them.
+    N = 1 << 16
+    kernel = tilelang.compile(_vadd(N), target="xpu")
+    a = torch.randn(N, device="xpu")
+    b = torch.randn(N, device="xpu")
+    c = torch.empty(N, device="xpu")
+    kernel(a, b, c)
+    torch.xpu.synchronize()
+    graph = torch.xpu.XPUGraph()
+    with torch.xpu.graph(graph):
+        kernel(a, b, c)
+    for _ in range(2):
+        a.normal_()
+        c.fill_(-1)
+        graph.replay()
+        torch.xpu.synchronize()
+        torch.testing.assert_close(c, a + b)
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_graph_capture_rejects_global_workspaces():
+    N = 4096
+
+    @T.prim_func
+    def two_pass(X: T.Tensor((N,), T.float32), Y: T.Tensor((N,), T.float32)):
+        W = T.alloc_global((N,), T.float32)
+        with T.Kernel(N // 256, threads=256) as bx:
+            for i in T.Parallel(256):
+                W[bx * 256 + i] = X[bx * 256 + i] * 2
+        with T.Kernel(N // 256, threads=256) as bx:
+            for i in T.Parallel(256):
+                Y[bx * 256 + i] = W[bx * 256 + i] + 1
+
+    kernel = tilelang.compile(two_pass, target="xpu")
+    x = torch.ones(N, device="xpu")
+    y = torch.empty_like(x)
+    kernel(x, y)
+    torch.testing.assert_close(y, torch.full_like(x, 3))
+    graph = torch.xpu.XPUGraph()
+    with pytest.raises(Exception, match="cannot be captured in an XPU graph"), torch.xpu.graph(graph):
+        kernel(x, y)
+
+
+@tilelang.testing.requires_xpu
 def test_xpu_output_only_kernel_allocates_on_xpu():
     N = 4096
 
