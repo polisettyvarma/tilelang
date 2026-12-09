@@ -6,6 +6,13 @@ import tilelang.language as T
 import tilelang.testing
 from tilelang import tvm
 
+# The codegen tests lower for gfx950 without a GPU, which needs the ROCm code
+# generator in the build.
+requires_hip_codegen = pytest.mark.skipif(
+    tvm.get_global_func("target.build.tilelang_hip_without_compile", allow_missing=True) is None,
+    reason="TileLang was built without the ROCm code generator",
+)
+
 
 def _kernel(dtype):
     @T.prim_func
@@ -19,6 +26,7 @@ def _kernel(dtype):
     return main
 
 
+@requires_hip_codegen
 @pytest.mark.parametrize("dtype", ["int8", "uint8"])
 def test_hip_vectorized_narrow_xor_codegen(dtype):
     target = {"kind": "hip", "mcpu": "gfx950"}
@@ -50,6 +58,7 @@ def _broadcast_kernel(dtype):
     return main
 
 
+@requires_hip_codegen
 @pytest.mark.parametrize("dtype", ["int8", "uint8"])
 def test_hip_dynamic_narrow_broadcast_codegen(dtype):
     target = {"kind": "hip", "mcpu": "gfx950"}
