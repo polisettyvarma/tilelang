@@ -299,6 +299,51 @@ def _check_wmma_shared_layout_result(a, b, block, threads, a_linear, b_linear, o
     assert torch.all(guarded[-16:] == 123)
 
 
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("in_dtype", ["bfloat16", "float16"])
+@pytest.mark.parametrize(
+    "shape,block,threads",
+    [
+        pytest.param((17, 35, 33), (16, 32, 32), 32, id="mnk-tail"),
+        pytest.param((129, 135, 65), (128, 128, 32), 128, id="multi-sub-group-tail"),
+    ],
+)
+@pytest.mark.parametrize("a_linear,b_linear", [(True, True), (True, False), (False, True)], ids=["linear", "linear-a", "linear-b"])
+def test_gemm_linear_shared_layout_correctness_xpu(shape, block, threads, a_linear, b_linear, in_dtype):
+    """XPU GEMMs honor linear shared layouts on A and B, like the WMMA tests above."""
+    import torch
+
+    M, N, K = shape
+    generator = torch.Generator().manual_seed(0)
+    dtype = getattr(torch, in_dtype)
+    # Small integers make the FP32 reduction exact.
+    a = torch.randint(-2, 3, (M, K), generator=generator).to(dtype)
+    b = torch.randint(-2, 3, (K, N), generator=generator).to(dtype)
+    program = matmul(
+        M,
+        N,
+        K,
+        *block,
+        False,
+        False,
+        in_dtype,
+        "float32",
+        "float32",
+        0,
+        threads,
+        a_layout=make_linear_layout if a_linear else None,
+        b_layout=make_linear_layout if b_linear else None,
+    )
+    kernel = tilelang.compile(program, target="xpu")
+    guarded = torch.full((M * N + 32,), 123, dtype=torch.float32, device="xpu")
+    output = guarded[16:-16].view(M, N)
+    kernel(a.xpu(), b.xpu(), output)
+    torch.xpu.synchronize()
+    torch.testing.assert_close(output.cpu(), (a.double() @ b.double()).float(), rtol=0, atol=0)
+    assert torch.all(guarded[:16] == 123)
+    assert torch.all(guarded[-16:] == 123)
+
+
 def _wmma_shared_layout_composition(in_dtype, a_linear, b_linear):
     @T.prim_func
     def main(

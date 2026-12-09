@@ -371,13 +371,19 @@ def region_atomic_program(operation, source_shape=(4, 8, 16), destination_shape=
     params=[
         pytest.param("cuda", marks=tilelang.testing.requires_cuda.marks(support_required="compile-only")),
         pytest.param("hip", marks=tilelang.testing.requires_rocm.marks(support_required="compile-only")),
+        # Lowering for XPU needs no device, only the XPU code generator.
+        pytest.param("xpu"),
     ]
 )
 def region_atomic_target(request):
     kind = request.param
     if tvm.get_global_func(f"target.build.tilelang_{kind}_without_compile", allow_missing=True) is None:
         pytest.skip(f"TileLang {kind} codegen is not enabled")
-    config = {"kind": "cuda", "arch": "sm_89"} if kind == "cuda" else {"kind": "hip", "mcpu": "gfx942"}
+    config = {
+        "cuda": {"kind": "cuda", "arch": "sm_89"},
+        "hip": {"kind": "hip", "mcpu": "gfx942"},
+        "xpu": {"kind": "xpu", "arch": "bmg"},
+    }[kind]
     return tvm.target.Target(config)
 
 
