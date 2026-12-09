@@ -1603,6 +1603,17 @@ Plain stores cost as much as the atomics, and spreading the atomics between the 
 
 The atomics already are native relaxed `atomic_fadd` with no return value. Closing the gap needs fewer atomics, for example dQ in a separate pass, which is a change to the example's algorithm.
 
+**dQ in its own kernel (2026-12-09).** `examples/flash_attention/example_mha_bwd_bhsd_split_dq.py` drops the atomics. Its main kernel computes only dK and dV. A second kernel gives each work-group 128 query rows, recomputes P and dS from Q, K, V and dO, and writes dQ once in the input dtype, so the dQ postprocess kernel goes away too. That is two more GEMMs per block pair. At 128x32 with 256 threads, B1 H32 S4096 D128, fp16, the main kernel goes from 20.9 ms (with the dQ GEMM and atomics) to 11.4 ms, and the dQ kernel takes 8.3 ms. The dQ kernel needs dS as a register operand of its last GEMM: staged through shared memory, as the original kernel stages dSᵀ, it takes 11.3 ms and the split loses. Full backward, Δ preprocess included, same run, ms (percent of SDPA backward):
+
+| case | example_mha_bwd_bhsd (64x32/128) | same, 128x32/256 | split dQ, 128x32/256 |
+| --- | --- | --- | --- |
+| fp16 non-causal | 22.13 (77%) | 21.63 (79%) | 20.00 (85%) |
+| bf16 non-causal | 23.16 (75%) | 22.55 (77%) | 20.50 (85%) |
+| fp16 causal | 12.69 (147%) | 11.80 (158%) | 10.77 (174%) |
+| bf16 causal | 13.65 (139%) | 12.78 (149%) | 11.48 (166%) |
+
+Gradients match float32 SDPA as before (3e-4 relative in fp16, 2.4e-3 in bf16). Larger work-groups do not help the original kernel: 256x32 on 512 threads takes 33 ms, and 128x32 on 512 threads fails layout inference.
+
 **Rows read from global memory (2026-12-07).** Each iteration of the backward loop copies a 128-byte row of lse, and one of Δ, to shared memory before reading it element by element (`T.copy(lse[...], lse_shared)`). That costs a work-group barrier before each copy, so the previous iteration's reads finish, and one after it. The new pass `DirectGlobalReads` (`src/xpu/transform/direct_global_reads.cc`), run right after GemmGlobalOperands, replaces the reads with reads of the global row and drops the copy. Every sub-group reads the same few cache lines from L1. The backward loop goes from 4 to 2 barriers per iteration, and the kernel from 24.7 to 21.8 ms in fp16 and bf16 alike. The pass fires only when the buffer is at most 1 KB, is filled whole by one T.copy from a region provably inside the tensor, and is otherwise only read element by element in the statements that follow, with nothing in between writing the source. A read as a tile-op operand, such as `T.copy(row, row_frag)`, keeps the buffer, and so does a read stored to another shared buffer. That store needs the same barriers, so nothing is saved, and in a `T.Pipelined` loop it would become a copy from global memory that PipelinePlanning puts in an earlier stage than the buffer's other writers (an in-place `T.cumsum`, for example), which it rejects. Forward attention and the GEMMs have no such rows, so their kernels are unchanged. The backward examples end to end, B1 H32 S4096 D128, same run, ms (percent of SDPA):
 
 | example | fp16 before | fp16 after | bf16 before | bf16 after |
