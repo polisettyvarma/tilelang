@@ -14,7 +14,7 @@ def loop_layout_kernel(A, B, loop_layout):
             B[i, j] = A[i, j]
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_loop_layout_fragment_vec4():
     def loop_layout_fn(i, j):
         elems = i * 32 + j
@@ -25,14 +25,15 @@ def test_loop_layout_fragment_vec4():
     M, N = 128, 32
     loop_layout = T.Fragment((M, N), forward_fn=loop_layout_fn)
     kernel = loop_layout_kernel.compile(M=M, N=N, loop_layout=loop_layout)
-    code = kernel.get_kernel_source()
+    code = kernel.get_kernel_source().replace(
+        "__tl_item.get_local_id(2)", "threadIdx.x"
+    )  # XPU spells the thread index __tl_item.get_local_id(2)
 
     # Expect vectorized copy along innermost dimension (float4)
     assert "*(float4*)(B + ((i * 512) + (((int)threadIdx.x) * 4))) = *(float4*)(A + ((i * 512) + (((int)threadIdx.x) * 4)));" in code
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_lt(9, 0)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(9, 0, mode="lt")
 def test_loop_layout_identity():
     def loop_layout_fn(i, j):
         forward_thread = i
@@ -42,7 +43,9 @@ def test_loop_layout_identity():
     M, N = 128, 32
     loop_layout = T.Fragment((M, N), forward_fn=loop_layout_fn)
     kernel = loop_layout_kernel.compile(M=M, N=N, loop_layout=loop_layout)
-    code = kernel.get_kernel_source()
+    code = kernel.get_kernel_source().replace(
+        "__tl_item.get_local_id(2)", "threadIdx.x"
+    )  # XPU spells the thread index __tl_item.get_local_id(2)
     assert "*(float4*)(B + ((((int)threadIdx.x) * 32) + (i * 4))) = *(float4*)(A + ((((int)threadIdx.x) * 32) + (i * 4)));" in code
 
 
@@ -56,7 +59,7 @@ def copy_with_layout_kernel(A, B, loop_layout):
         T.copy(A, B, loop_layout=loop_layout)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_copy_loop_layout_annotated_replicate_vec4():
     def loop_layout_fn(i, j, rep):
         elems = i * 32 + j
@@ -67,7 +70,9 @@ def test_copy_loop_layout_annotated_replicate_vec4():
     M, N = 128, 32
     loop_layout = T.Fragment((M, N), forward_fn=loop_layout_fn, replicate=2)
     kernel = copy_with_layout_kernel.compile(M=M, N=N, loop_layout=loop_layout)
-    code = kernel.get_kernel_source()
+    code = kernel.get_kernel_source().replace(
+        "__tl_item.get_local_id(2)", "threadIdx.x"
+    )  # XPU spells the thread index __tl_item.get_local_id(2)
 
     assert (
         "*(float4*)(B + ((i * 256) + ((((int)threadIdx.x) & 63) * 4))) = *(float4*)(A + ((i * 256) + ((((int)threadIdx.x) & 63) * 4)));"

@@ -4,7 +4,7 @@ import tilelang.testing
 from tilelang import language as T
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_issue_1257_missing_syncthreads_after_atomic_add_on_shared():
     """Regression for issue #1257.
 
@@ -33,7 +33,9 @@ def test_issue_1257_missing_syncthreads_after_atomic_add_on_shared():
     kernel = get_kernel(m)
     source = kernel.get_kernel_source()
 
-    sync_threads = source.count("__syncthreads()")
+    # XPU (SYCL) spells the work-group barrier __tl_item.barrier(...).
+    barrier = "__tl_item.barrier(" if "__tl_item" in source else "__syncthreads()"
+    sync_threads = source.count(barrier)
     assert sync_threads == 2, "Missing __syncthreads() between AtomicAdd on shared memory and subsequent shared memory read"
 
 

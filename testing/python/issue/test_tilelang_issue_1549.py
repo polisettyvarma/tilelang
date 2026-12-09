@@ -2,9 +2,10 @@ import tilelang as tl
 import tilelang.testing
 import tilelang.language as T
 import torch
+from tilelang.utils.device import get_current_device
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_issue_1549_strange_var_vectorization():
     @tl.jit
     def get_wrong_kernel(M: int = 4096):
@@ -27,9 +28,10 @@ def test_issue_1549_strange_var_vectorization():
     kernel = get_wrong_kernel()
     M = 2048
     kernel = get_wrong_kernel(M)
-    data = torch.randint(0, 100, (M,), dtype=torch.int32, device="cuda")
+    data = torch.randint(0, 100, (M,), dtype=torch.int32, device=get_current_device())
     kernel(data)
-    code = kernel.get_kernel_source()
+    # XPU (SYCL) spells the thread index __tl_item.get_local_id(2).
+    code = kernel.get_kernel_source().replace("__tl_item.get_local_id(2)", "threadIdx.x")
     print(code)
     assert (
         """for (int i = 0; i < 32; ++i) {
