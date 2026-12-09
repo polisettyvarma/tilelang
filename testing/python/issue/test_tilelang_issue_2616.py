@@ -4,6 +4,7 @@ import tilelang
 import tilelang.language as T
 import tilelang.testing
 from tilelang import tvm
+from tilelang.utils.device import get_current_device
 
 
 @tilelang.jit
@@ -20,20 +21,20 @@ def _nested_guard_cast_store(
                     B[i] = T.cast(a_local[i], T.float8_e4m3fn)
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_ge(9)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(9)
 def test_nested_guard_cast_store_preserves_unwritten_lanes():
-    a = (torch.arange(16, device="cuda", dtype=torch.float32) * 0.5).to(torch.float8_e4m3fn)
-    b = torch.full((16,), 7.0, device="cuda").to(torch.float8_e4m3fn)
+    device = get_current_device()
+    a = (torch.arange(16, device=device, dtype=torch.float32) * 0.5).to(torch.float8_e4m3fn)
+    b = torch.full((16,), 7.0, device=device).to(torch.float8_e4m3fn)
 
     _nested_guard_cast_store(a, b)
 
-    expected = torch.full((16,), 7.0, device="cuda", dtype=torch.float32)
+    expected = torch.full((16,), 7.0, device=device, dtype=torch.float32)
     expected[:8] = a[:8].to(torch.float32)
     torch.testing.assert_close(b.to(torch.float32), expected, rtol=0, atol=0)
 
 
-def _check_guard_reads_output(target, device):
+def _check_guard_reads_output(target, device, execution_backend="cython"):
     @T.prim_func
     def main(A: T.Tensor((16,), T.float16), B: T.Tensor((16,), T.float16)):
         with T.Kernel(1, threads=1):
@@ -45,7 +46,7 @@ def _check_guard_reads_output(target, device):
                     if B[i] > T.float16(0):
                         B[i] = local[i] + 1
 
-    kernel = tilelang.compile(main, target=target, execution_backend="cython")
+    kernel = tilelang.compile(main, target=target, execution_backend=execution_backend)
     a = torch.arange(16, device=device, dtype=torch.float16)
     b = torch.where(torch.arange(16, device=device) % 2 == 0, -1.0, 7.0).to(torch.float16)
     expected = b.clone()
@@ -63,7 +64,12 @@ def test_guard_reads_output_cuda():
     _check_guard_reads_output("cuda", "cuda")
 
 
-def _check_nonzero_min_nested_guards_staging(target, device):
+@tilelang.testing.requires_xpu
+def test_guard_reads_output_xpu():
+    _check_guard_reads_output("xpu", "xpu", execution_backend="auto")
+
+
+def _check_nonzero_min_nested_guards_staging(target, device, execution_backend="cython"):
     @T.prim_func
     def main(A: T.Tensor((8,), T.float16), B: T.Tensor((8,), T.float16)):
         with T.Kernel(1, threads=1):
@@ -98,7 +104,7 @@ def _check_nonzero_min_nested_guards_staging(target, device):
 
     tvm.tirx.stmt_functor.post_order_visit(mod["main"].body, check_staging)
     assert buffers == {"A": [4], "B": [4]}
-    kernel = tilelang.compile(mod["main"], target=target, execution_backend="cython")
+    kernel = tilelang.compile(mod["main"], target=target, execution_backend=execution_backend)
     a = torch.arange(8, device=device, dtype=torch.float16)
     b = torch.full_like(a, -1)
     expected = b.clone()
@@ -114,6 +120,11 @@ def test_nonzero_min_nested_guards_staging_cpu():
 @tilelang.testing.requires_cuda
 def test_nonzero_min_nested_guards_staging_cuda():
     _check_nonzero_min_nested_guards_staging("cuda", "cuda")
+
+
+@tilelang.testing.requires_xpu
+def test_nonzero_min_nested_guards_staging_xpu():
+    _check_nonzero_min_nested_guards_staging("xpu", "xpu", execution_backend="auto")
 
 
 if __name__ == "__main__":
