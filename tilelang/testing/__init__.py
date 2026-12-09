@@ -23,6 +23,7 @@ __all__ = [
     "requires_llvm",
     "requires_cdna",
     "requires_cuda_or_cdna",
+    "requires_cuda_or_cdna_or_xpu",
     "requires_gfx950",
     "requires_any",
     "main",
@@ -214,6 +215,13 @@ def requires_cuda_or_cdna(func):
         ),
     ]
     return _compose([func], marks)
+
+
+def requires_cuda_or_cdna_or_xpu(func):
+    """Skip the test unless the device is CUDA, CDNA ROCm or an Intel XPU."""
+    if not _feature_skip_reasons(requires_xpu):
+        return requires_xpu(func)
+    return requires_cuda_or_cdna(func)
 
 
 def requires_gfx950(func):

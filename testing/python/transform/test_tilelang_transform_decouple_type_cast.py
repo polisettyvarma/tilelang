@@ -543,7 +543,7 @@ def test_codegen_local_to_memory():
     assert "fp4_e2_16_t" in source, "Expected vectorized fp4 copy in generated code"
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_codegen_memory_to_local():
     """Test CUDA codegen for memory → local with vectorized copy."""
 
@@ -585,7 +585,7 @@ def test_codegen_fp8_local_to_memory():
     assert "fp8" in source and "cvt" in source, "Expected fp8 conversion"
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_codegen_no_cast_buffer_same_dtype():
     """Test no cast buffer when dtypes are the same."""
 

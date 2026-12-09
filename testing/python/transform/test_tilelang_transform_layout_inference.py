@@ -284,7 +284,7 @@ def _column_broadcast_fragment_kernel(block_n):
     return main
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("block_n", [24, 32, 40, 48, 96])
 def test_column_broadcast_fragment_values(block_n):
     # Numerical regression for issue #2394: the column broadcast must match D*2.

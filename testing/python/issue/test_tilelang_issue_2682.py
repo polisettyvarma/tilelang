@@ -13,7 +13,7 @@ import tilelang.testing
 NUM_ELEMENTS = 4
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_vectorized_select():
     @T.prim_func
     def kernel(

@@ -815,7 +815,7 @@ def test_pipeline_planning_keeps_bind_that_reads_pipeline_written_buffer():
     assert replayable_binds == [1, 0, 0, 0]
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_pipeline_planning_propagates_buffer_producer_through_bind():
     """A copy's scalar index can depend transitively on a shared-buffer store."""
 
@@ -843,7 +843,7 @@ def test_pipeline_planning_propagates_buffer_producer_through_bind():
     tl.transform.InjectSoftwarePipeline()(mod)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_pipeline_planning_does_not_propagate_disjoint_buffer_region():
     """A store to another region of the same buffer is not a copy producer."""
 
@@ -898,7 +898,7 @@ def test_pipeline_planning_keeps_disjoint_thread_copy_regions(threads_x, threads
         tl.lower(before, target=sm80_target)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("materialize_launch", [False, True])
 def test_pipeline_planning_tracks_cross_thread_index_producers(materialize_launch):
     @T.prim_func
@@ -923,7 +923,7 @@ def test_pipeline_planning_tracks_cross_thread_index_producers(materialize_launc
     tl.transform.InjectSoftwarePipeline()(mod)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_pipeline_planning_reaches_mixed_dependency_fixed_point():
     """Alternating scalar and buffer edges propagate to arbitrary depth."""
 
@@ -954,7 +954,7 @@ def test_pipeline_planning_reaches_mixed_dependency_fixed_point():
     tl.transform.InjectSoftwarePipeline()(mod)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_pipeline_planning_redirects_copy_anchor_through_copy_producer():
     """A copy feeding another copy's index joins the downstream copy group."""
 
@@ -987,7 +987,7 @@ def test_pipeline_planning_redirects_copy_anchor_through_copy_producer():
     tl.transform.InjectSoftwarePipeline()(mod)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_pipeline_planning_resolves_each_multi_root_anchor_before_minimum():
     """A shared producer uses the earliest resolved sink across copy groups."""
 
@@ -1025,7 +1025,7 @@ def test_pipeline_planning_resolves_each_multi_root_anchor_before_minimum():
     tl.transform.InjectSoftwarePipeline()(mod)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_pipeline_planning_skips_transitive_tma_pipeline():
     """Sequential lowering provides the wait before the dependent copy."""
     N, C, H, W, KH = 1, 32, 8, 8, 3
@@ -1091,7 +1091,7 @@ def test_pipeline_planning_keeps_bind_that_reads_atomic_target():
     assert "software_pipeline_replayable_scalar_binds" not in anno
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_pipeline_planning_waits_before_dependent_copy():
     @T.prim_func
     def before(Ids: T.Tensor((2,), T.int32), A: T.Tensor((64,), T.float32), B: T.Tensor((64,), T.float32)):

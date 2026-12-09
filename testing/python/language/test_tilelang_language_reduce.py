@@ -578,7 +578,7 @@ def test_reduce_local_to_var_packed_codegen(op, packed_op):
     assert f"tl::{packed_op}" in artifact.kernel_source
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("op", ["sum", "max", "min"])
 def test_reduce_local_packed_correctness(op):
     @tilelang.jit(out_idx=-1)
@@ -661,7 +661,7 @@ def test_reduce_clear(op, dtype, M, N, src_scope, dst_scope):
 # ---------------------------------------------------------------------------
 
 
-@tilelang.testing.requires_cuda_or_cdna
+@tilelang.testing.requires_cuda_or_cdna_or_xpu
 @pytest.mark.parametrize(
     "op,dtype,shape,dim,clear",
     [
@@ -1514,7 +1514,7 @@ def _compile_bitwise_reduce(program):
         return tilelang.compile(program, out_idx=-1, target="cuda")
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("op_name", ["reduce_bitand", "reduce_bitor", "reduce_bitxor"])
 def test_bitwise_reduce_rejects_float_source(op_name):
     """A float source must be rejected rather than silently value-cast to int.
@@ -1531,7 +1531,7 @@ def test_bitwise_reduce_rejects_float_source(op_name):
     assert "float32" in message
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_bitwise_reduce_rejects_float_destination():
     """The destination face of the gate keeps firing."""
     with pytest.raises(ValueError) as exc_info:

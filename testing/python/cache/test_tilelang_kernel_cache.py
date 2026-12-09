@@ -233,7 +233,7 @@ def test_full_kernel_cache_tracks_cuda_compiler(clean_cache_env, monkeypatch, ba
     assert hit is None
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_tvm_ffi_export_library_after_disk_cache_hit(tmp_path, monkeypatch):
     cache_dir = tmp_path / "tilelang_cache"
     cache_dir.mkdir()

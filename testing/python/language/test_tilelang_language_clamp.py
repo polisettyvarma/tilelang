@@ -218,7 +218,7 @@ def fp8_operand_vectorized_kernel(N, block_N, dtype, op, vec=4):
     return main
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("dtype", [T.float8_e4m3, T.float8_e5m2])
 @pytest.mark.parametrize("op", list(FP8_OPS))
 def test_fp8_min_max_clamp(dtype, op):

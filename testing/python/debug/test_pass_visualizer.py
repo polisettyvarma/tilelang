@@ -82,7 +82,7 @@ def _build_small_module():
 # ---------------------------------------------------------------------------
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_structure_tree_instrument_records_real_passes():
     """The instrument records top-level passes using their PassInfo names."""
     mod, target = _build_small_module()
@@ -155,7 +155,7 @@ def test_structure_tree_instrument_cleans_up_after_failure():
     assert instrument.incomplete_passes == []
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_inspect_structure_renders_tree(capsys):
     """inspect_structure prints the SBlock tree with tile ops expanded by field."""
     mod, _target = _build_small_module()
@@ -169,7 +169,7 @@ def test_inspect_structure_renders_tree(capsys):
     assert "a_region" in out
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_capture_structure_returns_lines():
     """capture_structure turns inspect_structure output into text lines."""
     mod, _target = _build_small_module()

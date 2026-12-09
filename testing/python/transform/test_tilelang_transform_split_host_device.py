@@ -98,7 +98,7 @@ def get_param_by_name(func: tvm.tirx.PrimFunc, name: str):
     return None
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_split_host_device_with_user_assume():
     """Test that user-defined assumes are correctly copied to device function
     with proper variable substitution.
@@ -151,7 +151,7 @@ def test_split_host_device_with_user_assume():
             )
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_split_host_device_with_buffer_shape_assume():
     """Test that buffer shape assumes (auto-generated) are correctly handled."""
     n = T.dynamic("n")
@@ -189,7 +189,7 @@ def test_split_host_device_with_buffer_shape_assume():
             assert var.same_as(param_m), "Assume 'm' should match parameter 'm'"
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_split_host_device_multiple_assumes():
     """Test with multiple user assumes on the same variable."""
     n = T.dynamic("n")
@@ -222,7 +222,7 @@ def test_split_host_device_multiple_assumes():
             assert var.same_as(param_n), "All assume variables should match parameter"
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_split_host_device_no_dangling_vars():
     """Verify that no dangling variable declarations (like n_1 = T.int32())
     appear in the device function due to incorrect variable handling.
@@ -276,7 +276,7 @@ def test_split_host_device_no_dangling_vars():
                 )
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_split_host_device_lifts_host_evaluable_device_assume():
     @T.prim_func
     def main(a: T.Tensor[(1,), T.int32], n: T.int32):
@@ -297,7 +297,7 @@ def test_split_host_device_lifts_host_evaluable_device_assume():
     assert not collect_runtime_check_conditions(device_func)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_split_host_device_keeps_device_local_assume_off_host():
     @T.prim_func
     def main(a: T.Tensor[(1,), T.int32]):
@@ -319,7 +319,7 @@ def test_split_host_device_keeps_device_local_assume_off_host():
     assert not collect_runtime_check_conditions(device_func)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_split_host_device_does_not_lift_conditional_device_assume():
     @T.prim_func
     def main(a: T.Tensor[(1,), T.int32], n: T.int32):

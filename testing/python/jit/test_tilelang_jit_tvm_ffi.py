@@ -498,7 +498,7 @@ def test_tvm_ffi_pdl():
     print("pdl test passed!")
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_tvm_ffi_dynamic_shape_output_before_input():
     """An output may precede the input that supplies its symbolic dimension.
 

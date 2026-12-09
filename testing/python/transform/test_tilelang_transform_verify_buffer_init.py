@@ -441,7 +441,7 @@ def test_reducer_kernel_does_not_raise(capfd):
     assert MESSAGE not in err
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_reducer_kernel_compiles(no_kernel_cache):
     """End-to-end: the check must not break reducer kernels."""
     tilelang.compile(_reducer_kernel())
@@ -461,7 +461,7 @@ def test_check_can_be_disabled_via_pass_config(capfd):
         assert MESSAGE not in _verify(_gemm_kernel("none"), capfd)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_pipeline_warns_by_default(capfd, no_kernel_cache):
     """The wired pipeline warns on an uninitialized accumulator."""
     tilelang.compile(_gemm_kernel("none"))
@@ -469,7 +469,7 @@ def test_pipeline_warns_by_default(capfd, no_kernel_cache):
     assert MESSAGE in capfd.readouterr().err
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_pipeline_silent_when_disabled_via_pass_config(capfd, no_kernel_cache):
     """The pass config suppresses the warning through the whole pipeline."""
     tilelang.compile(

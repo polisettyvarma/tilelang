@@ -45,7 +45,7 @@ def test_reused_output_indices(execution_backend):
         a.add_(1)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("execution_backend", ["cython", "nvrtc", "tvm_ffi"])
 @pytest.mark.parametrize("output_indices", [2, -3, [2], [-3], [-1, 2]])
 def test_invalid_output_indices(execution_backend, output_indices):

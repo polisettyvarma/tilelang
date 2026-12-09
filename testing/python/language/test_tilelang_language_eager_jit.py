@@ -45,7 +45,7 @@ def test_jit2_gemm():
     torch.testing.assert_close(C, C_ref, atol=1e-2, rtol=1e-2)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_jit2_gemm_ptr():
     @tilelang.jit
     def gemm_ptr(
@@ -287,7 +287,7 @@ def test_jit2_recognizes_launch_from_every_dialect():
     assert not _kernel_body_is_skipped_in_phase1(not_a_launch)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_jit2_phase1_does_not_execute_kernel_body():
     """Phase 1 infers the signature with symbolic T.const values, so the launch
     body must not run then: a gemm tile that depends on a const is only valid

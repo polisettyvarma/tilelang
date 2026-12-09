@@ -13,7 +13,7 @@ def test_kernel(
             A[0, 4:8] = b
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_let_vectorize_load():
     kernel_source = test_kernel.get_kernel_source()
     assert "float4 b" in kernel_source
@@ -30,7 +30,7 @@ def bind_kernel(A: T.Tensor((64,), T.float16), B: T.Tensor((64,), T.float16)):
                 B[k * 32 + i] = x
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_bind_kernel():
     kernel_source = bind_kernel.get_kernel_source()
     assert "float x" in kernel_source

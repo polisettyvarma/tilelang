@@ -475,7 +475,7 @@ def test_region_atomic_matching_extents_with_offsets_codegen(operation, region_a
     assert f"Atomic{operation.title()}(" in artifact.kernel_source
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("operation", ["add", "max", "min"])
 def test_region_atomic_matching_extents_with_offsets(operation):
     kernel = tilelang.compile(region_atomic_offset_program(operation))
@@ -519,7 +519,7 @@ def test_region_atomic_scalar_source_codegen(operation, source_form, source_inde
     assert f"Atomic{operation.title()}(" in artifact.kernel_source
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("operation", ["add", "max", "min"])
 @pytest.mark.parametrize("source_form", ["load", "region", "expression"])
 @pytest.mark.parametrize("source_index", [0, 1])
@@ -775,7 +775,7 @@ def test_atomic_memory_order():
     run_atomic_memory_order(4, 64, 64, 16, 16)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_atomic_addx2_half():
     run_atomic_addx2(32, 64, 8, 16, dtype=T.float16)
 
@@ -784,7 +784,7 @@ def test_atomic_addx2_float():
     run_atomic_addx2(32, 64, 8, 16, dtype=T.float32)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_atomic_add_mixed_dtype_fp16():
     run_atomic_add_mixed_dtype(8, T.float32, T.float16)
     run_atomic_addx2_mixed_dtype(32, 64, 8, 16, T.float32, T.float16)
@@ -797,7 +797,7 @@ def test_atomic_add_mixed_dtype_bf16():
     run_atomic_addx2_mixed_dtype(32, 64, 8, 16, T.float32, T.bfloat16)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_atomic_different_memory_orders():
     run_atomic_different_memory_orders(32, 32, 8, 8, dtype=T.float32)
     run_atomic_different_memory_orders(32, 32, 8, 8, dtype=T.float16)
@@ -809,7 +809,7 @@ def test_atomic_different_memory_orders():
 _ORDERED_MEMORY_ORDERS = [("acquire", 2), ("release", 3), ("acq_rel", 4)]
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("memory_order, memory_order_id", _ORDERED_MEMORY_ORDERS)
 def test_atomic_add_vectorized_preserves_memory_order(memory_order, memory_order_id):
     run_atomic_add_vectorized_memory_order(64, 32, memory_order, memory_order_id, dtype=T.float16)
@@ -1189,7 +1189,7 @@ def run_atomic_min_scalar_literal(dtype):
     torch.testing.assert_close(dst, torch.full((1,), 42.0, device=get_current_device(), dtype=getattr(torch, dtype)))
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_atomic_max_scalar_fp16():
     run_atomic_max_scalar_literal("float16")
 
@@ -1200,7 +1200,7 @@ def test_atomic_max_scalar_bf16():
     run_atomic_max_scalar_literal("bfloat16")
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_atomic_min_scalar_fp16():
     run_atomic_min_scalar_literal("float16")
 
@@ -1364,7 +1364,7 @@ def run_atomic_scalar_return_prev(op_name):
     assert dst.item() == expected, f"{op_name} should still update Dst"
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_atomic_scalar_return_prev():
     run_atomic_scalar_return_prev("atomic_max")
     run_atomic_scalar_return_prev("atomic_min")
@@ -1490,12 +1490,12 @@ def run_atomic_addx4_return_prev_16bit(dtype, torch_dtype):
     torch.testing.assert_close(dst, torch.tensor([11.0, 22.0, 33.0, 44.0], dtype=torch_dtype, device=get_current_device()))
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_atomic_addx4_return_prev_fp16():
     run_atomic_addx4_return_prev_16bit(T.float16, torch.float16)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_atomic_addx4_return_prev_bf16():
     run_atomic_addx4_return_prev_16bit(T.bfloat16, torch.bfloat16)
 
@@ -1750,7 +1750,7 @@ def _invariant_reference(which, a):
     return ref
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("which,dtype,max_width", _INVARIANT_CASES + [(2, T.float32, 1), (5, T.float32, 1)])
 def test_atomic_add_invariant_destination(which, dtype, max_width):
     kernel = atomic_add_invariant_program(which, dtype)
@@ -1762,7 +1762,7 @@ def test_atomic_add_invariant_destination(which, dtype, max_width):
     torch.testing.assert_close(b, _invariant_reference(which, a), atol=0, rtol=0)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("program", [atomic_add_invariant_shared_program, atomic_add_invariant_memory_order_program])
 def test_atomic_add_invariant_shared_and_memory_order(program):
     a = torch.arange(1, _INV_EXTENT + 1, dtype=torch.float16, device=get_current_device())

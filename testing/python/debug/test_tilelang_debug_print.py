@@ -25,7 +25,7 @@ def test_debug_print_buffer(dtype):
     debug_print_buffer(dtype=dtype)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_debug_print_buffer_cuda_fp8():
     debug_print_buffer(dtype=T.float8_e4m3fn)
     debug_print_buffer(dtype=T.float8_e5m2)

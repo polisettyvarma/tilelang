@@ -1914,7 +1914,7 @@ def test_unknown_role_body_rejected():
         _materialize(_smem_pipeline_kernel(schedule_edit=add_role_body))
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_num_warps_must_be_warpgroup_aligned():
     # Warps are managed in warpgroups of 4.
     with pytest.raises(AssertionError, match="multiple of 4"):
@@ -1926,12 +1926,12 @@ def test_num_warps_must_be_warpgroup_aligned():
         )
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_ws_scope_root_constant():
     assert T.WSScope.ROOT == "tl.ws_scope_root"
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_ws_sync_kind_enum_round_trip():
     sync = T.WSSync.consumer_release("p", stage=3)
     assert sync.kind.same_as(T.WSSyncKind.CONSUMER_RELEASE)
@@ -1939,7 +1939,7 @@ def test_ws_sync_kind_enum_round_trip():
     assert int(sync.stage) == 3
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_ws_role_requires_keyword_range():
     role = T.WSRole("R", warps_lo=4, warps_hi=8, max_nreg=224)
     assert int(role.warp_lo) == 4 and int(role.warp_hi) == 8

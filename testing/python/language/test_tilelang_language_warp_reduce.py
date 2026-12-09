@@ -62,7 +62,7 @@ def test_warp_reduce_min():
     torch.testing.assert_close(a, ref)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("reduce_op", ["max", "min"])
 @pytest.mark.parametrize(("dtype", "step"), [("float16", 2**-4), ("bfloat16", 2**-3), ("float64", 2**-40)])
 def test_warp_reduce_float_precision(reduce_op, dtype, step):

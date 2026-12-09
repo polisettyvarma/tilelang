@@ -165,7 +165,7 @@ def test_assert_tl_matmul():
     assert_tl_matmul_correctness(128, 256, 256, T.float16, T.float32, T.float32)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_assert_tl_matmul_int8():
     assert_tl_matmul_correctness(128, 256, 256, T.int8, T.int32, T.int32)
 

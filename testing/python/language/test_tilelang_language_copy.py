@@ -70,7 +70,7 @@ def run_tilelang_copy_cross_dtype(M=256, N=256, block_M=128, block_N=128, src_dt
     torch.testing.assert_close(b, a.to(getattr(torch, dst_dtype)), rtol=1e-2, atol=1e-2)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_tilelang_copy_cross_dtype():
     run_tilelang_copy_cross_dtype(src_dtype=T.float16, dst_dtype=T.bfloat16)
     run_tilelang_copy_cross_dtype(src_dtype=T.bfloat16, dst_dtype=T.float16)
@@ -142,17 +142,17 @@ def run_tilelang_copy_oob_safe_value(
     torch.testing.assert_close(b[M:, N:], ref_b[M:, N:], rtol=1e-2, atol=1e-2)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_tilelang_copy_oob_safe_value_uses_annotation():
     run_tilelang_copy_oob_safe_value(pad_value=-99)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_tilelang_copy_oob_safe_value_defaults_to_zero():
     run_tilelang_copy_oob_safe_value(pad_value=None)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_tilelang_copy_oob_safe_value_casts_to_destination_dtype():
     run_tilelang_copy_oob_safe_value(src_dtype=T.float32, dst_dtype=T.float16, pad_value=-99)
 
@@ -171,7 +171,7 @@ def tilelang_elementwise_copy_oob_safe_value(M, N, padded_M, padded_N, dtype=T.f
     return main
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_tilelang_elementwise_copy_oob_safe_value_non_regression():
     M, N = 70, 75
     padded_M, padded_N = 96, 96
@@ -213,7 +213,7 @@ def tilelang_copy_oob_safe_value_lexical_scope():
     return main
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_tilelang_copy_oob_safe_value_lexical_scope():
     M = N = 60
     BM = BN = 64
@@ -323,7 +323,7 @@ def run_tilelang_copy_bufferload_cross_dtype(num_tokens=128, index_dtype=T.int64
     torch.testing.assert_close(out, indices.to(torch.int32))
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_tilelang_copy_bufferload_cross_dtype():
     # int64 index into an int32 scratch -- the gather from #2689.
     run_tilelang_copy_bufferload_cross_dtype(num_tokens=128, index_dtype=T.int64)

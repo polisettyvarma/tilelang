@@ -30,7 +30,7 @@ def test_clamp_symmetric_codegen(arch, threads, dtype):
             assert "tl::clamp(" not in source
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16", "float32"])
 def test_clamp_symmetric_types(dtype):
     x = T.Var("x", dtype + "x4")

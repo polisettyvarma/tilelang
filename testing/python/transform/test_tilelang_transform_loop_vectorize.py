@@ -35,7 +35,7 @@ def _run_vectorize_loop(func, target=_SM90_TARGET):
         return tl.transform.VectorizeLoop()(mod)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_nested_vectorized_loop_uses_inner_min():
     tir = tvm.tirx
     a = tir.decl_buffer((16,), "int32", name="A")
@@ -169,7 +169,7 @@ def _plan_atomic_loop(
     return tvm.IRModule({"main": func})
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("pointer_form", ["access_ptr", "address_of", "tvm_access_ptr"])
 @pytest.mark.parametrize(
     "loop_min,index,width",
@@ -203,7 +203,7 @@ def test_vector_group_boundary_is_relative_to_min(access):
     assert _vectorized_extents(planned["main"]) == [2]
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("pointer_form", ["access_ptr", "address_of", "tvm_access_ptr"])
 @pytest.mark.parametrize(
     "index,width",
@@ -235,7 +235,7 @@ def test_atomic_destination_width_is_planned(index, width, pointer_form):
     assert not _undefined_local_vars(emitted["main"])
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("pointer_form", ["access_ptr", "address_of", "tvm_access_ptr"])
 @pytest.mark.parametrize(
     "dtype,scope,target,width",
@@ -261,7 +261,7 @@ def test_atomic_capability_limits_the_plan(dtype, scope, target, width, pointer_
     assert _atomic_op_names(emitted["main"]) == [op]
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("strides,elem_offset,width", [(None, 0, 4), ((4, 2), 0, 1), (None, 2, 2)])
 def test_atomic_plan_uses_physical_offset(strides, elem_offset, width):
     mod = _plan_atomic_loop(lambda i, _: [i // 2, i % 2], shape=(4, 2), strides=strides, elem_offset=elem_offset)

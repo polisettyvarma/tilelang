@@ -81,7 +81,7 @@ def _make_matmul_kernel(M, N, K):
     return kernel
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_autotune_with_per_config_pass_configs():
     """Test that per-config pass_configs are correctly applied during autotuning."""
     M, N, K = 128, 128, 128
@@ -106,7 +106,7 @@ def test_autotune_with_per_config_pass_configs():
     assert result.kernel is not None
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_autotune_mixed_pass_configs():
     """Test configs where some have pass_configs and others don't."""
     M, N, K = 128, 128, 128
@@ -130,7 +130,7 @@ def test_autotune_mixed_pass_configs():
     assert result.config is not None
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_autotune_pass_configs_merge_with_global():
     """Test that per-config pass_configs merge correctly over global pass_configs."""
     M, N, K = 128, 128, 128
@@ -158,7 +158,7 @@ def test_autotune_pass_configs_merge_with_global():
     assert result.config is not None
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_autotune_decorator_with_per_config_pass_configs():
     """Test @autotune + @tilelang.jit decorator pattern with per-config pass_configs."""
     M, N, K = 128, 128, 128
@@ -192,7 +192,7 @@ def test_autotune_decorator_with_per_config_pass_configs():
     assert kernel is not None
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_autotune_decorator_pass_configs_override_jit_global():
     """Test that per-config pass_configs in @autotune override @tilelang.jit's global pass_configs."""
     M, N, K = 128, 128, 128

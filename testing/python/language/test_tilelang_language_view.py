@@ -144,7 +144,7 @@ def annotated_layout_on_dtype_changing_view_test():
     return main
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_annotated_layout_on_dtype_changing_view_compile():
     program = annotated_layout_on_dtype_changing_view_test()
     kernel = tl.compile(program, out_idx=-1)

@@ -48,7 +48,7 @@ def test_vectorize_access():
     assert_vectorize_access(64, 64)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_vectorized_nonzero_min_uses_aligned_vector_width():
     @T.prim_func
     def before(
@@ -73,7 +73,7 @@ def test_vectorized_nonzero_min_uses_aligned_vector_width():
     tvm.ir.assert_structural_equal(transformed["before"].body, expected.body)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_vectorized_split_preserves_large_int64_extent():
     tir = tvm.tirx
     start, extent = 2, 1 << 32
@@ -111,7 +111,7 @@ def _guarded_cast_store(memory_guard):
     return main
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("memory_guard", [True, False])
 def test_guarded_cast_store_vector_width(memory_guard):
     mod = tvm.IRModule.from_expr(_guarded_cast_store(memory_guard))

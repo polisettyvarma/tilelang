@@ -9,7 +9,7 @@ import tilelang.language as T
 import tilelang.testing
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_large_parallel_layout_is_injective():
     stride = T.dynamic("stride")
 

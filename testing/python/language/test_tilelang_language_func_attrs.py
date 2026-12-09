@@ -54,7 +54,7 @@ def test_out_idx_via_attr_lazy(monkeypatch, tmp_path):
             rt_mod.get_function(f"{kernel.attrs['global_symbol']}_auto_output", query_imports=True)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_empty_dynamic_shape_is_allocated_by_tvm_ffi():
     """T.empty shape expressions should be evaluated by the packed ABI binder."""
 
@@ -75,7 +75,7 @@ def test_empty_dynamic_shape_is_allocated_by_tvm_ffi():
     torch.testing.assert_close(b, a.repeat(3)[:75] + 1.0)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_empty_dynamic_shape_from_scalar_uses_ffi_allocator_anchor():
     """Scalar-only kernels should still install Torch's FFI allocator."""
 
@@ -157,7 +157,7 @@ def test_empty_dynamic_subbyte_output_packs_symbolic_final_dimension():
     assert output.shape == (3, 11)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_multiple_empty_outputs_are_returned_from_tvm_ffi():
     """Multiple FFI-allocated outputs should preserve TileLang's list API."""
 

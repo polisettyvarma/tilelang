@@ -159,12 +159,12 @@ def run_vectorize_invariant_store_accumulate(kernel_factory):
     torch.testing.assert_close(b, torch.full_like(b, float(K)), rtol=0, atol=0)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_vectorize_global_invariant_store_accumulate():
     run_vectorize_invariant_store_accumulate(vectorize_global_invariant_store_accumulate)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_vectorize_local_invariant_store_accumulate():
     run_vectorize_invariant_store_accumulate(vectorize_local_invariant_store_accumulate)
 
@@ -180,7 +180,7 @@ def vectorize_test_all_dtypes(dtype, vec_num):
     return main
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize(
     "dtype",
     [
@@ -210,7 +210,7 @@ def vectorize_broadcast_int8(vec_num):
             a[i] = b
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("vec_num", [4, 32])
 def test_vectorize_broadcast_int8(vec_num):
     """Test broadcasting a non-constant int8 value to a vectorized store."""
@@ -230,7 +230,7 @@ def vectorize_broadcast_int4(dtype, vec_num):
     return kernel
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("dtype", ["int4", "uint4"])
 @pytest.mark.parametrize("vec_num", [4, 8, 16, 32])
 def test_vectorize_broadcast_int4(dtype, vec_num):
@@ -255,7 +255,7 @@ def fill_int4_buffer(dtype, fill_value):
     return func
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("dtype", ["int4", "uint4"])
 @pytest.mark.parametrize("fill_value", [0, 1, 7])
 def test_fill_int4_buffer(dtype, fill_value):

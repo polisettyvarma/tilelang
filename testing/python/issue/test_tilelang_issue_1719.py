@@ -4,7 +4,7 @@ import tilelang.testing
 import tilelang.language as T
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_issue_1719_layout_1():
     @tilelang.jit
     def _buggy_kernel():

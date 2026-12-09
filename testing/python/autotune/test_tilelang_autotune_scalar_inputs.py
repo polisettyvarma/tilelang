@@ -71,7 +71,7 @@ def vector_add_none_tunable(N: int = 4096, BLOCK_N: int = None, threads: int = N
     return kernel
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_autotune_none_tunable_does_not_segfault():
     # Calling with only the positional shape arg leaves BLOCK_N/threads at
     # their None defaults; tuning must bind a concrete config before any TIR is
