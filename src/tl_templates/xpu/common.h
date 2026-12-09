@@ -198,6 +198,30 @@ TL_BF16_VEC_CONVERT(16)
 #undef TL_BF16_VEC_CONVERT
 
 namespace tl {
+// T.cast(float32 -> tfloat32, round="rn"): round to nearest even at the 10
+// mantissa bits tf32 keeps, as PTX cvt.rn.tf32.f32 does. tfloat32 values
+// live in floats with the 13 low mantissa bits zero. kSat (cvt.rn.satfinite)
+// clamps infinities and overflowing values to the largest finite tf32.
+template <bool kSat> TL_DEVICE float cvt_f32_to_tf32_rn(float src) {
+  unsigned int bits = __builtin_bit_cast(unsigned int, src);
+  const unsigned int sign = bits & 0x80000000u;
+  const unsigned int magnitude = bits & 0x7fffffffu;
+  if (magnitude > 0x7f800000u) {
+    // NaN stays a (quiet) NaN.
+    return __builtin_bit_cast(float, (bits & 0xffffe000u) | 0x00400000u);
+  }
+  bits += 0x00000fffu + ((bits >> 13) & 1u);
+  bits &= 0xffffe000u;
+  if constexpr (kSat) {
+    if ((bits & 0x7fffffffu) == 0x7f800000u) {
+      bits = sign | 0x7f7fe000u;
+    }
+  }
+  return __builtin_bit_cast(float, bits);
+}
+} // namespace tl
+
+namespace tl {
 
 // One 16-byte unit of shared local memory. The template id gives each
 // allocation a distinct group_local_memory_for_overwrite instantiation, and so

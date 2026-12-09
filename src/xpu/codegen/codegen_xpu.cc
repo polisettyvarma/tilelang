@@ -1282,6 +1282,43 @@ void CodeGenTileLangXPU::VisitExpr_(const CastNode *op, std::ostream &os) {
         << "' for a cast from " << from << " to " << to
         << "; casts to fp8 and fp4 round to nearest even and saturate";
   }
+  // tfloat32 lives in a float, so a cast to it is a float copy unless it
+  // asks for rounding: round="rn" keeps tf32's 10 mantissa bits.
+  if (to.is_tfloat32() && op->annotations.count("round")) {
+    const std::string round =
+        Downcast<StringImm>(op->annotations.at("round"))->value;
+    TVM_FFI_CHECK(round == "rn" && from.is_float() && from.bits() == 32,
+                  ValueError)
+        << "XPU backend supports only round='rn' for a cast from float32 to "
+           "tfloat32, got round='"
+        << round << "' for a cast from " << from << " to " << to;
+    TVM_FFI_CHECK(!op->annotations.count("rbits"), ValueError)
+        << "rbits is only supported with stochastic rounding, not round='rn'";
+    bool sat = true;
+    if (auto it = op->annotations.find("sat"); it != op->annotations.end()) {
+      sat = Downcast<IntImm>((*it).second)->value != 0;
+    }
+    const std::string cvt =
+        std::string("tl::cvt_f32_to_tf32_rn<") + (sat ? "true" : "false") + ">";
+    if (to.lanes() == 1) {
+      os << cvt << "(" << PrintExpr(op->value) << ")";
+      return;
+    }
+    std::string src = SSAGetID(PrintExpr(op->value), from);
+    std::string ret = name_supply_->FreshName("_");
+    PrintIndent();
+    PrintType(to, stream);
+    stream << ' ' << ret << ";\n";
+    for (int i = 0; i < to.lanes(); ++i) {
+      std::ostringstream elem;
+      elem << cvt << "(";
+      PrintVecElemLoad(src, from, i, elem);
+      elem << ")";
+      PrintVecElemStore(ret, to, i, elem.str());
+    }
+    os << ret;
+    return;
+  }
   // int4 / uint4 values live in 8-bit registers; a cast wraps them to 4 bits.
   if (to.bits() == 4 && (to.is_int() || to.is_uint())) {
     const std::string sign = to.is_int() ? "true" : "false";

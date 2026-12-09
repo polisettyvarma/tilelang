@@ -633,13 +633,13 @@ def test_tf32_rn_cast_lowers(arch, sat, lanes):
     assert source.count(f"__tl_cvt_f32_to_tf32_rn<{str(sat).lower()}>") == lanes
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_ge(9, 0)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(9, 0)
 @pytest.mark.parametrize("sat", [False, True])
 def test_tf32_rn_cast(sat):
     import torch
+    from tilelang.utils.device import IS_CUDA, get_current_device
 
-    if sat and torch.cuda.get_device_capability()[0] < 10:
+    if sat and IS_CUDA and torch.cuda.get_device_capability()[0] < 10:
         pytest.skip("Saturating TF32 rn conversion requires SM100")
     # Ties with even/odd retained significands, signs, zeros and overflow.
     bits = [
@@ -679,11 +679,25 @@ def test_tf32_rn_cast(sat):
         0x7F7FE000,
         0xFF7FE000,
     ]
-    a = torch.tensor(bits, dtype=torch.uint32, device="cuda").view(torch.float32)
+    device = get_current_device()
+    a = torch.tensor(bits, dtype=torch.uint32, device=device).view(torch.float32)
     b = torch.empty_like(a)
-    kernel = tilelang.compile(_tf32_rn_kernel(len(bits), sat), target="cuda")
+    kernel = tilelang.compile(_tf32_rn_kernel(len(bits), sat), target="cuda" if IS_CUDA else "auto")
     kernel(a, b)
-    assert torch.equal(b.view(torch.uint32), torch.tensor(expected, dtype=torch.uint32, device="cuda"))
+    assert torch.equal(b.view(torch.uint32), torch.tensor(expected, dtype=torch.uint32, device=device))
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("round_mode", ["rz", "rp", "rm"])
+def test_tf32_cast_rejects_rounding_without_xpu_lowering(round_mode):
+    @T.prim_func
+    def main(A: T.Tensor((8,), T.float32), B: T.Tensor((8,), T.float32)):
+        with T.Kernel(1, threads=1):
+            for i in T.serial(8):
+                B[i] = T.cast(T.cast(A[i], T.tfloat32, round=round_mode), T.float32)
+
+    with pytest.raises(ValueError, match="supports only round='rn' for a cast from float32 to tfloat32"):
+        tilelang.compile(main, target="xpu")
 
 
 if __name__ == "__main__":
