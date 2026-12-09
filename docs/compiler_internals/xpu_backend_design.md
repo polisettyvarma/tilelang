@@ -1061,7 +1061,7 @@ Left for Phase 3: 2D block loads and prefetch (step 1 done, 9.4), shared-memory 
 
 ### 9.3 Profiling and autotuning (2026-12-05)
 
-`tilelang.utils.device` reports XPU (`IS_XPU`, `torch.xpu.Event`, synchronization), and its current device is `torch.device("xpu", i)`, so generated inputs land on the XPU. `Profiler.do_bench` accepts XPU devices with the `"event"` and `"wall"` backends; `"cupti"` and `"cudagraph"` stay CUDA-only and raise a clear error. The autotuner binds its compile and benchmark worker threads to the caller's XPU device, as it does for CUDA. Multi-GPU benchmarking stays CUDA-only and falls back to one device. The carver's architecture model for XPU came with Phase 3's tile tuning (9.4); upstream has since removed the carver (#5303).
+`tilelang.utils.device` reports XPU (`IS_XPU`, `torch.xpu.Event`, synchronization), and its current device is `torch.device("xpu", i)`, so generated inputs land on the XPU. `Profiler.do_bench` accepts XPU devices with the `"event"`, `"xpugraph"` and `"wall"` backends. `"xpugraph"` captures the repeated calls in one `torch.xpu.XPUGraph` and times its replays, as `"cudagraph"` does with a CUDA graph; TileLang XPU kernels launch on the current queue, so the graph records them, but a kernel with a `T.alloc_global` workspace cannot be captured. `"cupti"` and `"cudagraph"` stay CUDA-only and raise a clear error. The autotuner binds its compile and benchmark worker threads to the caller's XPU device, as it does for CUDA. Multi-GPU benchmarking stays CUDA-only and falls back to one device. The carver's architecture model for XPU came with Phase 3's tile tuning (9.4); upstream has since removed the carver (#5303).
 
 ---
 

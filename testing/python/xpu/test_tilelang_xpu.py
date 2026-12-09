@@ -2222,7 +2222,7 @@ def test_xpu_dpas_tile(dtype, tdtype):
 
 
 @tilelang.testing.requires_xpu
-@pytest.mark.parametrize("backend", ["event", "wall"])
+@pytest.mark.parametrize("backend", ["event", "xpugraph", "wall"])
 def test_xpu_profiler(backend):
     M = N = K = 256
     kernel = tilelang.compile(_gemm(M, N, K, 64, 64, 32, T.float16), target="xpu", out_idx=[2])
@@ -2234,9 +2234,23 @@ def test_xpu_profiler(backend):
 
 
 @tilelang.testing.requires_xpu
+def test_xpu_profiler_xpugraph_matches_event_timing():
+    # One graph replays n_repeat launches, so the per-call time excludes the
+    # launch overhead events include; it should not exceed event timing by
+    # much, nor be far below it for a kernel well above launch cost.
+    M = N = K = 2048
+    kernel = tilelang.compile(_gemm(M, N, K, 128, 128, 32, T.float16), target="xpu", out_idx=[2])
+    profiler = kernel.get_profiler()
+    device = torch.device("xpu", torch.xpu.current_device())
+    event = profiler.do_bench(backend="event", warmup=20, rep=100, device=device, return_mode="median")
+    graph = profiler.do_bench(backend="xpugraph", warmup=20, rep=100, device=device, return_mode="median")
+    assert 0.5 * event < graph < 1.5 * event, (event, graph)
+
+
+@tilelang.testing.requires_xpu
 def test_xpu_profiler_rejects_cuda_only_backends():
     kernel = tilelang.compile(_vadd(1024), target="xpu", out_idx=[2])
-    with pytest.raises(ValueError, match='use "event" or "wall" for XPU'):
+    with pytest.raises(ValueError, match='use "event", "xpugraph", or "wall" for XPU'):
         kernel.get_profiler().do_bench(backend="cudagraph", device=torch.device("xpu", 0))
 
 

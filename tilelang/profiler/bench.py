@@ -20,6 +20,7 @@ from .torch_bench import (
     bench_with_cuda_events as _bench_with_cuda_events,
     bench_with_cudagraph as _bench_with_cudagraph,
     bench_with_cupti as _bench_with_cupti,
+    bench_with_xpugraph as _bench_with_xpugraph,
     suppress_stdout_stderr as suppress_stdout_stderr,
 )
 from .wall import bench_with_wall
@@ -36,7 +37,7 @@ def do_bench(
     _n_warmup: int = 0,
     _n_repeat: int = 0,
     quantiles: list[float] | None = None,
-    backend: Literal["event", "cupti", "cudagraph", "wall", "msprof", "msprof_detail"] = "event",
+    backend: Literal["event", "cupti", "cudagraph", "xpugraph", "wall", "msprof", "msprof_detail"] = "event",
     return_mode: Literal["min", "max", "mean", "median"] = "mean",
     device: int | torch.device | None = None,
     cache_size: int = 256,
@@ -47,7 +48,7 @@ def do_bench(
     The existing GPU timing methods provide accurate kernel timing by:
     - Clearing L2 cache between runs for consistent measurements
     - Auto-calculating warmup and repeat counts based on kernel runtime
-    - Supporting multiple profiling backends (CUDA/MPS events, CUPTI, or CUDA graph replay)
+    - Supporting multiple profiling backends (CUDA/MPS events, CUPTI, or CUDA / XPU graph replay)
     - Offering flexible result aggregation (mean/median/min/max/quantiles)
 
     Wall timing measures host elapsed time without cache flushing. With no
@@ -62,7 +63,8 @@ def do_bench(
         _n_warmup: Manual override for warmup iterations (default: 0 = auto)
         _n_repeat: Manual override for benchmark iterations (default: 0 = auto)
         quantiles: Performance percentiles to compute (e.g., [0.5, 0.95])
-        backend: Timing method - "event", "cupti", "cudagraph", "wall", "msprof", or "msprof_detail" (default: "event")
+        backend: Timing method - "event", "cupti", "cudagraph", "xpugraph" (XPU graph replay), "wall", "msprof",
+            or "msprof_detail" (default: "event")
         return_mode: Result aggregation method - "mean", "median", "min", or "max"
         device: Optional device to benchmark on. CUDA/HIP events, streams,
             cache buffers, and synchronization are scoped to that device.
@@ -193,7 +195,7 @@ def _do_bench_impl(
     _n_warmup: int,
     _n_repeat: int,
     quantiles: list[float] | None,
-    backend: Literal["event", "cupti", "cudagraph", "msprof", "msprof_detail"],
+    backend: Literal["event", "cupti", "cudagraph", "xpugraph", "msprof", "msprof_detail"],
     return_mode: Literal["min", "max", "mean", "median"],
     device_idx: int | torch.device | None,
     cache_size: int,
@@ -206,7 +208,9 @@ def _do_bench_impl(
         if cache_device_type == "npu":
             raise ValueError(f'{backend} timing requires CUDA/HIP; use "event", "msprof", or "wall" for NPU')
         if cache_device_type == "xpu":
-            raise ValueError(f'{backend} timing requires CUDA/HIP; use "event" or "wall" for XPU')
+            raise ValueError(f'{backend} timing requires CUDA/HIP; use "event", "xpugraph", or "wall" for XPU')
+    if backend == "xpugraph" and torch.device(_cache_device(device_idx)).type != "xpu":
+        raise ValueError('xpugraph timing requires an XPU device; use "cudagraph" for CUDA/HIP')
 
     # Initial function call and synchronization
     fn()
@@ -263,6 +267,8 @@ def _do_bench_impl(
         return _bench_with_cupti(fn, cache, n_repeat)
     elif backend == "cudagraph":
         return _bench_with_cudagraph(fn, cache, n_repeat, quantiles, return_mode, device_idx)
+    elif backend == "xpugraph":
+        return _bench_with_xpugraph(fn, cache, n_repeat, quantiles, return_mode, device_idx)
     elif backend.startswith("msprof"):
         from .msprof import bench_with_msprof
 

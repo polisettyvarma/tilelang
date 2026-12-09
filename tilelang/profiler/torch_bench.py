@@ -180,12 +180,29 @@ def bench_with_cudagraph(
     Note: Cache flushing is done before graph replay, not within the graph,
     since CUDA graphs require fixed execution patterns.
     """
+    return _bench_with_graph(torch.cuda, torch.cuda.CUDAGraph, fn, cache, n_repeat, quantiles, return_mode, device_idx)
+
+
+def bench_with_xpugraph(
+    fn: Callable,
+    cache: torch.Tensor,
+    n_repeat: int,
+    quantiles: list[float] | None,
+    return_mode: str,
+    device_idx: torch.device | None,
+) -> float | list[float]:
+    """Benchmark by replaying an XPU graph (torch.xpu.XPUGraph), as
+    :func:`bench_with_cudagraph` does with a CUDA graph."""
+    return _bench_with_graph(torch.xpu, torch.xpu.XPUGraph, fn, cache, n_repeat, quantiles, return_mode, device_idx)
+
+
+def _bench_with_graph(device_module, graph_cls, fn, cache, n_repeat, quantiles, return_mode, device_idx):
     n_retries = 10
-    stream = torch.cuda.Stream(device=device_idx) if device_idx is not None else torch.cuda.Stream()
-    with torch.cuda.stream(stream):
-        # Construct a CUDA graph with `n_repeat` unrolled function calls to minimize host overhead.
-        g = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g):
+    stream = device_module.Stream(device=device_idx) if device_idx is not None else device_module.Stream()
+    with device_module.stream(stream):
+        # Construct a graph with `n_repeat` unrolled function calls to minimize host overhead.
+        g = graph_cls()
+        with device_module.graph(g):
             for _ in range(n_repeat):
                 fn()
 
@@ -193,8 +210,8 @@ def bench_with_cudagraph(
 
         # Measure time by replaying the graph multiple times.
         # Clear cache before each replay for consistent measurements.
-        start_events = [torch.cuda.Event(enable_timing=True) for _ in range(n_retries)]
-        end_events = [torch.cuda.Event(enable_timing=True) for _ in range(n_retries)]
+        start_events = [device_module.Event(enable_timing=True) for _ in range(n_retries)]
+        end_events = [device_module.Event(enable_timing=True) for _ in range(n_retries)]
         for i in range(n_retries):
             _flush_cache(cache)
             start_events[i].record()

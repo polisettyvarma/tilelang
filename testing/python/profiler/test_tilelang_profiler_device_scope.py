@@ -90,6 +90,12 @@ def accelerator(monkeypatch):
     return create
 
 
+def test_xpugraph_requires_an_xpu_device(accelerator):
+    state = accelerator("cuda")
+    with pytest.raises(ValueError, match="xpugraph timing requires an XPU device"):
+        bench.do_bench(state.function, device=0, backend="xpugraph", _n_warmup=1, _n_repeat=2, cache_size=2)
+
+
 @pytest.mark.parametrize("backend", ["event", "cupti", "cudagraph"])
 @pytest.mark.parametrize("device", [None, 0, 2, torch.device("cuda:2"), torch.device("cuda"), "cuda:2"])
 def test_cuda_scope_covers_shared_path_and_backend(monkeypatch, accelerator, backend, device):
