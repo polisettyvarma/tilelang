@@ -310,6 +310,97 @@ def test_tvm_ffi_dynamic_shape():
     )
 
 
+def run_tvm_ffi_dynamic_shape_with_out_idx(
+    M, N, K, trans_A, trans_B, in_dtype, out_dtype, dtypeAccum, block_M, block_N, block_K, num_stages=3, num_threads=128
+):
+    program = matmul(
+        M,
+        N,
+        K,
+        block_M,
+        block_N,
+        block_K,
+        trans_A,
+        trans_B,
+        in_dtype,
+        out_dtype,
+        dtypeAccum,
+        num_stages,
+        num_threads,
+    )
+
+    matmul_kernel = tilelang.compile(program, execution_backend="tvm_ffi", out_idx=-1)
+    if isinstance(M, T.Var):
+        M = 256
+    if isinstance(N, T.Var):
+        N = 256
+    if isinstance(K, T.Var):
+        K = 192
+
+    in_dtype = T.dtype(in_dtype).as_torch()
+    out_dtype = T.dtype(out_dtype).as_torch()
+
+    tensor_a = torch.randn(M, K, dtype=in_dtype).to(get_current_device())
+    tensor_b = torch.randn(K, N, dtype=in_dtype).to(get_current_device())
+
+    if trans_A:
+        tensor_a = tensor_a.T
+    if trans_B:
+        tensor_b = tensor_b.T
+
+    # The kernel allocates C, whose M extent comes from A's runtime shape.
+    tensor_c = matmul_kernel(tensor_a, tensor_b)
+
+    tensor_ref_c = torch.matmul(tensor_a.to(torch.float), tensor_b.to(torch.float)).to(out_dtype)
+    tilelang.testing.torch_assert_close(tensor_c, tensor_ref_c, atol=1e-2, rtol=1e-2, max_mismatched_ratio=0.05)
+
+
+def test_tvm_ffi_dynamic_shape_with_out_idx():
+    run_tvm_ffi_dynamic_shape_with_out_idx(T.dynamic("m"), 256, 192, False, False, T.float16, T.float16, T.float32, 128, 128, 32, 2)
+
+
+def matmul_scalar_offset(M, N, K, block_M, block_N, block_K, in_dtype, out_dtype, accum_dtype, offset_dtype, num_stages, threads):
+    """C = A @ B + offset, with offset a scalar kernel argument."""
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, K), in_dtype),
+        B: T.Tensor((K, N), in_dtype),
+        C: T.Tensor((M, N), out_dtype),
+        offset: offset_dtype,
+    ):
+        with T.Kernel(T.ceildiv(N, block_N), T.ceildiv(M, block_M), threads=threads) as (bx, by):
+            A_shared = T.alloc_shared((block_M, block_K), in_dtype)
+            B_shared = T.alloc_shared((block_K, block_N), in_dtype)
+            C_local = T.alloc_fragment((block_M, block_N), accum_dtype)
+            T.clear(C_local)
+            for k in T.Pipelined(T.ceildiv(K, block_K), num_stages=num_stages):
+                T.copy(A[by * block_M, k * block_K], A_shared)
+                T.copy(B[k * block_K, bx * block_N], B_shared)
+                T.gemm(A_shared, B_shared, C_local)
+            for i, j in T.Parallel(block_M, block_N):
+                C_local[i, j] = C_local[i, j] + offset
+            T.copy(C_local, C[by * block_M, bx * block_N])
+
+    return main
+
+
+@pytest.mark.parametrize(("offset_dtype", "offset"), [(T.int32, 1), (T.float32, 1.0)], ids=["int", "float"])
+def test_tvm_ffi_scalar_argument(offset_dtype, offset):
+    """Scalar kernel arguments next to a callee-allocated output."""
+    M = N = K = 256
+    program = matmul_scalar_offset(M, N, K, 128, 128, 32, T.float16, T.float16, T.float32, offset_dtype, 0, 128)
+    matmul_kernel = tilelang.compile(program, execution_backend="tvm_ffi", out_idx=2)
+
+    tensor_a = torch.randn(M, K, dtype=torch.float16).to(get_current_device())
+    tensor_b = torch.randn(K, N, dtype=torch.float16).to(get_current_device())
+
+    tensor_c = matmul_kernel(tensor_a, tensor_b, offset)
+
+    tensor_ref_c = torch.matmul(tensor_a, tensor_b) + offset
+    tilelang.testing.torch_assert_close(tensor_c, tensor_ref_c, rtol=1e-2, atol=1e-2)
+
+
 def check_hopper():
     if not torch.cuda.is_available():
         return False
