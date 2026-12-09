@@ -1,9 +1,28 @@
+import re
+
 import pytest
 import torch
 import tilelang.testing
 import tilelang.language as T
 from tilelang import tvm
 from tvm import tirx
+from tilelang.utils.device import get_current_device
+
+# The vectorized forms of the CUDA cast intrinsics in XPU (SYCL) source, as
+# regexes over the lane count.
+_XPU_VECTORIZED_CAST = {
+    "__float22half2_rn": r"__builtin_convertvector\(\*\(float{lanes}\*\)[^;]*, half{lanes}\)",
+    "__half22float2": r"__builtin_convertvector\(\*\(half{lanes}\*\)[^;]*, float{lanes}\)",
+    "__float22bfloat162_rn": r"tl::bf16_from_float\(\*\(float{lanes}\*\)",
+    "tl::__tl_cvt_bf16x2_to_f32x2": r"tl::float_from_bf16\(\*\(bfloat16x{lanes}\*\)",
+}
+
+
+def _uses_vectorized_cast(code, check_str, lanes):
+    if "__tl_item" in code:
+        assert check_str in _XPU_VECTORIZED_CAST, f"no XPU spelling for {check_str}"
+        return re.search(_XPU_VECTORIZED_CAST[check_str].format(lanes=lanes), code) is not None
+    return check_str in code
 
 
 @tilelang.jit
@@ -57,7 +76,9 @@ def run_vectorized_cast(src_dtype: T.dtype, dst_dtype: T.dtype, check_str: str, 
 
     code = kernel.get_kernel_source()
     code_parallel = kernel_parallel.get_kernel_source()
-    assert check_str in code and check_str in code_parallel, f"Cast {src_dtype} to {dst_dtype} with {lanes=} is not vectorized!"
+    assert _uses_vectorized_cast(code, check_str, lanes) and _uses_vectorized_cast(code_parallel, check_str, lanes), (
+        f"Cast {src_dtype} to {dst_dtype} with {lanes=} is not vectorized!"
+    )
 
     # Requires torch >= 2.8
     if src_dtype == T.float8_e8m0fnu or dst_dtype == T.float8_e8m0fnu:
@@ -66,12 +87,12 @@ def run_vectorized_cast(src_dtype: T.dtype, dst_dtype: T.dtype, check_str: str, 
     if src_dtype == T.float4_e2m1fn or dst_dtype == T.float4_e2m1fn:
         return
 
-    A_float = torch.randn(M, dtype=torch.float32, device="cuda")
+    A_float = torch.randn(M, dtype=torch.float32, device=get_current_device())
     A = A_float.to(src_dtype.as_torch())
 
     A = A_float.to(src_dtype.as_torch())
-    B = torch.zeros(M, dtype=dst_dtype.as_torch(), device="cuda")
-    C = torch.zeros(M, dtype=dst_dtype.as_torch(), device="cuda")
+    B = torch.zeros(M, dtype=dst_dtype.as_torch(), device=get_current_device())
+    C = torch.zeros(M, dtype=dst_dtype.as_torch(), device=get_current_device())
 
     kernel(A, B)
     kernel_parallel(A, C)
@@ -80,7 +101,7 @@ def run_vectorized_cast(src_dtype: T.dtype, dst_dtype: T.dtype, check_str: str, 
     torch.testing.assert_close(A.to(dst_dtype.as_torch()), C)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize(
     "src_dtype, dst_dtype, check_str, lanes",
     [
@@ -243,15 +264,15 @@ def test_fp4_fp8_exact(lanes, via_fp32):
     kernel = tilelang.compile(fp4_fp8_kernel(elements, lanes, via_fp32), pass_configs={"tirx.disable_vectorize": lanes == 1})
     # The vectorizer splits wider casts into four-lane chunks.
     assert fp4_to_fp8_helper(min(lanes, 4)) in kernel.get_kernel_source()
-    words = torch.arange(65536, dtype=torch.int32, device="cuda")[:, None]
-    packed = ((words >> torch.tensor([0, 8], device="cuda")) & 255).to(torch.uint8).flatten()
-    nibbles = ((words >> torch.tensor([0, 4, 8, 12], device="cuda")) & 15).flatten().long()
+    words = torch.arange(65536, dtype=torch.int32, device=get_current_device())[:, None]
+    packed = ((words >> torch.tensor([0, 8], device=get_current_device())) & 255).to(torch.uint8).flatten()
+    nibbles = ((words >> torch.tensor([0, 4, 8, 12], device=get_current_device())) & 15).flatten().long()
     values = torch.tensor(
         [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
-        device="cuda",
+        device=get_current_device(),
     )
     expected = values[nibbles].to(torch.float8_e4m3fn).view(torch.uint8)
-    output = torch.empty(elements, dtype=torch.float8_e4m3fn, device="cuda")
+    output = torch.empty(elements, dtype=torch.float8_e4m3fn, device=get_current_device())
     kernel(packed.view(torch.float4_e2m1fn_x2), output)
     assert torch.equal(output.view(torch.uint8), expected)
 
