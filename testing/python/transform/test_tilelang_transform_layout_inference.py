@@ -5,13 +5,38 @@ from tilelang.backend.target import determine_target
 import tilelang as tl
 import tilelang.language as T
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 import pytest
 import torch
 
 auto_target = tvm.target.Target(determine_target("auto"))
 
 
+# XPU (SYCL) source spells the thread index and fp8 vectors differently.
+_XPU_TO_CUDA_SPELLING = {
+    "__tl_item.get_local_id(2)": "threadIdx.x",
+    "fp8_e4x16": "fp8_e4_16_t",
+    "fp8_e4x8": "fp8_e4_8_t",
+}
+
+
+def _is_xpu_source(kernel_source: str) -> bool:
+    return "__tl_item" in kernel_source
+
+
+def _cuda_spelling(kernel_source: str) -> str:
+    """Kernel source with XPU spellings replaced by CUDA ones, so one set of
+    source checks covers both."""
+    if _is_xpu_source(kernel_source):
+        for xpu, cuda in _XPU_TO_CUDA_SPELLING.items():
+            kernel_source = kernel_source.replace(xpu, cuda)
+    return kernel_source
+
+
 def _assert_launch_bounds(kernel_source: str, threads: int) -> None:
+    if _is_xpu_source(kernel_source):
+        # XPU sets the work-group size at launch; the source does not carry it.
+        return
     # CUDA emits `__launch_bounds__(N, 1)` while HIP emits `__launch_bounds__(N)`.
     assert re.search(rf"__launch_bounds__\({threads}\b", kernel_source)
 
@@ -155,7 +180,7 @@ def test_static_ragged_copy_minimizes_full_thread_padding():
     with tvm.target.Target(auto_target):
         artifact = tl.lower(main, target=auto_target, enable_device_compile=False)
 
-    kernel_source = str(artifact.kernel_source)
+    kernel_source = _cuda_spelling(str(artifact.kernel_source))
     _assert_launch_bounds(kernel_source, 128)
     assert "for (int i = 0; i < 5; ++i)" in kernel_source
     assert "threadIdx.x) >> 1)) < 257" in kernel_source
@@ -178,7 +203,7 @@ def test_static_ragged_fp8_copy_minimizes_full_thread_padding():
     with tvm.target.Target(auto_target):
         artifact = tl.lower(main, target=auto_target, enable_device_compile=False)
 
-    kernel_source = str(artifact.kernel_source)
+    kernel_source = _cuda_spelling(str(artifact.kernel_source))
     _assert_launch_bounds(kernel_source, 128)
     assert "for (int i = 0; i < 3; ++i)" in kernel_source
     assert "fp8_e4_8_t" in kernel_source
@@ -200,7 +225,7 @@ def test_static_ragged_copy_allows_1024_elements_384_threads():
     with tvm.target.Target(auto_target):
         artifact = tl.lower(main, target=auto_target, enable_device_compile=False)
 
-    kernel_source = str(artifact.kernel_source)
+    kernel_source = _cuda_spelling(str(artifact.kernel_source))
     _assert_launch_bounds(kernel_source, 384)
     assert "for (int i = 0; i < 3; ++i)" in kernel_source
     assert "B[((i * 384) + ((int)threadIdx.x))]" in kernel_source
@@ -265,7 +290,7 @@ def test_column_broadcast_fragment_values(block_n):
     # Numerical regression for issue #2394: the column broadcast must match D*2.
     kernel = _column_broadcast_fragment_kernel(block_n)
 
-    d = torch.arange(block_n * 4, device="cuda", dtype=torch.float32)
+    d = torch.arange(block_n * 4, device=get_current_device(), dtype=torch.float32)
     out = kernel(d)
     expected = d.unsqueeze(0).expand(256, -1) * 2.0
 
@@ -348,8 +373,13 @@ def test_spill_pricing_no_false_positive_on_strided_fragment_layouts():
             tl.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
         },
     )
-    src = kern.get_kernel_source()
-    frag_loads = [line for line in src.splitlines() if ("a_frag" in line or "t_frag" in line) and "smem" in line]
+    source = kern.get_kernel_source()
+    src = _cuda_spelling(source)
+    if _is_xpu_source(source):
+        # XPU loads the shared vector into a temporary, then copies it into the fragment.
+        frag_loads = [line for line in src.splitlines() if re.search(r"float4 v\w* = \*\(float4\*\)\((a|t)_smem", line)]
+    else:
+        frag_loads = [line for line in src.splitlines() if ("a_frag" in line or "t_frag" in line) and "smem" in line]
     assert frag_loads, src
     for line in frag_loads:
         # Strided distribution: each thread holds float4 vectors 512 apart.
@@ -357,9 +387,9 @@ def test_spill_pricing_no_false_positive_on_strided_fragment_layouts():
         # Chunk-contiguous distribution (bank-conflicting) must not be chosen.
         assert "(((int)threadIdx.x) * 16)" not in line, (line, src)
 
-    a = torch.randn(n_chunk * d_blk, dtype=torch.float32, device="cuda")
-    bt = torch.randn(n_chunk * d_blk, dtype=torch.float32, device="cuda")
-    mk = torch.randint(0, 2, (n_chunk * d_blk,), dtype=torch.int8, device="cuda")
+    a = torch.randn(n_chunk * d_blk, dtype=torch.float32, device=get_current_device())
+    bt = torch.randn(n_chunk * d_blk, dtype=torch.float32, device=get_current_device())
+    mk = torch.randint(0, 2, (n_chunk * d_blk,), dtype=torch.int8, device=get_current_device())
     out = kern(a, bt, mk)
     t = torch.where(mk == 0, torch.zeros_like(bt), bt * 0.5)
     am = torch.where(mk == 0, torch.full_like(a, float("-inf")), a)
@@ -417,7 +447,7 @@ def test_reducer_update_nest_plans_vectorized_shape():
     # per element off a mod-threads distribution.
     assert "tl::__tl_cvt_bf16x2_to_f32x2" in src, src
 
-    a = torch.randn(4, 256, dtype=torch.bfloat16, device="cuda")
+    a = torch.randn(4, 256, dtype=torch.bfloat16, device=get_current_device())
     out = kern(a)
     torch.testing.assert_close(out, a.float().sum().reshape(1), rtol=1e-3, atol=1e-3)
 
