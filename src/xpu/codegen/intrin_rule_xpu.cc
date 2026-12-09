@@ -62,6 +62,77 @@ PrimExpr DispatchXPUFastMath(const PrimExpr &e) {
   return MakeExternCall(call, "tl::fast_" + std::string(op->name.substr(5)));
 }
 
+/*! \brief Lower tl.ieee_<op>(args..., mode), tl.fma and tl.fmul to
+ * tl::ieee_<op><tl::Round::mode>(args...) (tl_templates/xpu/common.h).
+ * float32 and float64 take every rounding mode, float16 and bfloat16 only
+ * round-to-nearest, as on CUDA.
+ */
+PrimExpr DispatchXPUIEEE(const PrimExpr &e) {
+  const CallNode *call = e.as<CallNode>();
+  TVM_FFI_ICHECK(call != nullptr);
+  const OpNode *op = call->op.as<OpNode>();
+  TVM_FFI_ICHECK(op != nullptr);
+  std::string name = std::string(op->name);
+  ffi::Array<PrimExpr> operands(call->args.begin(), call->args.end());
+  std::string mode = "rn";
+  if (name == "tl.fma") {
+    name = "ieee_fmaf";
+  } else if (name == "tl.fmul") {
+    name = "ieee_mul";
+  } else {
+    name = name.substr(3);
+    if (name != "ieee_frsqrt") {
+      const auto *imm = operands.back().as<StringImmNode>();
+      TVM_FFI_ICHECK(imm != nullptr)
+          << name << " takes a constant rounding mode";
+      mode = imm->value;
+      operands.pop_back();
+    }
+  }
+  const DataType t = call->dtype.element_of();
+  TVM_FFI_CHECK(t.is_float() || t.is_bfloat16(), ValueError)
+      << "T." << name << " needs floating-point operands, got " << call->dtype;
+  const bool narrow = t.is_float16() || t.is_bfloat16();
+  TVM_FFI_CHECK(mode == "rn" || !narrow, ValueError)
+      << "IEEE " << name << " with rounding mode '" << mode
+      << "' is not supported for float16/bfloat16. Only rounding mode 'rn' "
+         "is available for half precision.";
+  TVM_FFI_CHECK(!(name == "ieee_frsqrt" && t.bits() == 64), ValueError)
+      << "IEEE frsqrt is not supported for float64. Use ieee_fsqrt followed "
+         "by ieee_frcp as a workaround.";
+  ffi::Array<PrimExpr> args = {
+      StringImm("tl::" + name + "<tl::Round::" + mode + ">")};
+  for (const PrimExpr &operand : operands) {
+    args.push_back(operand);
+  }
+  return Call(call->dtype, builtin::call_pure_extern(), args,
+              call->annotations);
+}
+
+/*! \brief Lower tl.round_ties_away_from_zero(x) to tl::round_ties_away(x);
+ * integers are already integral. */
+PrimExpr DispatchXPURoundTiesAway(const PrimExpr &e) {
+  const CallNode *call = e.as<CallNode>();
+  TVM_FFI_ICHECK(call != nullptr && call->args.size() == 1U);
+  const DataType t = call->dtype;
+  if (t.is_int() || t.is_uint() || t.is_bool()) {
+    return call->args[0];
+  }
+  return MakeExternCall(call, "tl::round_ties_away");
+}
+
+/*! \brief Lower tl.pow_of_int(x, n) to tl::pow_of_int<n>(x). */
+PrimExpr DispatchXPUPowOfInt(const PrimExpr &e) {
+  const CallNode *call = e.as<CallNode>();
+  TVM_FFI_ICHECK(call != nullptr && call->args.size() == 2U);
+  const auto *n = call->args[1].as<IntImmNode>();
+  TVM_FFI_CHECK(n != nullptr, ValueError)
+      << "T.pow_of_int needs a constant integer exponent";
+  return Call(call->dtype, builtin::call_pure_extern(),
+              {StringImm("tl::pow_of_int<" + std::to_string(n->value) + ">"),
+               call->args[0]});
+}
+
 /*! \brief Lower tl.any_of / tl.all_of(ptr, n) to tl::Any / tl::All(ptr, n). */
 template <bool all> PrimExpr DispatchXPUAnyAll(const PrimExpr &e) {
   const CallNode *call = e.as<CallNode>();
@@ -262,6 +333,50 @@ TVM_REGISTER_OP("tl.__cos")
 
 TVM_REGISTER_OP("tl.__sin")
     .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUFastMath);
+
+TVM_REGISTER_OP("tl.fast_rcp")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", [](const PrimExpr &e) {
+      // As on CUDA, an approximate float32 reciprocal only.
+      TVM_FFI_CHECK(e.dtype().element_of() == DataType::Float(32), ValueError)
+          << "T.fast_rcp supports float32 only, not " << e.dtype();
+      return MakeExternCall(e.as<CallNode>(), "tl::fast_rcp");
+    });
+
+TVM_REGISTER_OP("tl.round_ties_away_from_zero")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPURoundTiesAway);
+
+TVM_REGISTER_OP("tl.pow_of_int")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUPowOfInt);
+
+TVM_REGISTER_OP("tl.fma").set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic",
+                                                    DispatchXPUIEEE);
+
+TVM_REGISTER_OP("tl.fmul").set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic",
+                                                     DispatchXPUIEEE);
+
+TVM_REGISTER_OP("tl.ieee_add")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUIEEE);
+
+TVM_REGISTER_OP("tl.ieee_sub")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUIEEE);
+
+TVM_REGISTER_OP("tl.ieee_mul")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUIEEE);
+
+TVM_REGISTER_OP("tl.ieee_fmaf")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUIEEE);
+
+TVM_REGISTER_OP("tl.ieee_frcp")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUIEEE);
+
+TVM_REGISTER_OP("tl.ieee_fsqrt")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUIEEE);
+
+TVM_REGISTER_OP("tl.ieee_frsqrt")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUIEEE);
+
+TVM_REGISTER_OP("tl.ieee_fdiv")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPUIEEE);
 
 } // namespace intrin
 } // namespace codegen

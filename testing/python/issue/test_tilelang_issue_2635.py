@@ -13,17 +13,15 @@ def _make_round_kernel(dtype):
     return main
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_ge(8, 0)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(8, 0)
 def test_round_ties_away_from_zero_compiles_for_bfloat16():
-    tilelang.compile(_make_round_kernel("bfloat16"), target="cuda")
+    tilelang.compile(_make_round_kernel("bfloat16"), target="auto")
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_ge(8, 9)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(8, 9)
 def test_round_ties_away_from_zero_compiles_for_float8():
     for dtype in ("float8_e4m3", "float8_e5m2"):
-        tilelang.compile(_make_round_kernel(dtype), target="cuda")
+        tilelang.compile(_make_round_kernel(dtype), target="auto")
 
 
 if __name__ == "__main__":

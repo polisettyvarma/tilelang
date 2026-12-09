@@ -3,6 +3,7 @@ import tilelang.language as T
 import torch
 import tilelang.testing
 import pytest
+from tilelang.utils.device import get_current_device
 
 ROUNDING_MODES = ["rn", "rz", "ru", "rd"]
 
@@ -47,7 +48,7 @@ def run_ieee_math_test(
     block_N=16,
     dtype=T.float32,
     run_execution=True,
-    target="cuda",
+    target="auto",
 ):
     """
     Test IEEE-compliant math operations with specified rounding modes.
@@ -134,12 +135,13 @@ def run_ieee_math_test(
 
     # Test numerical execution
     torch_dtype = dtype.as_torch()
-    a = torch.randn(M, N, device="cuda", dtype=torch_dtype)
+    device = get_current_device()
+    a = torch.randn(M, N, device=device, dtype=torch_dtype)
 
     if num_inputs >= 2:
-        b = torch.randn(M, N, device="cuda", dtype=torch_dtype)
+        b = torch.randn(M, N, device=device, dtype=torch_dtype)
     if num_inputs == 3:
-        c = torch.randn(M, N, device="cuda", dtype=torch_dtype)
+        c = torch.randn(M, N, device=device, dtype=torch_dtype)
 
     # Ensure positive values for functions that need them
     if mathop_name in ["ieee_frcp", "ieee_fsqrt"]:
@@ -183,7 +185,7 @@ def test_rounding_mode_validation():
 # ---------------------------------------------------------------------------
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("op_name,op_func", IEEE_OPS_WITH_RM)
 @pytest.mark.parametrize("dtype,mode", IEEE_DTYPE_MODES)
 def test_ieee_with_rounding_mode(op_name, op_func, dtype, mode):
@@ -195,7 +197,7 @@ def test_ieee_with_rounding_mode(op_name, op_func, dtype, mode):
 # ieee_frsqrt — only round-to-nearest (no rounding_mode parameter).
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("dtype", [T.float32, T.float16, T.bfloat16])
 def test_ieee_frsqrt(dtype):
     run_ieee_math_test("ieee_frsqrt", T.ieee_frsqrt, dtype=dtype)
@@ -206,14 +208,14 @@ def test_ieee_frsqrt(dtype):
 # ---------------------------------------------------------------------------
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_ieee_frsqrt_fp64_rejected():
     """fp64 has no rsqrt intrinsic — codegen must FATAL."""
     with pytest.raises(Exception, match="frsqrt is not supported for float64"):
         run_ieee_math_test("ieee_frsqrt", T.ieee_frsqrt, dtype=T.float64)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_ieee_half_non_rn_rejected():
     """fp16/bf16 only supports round-to-nearest-even."""
     with pytest.raises(Exception, match="Only rounding mode 'rn' is available for half precision"):

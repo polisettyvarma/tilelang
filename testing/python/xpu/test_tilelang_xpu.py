@@ -1073,6 +1073,286 @@ def test_xpu_stochastic_round(dtype):
     assert abs(values.mean() - x) < ulp * 0.01
 
 
+_IEEE_OPS = ("add", "sub", "mul", "fmaf", "fdiv", "frcp", "fsqrt", "frsqrt", "fma", "fmul")
+
+
+def _ieee_ops_kernel(M, dtype, mode, ops, abs_roots=True):
+    """Out[k] = op k of (A, B, C) with the rounding mode, for each op in ops.
+    Square roots take |A| unless abs_roots is False."""
+
+    def apply(op, x, y, z):
+        if op == "fma":
+            return T.fma(x, y, z)
+        if op == "fmul":
+            return T.fmul(x, y)
+        if op == "frsqrt":
+            return T.ieee_frsqrt(T.abs(x) if abs_roots else x)
+        if op == "fsqrt":
+            return T.ieee_fsqrt(T.abs(x) if abs_roots else x, mode)
+        if op == "frcp":
+            return T.ieee_frcp(x, mode)
+        if op == "fmaf":
+            return T.ieee_fmaf(x, y, z, mode)
+        return getattr(T, f"ieee_{op}")(x, y, mode)
+
+    @T.prim_func
+    def main(A: T.Tensor((M,), dtype), B: T.Tensor((M,), dtype), C: T.Tensor((M,), dtype), Out: T.Tensor((len(ops), M), dtype)):
+        with T.Kernel(T.ceildiv(M, 128), threads=128) as bx:
+            for i in T.Parallel(128):
+                for k, op in enumerate(ops):
+                    Out[k, bx * 128 + i] = apply(op, A[bx * 128 + i], B[bx * 128 + i], C[bx * 128 + i])
+
+    return main
+
+
+# Positive finite values of each type, ordered by their bit patterns.
+_IEEE_GRID = {
+    "float16": (np.float16, np.uint16, 0x7BFF),
+    "bfloat16": (np.float32, np.uint32, 0x7F7F),
+    "float32": (np.float32, np.uint32, 0x7F7FFFFF),
+    "float64": (np.float64, np.uint64, 0x7FEFFFFFFFFFFFFF),
+}
+
+
+def _ieee_value(bits, dtype):
+    t, u, _ = _IEEE_GRID[dtype]
+    if dtype == "bfloat16":
+        return float(np.array([bits << 16], np.uint32).view(np.float32)[0])
+    return float(np.array([bits], u).view(t)[0])
+
+
+def _ieee_bits(x, dtype):
+    t, u, top = _IEEE_GRID[dtype]
+    with np.errstate(over="ignore"):
+        b = int(np.array([x], t).view(u)[0])
+    return min(b >> 16 if dtype == "bfloat16" else b, top)
+
+
+def _ieee_round(cmp, approx, mode, dtype):
+    """Rounds the exact value v to dtype in the mode, from cmp(q) = sign(v - q)
+    and an estimate of v."""
+    from fractions import Fraction
+
+    s0 = cmp(Fraction(0))
+    if s0 == 0:
+        return 0.0
+    if s0 < 0:  # round -v with the directed modes mirrored
+        mirrored = {"ru": "rd", "rd": "ru"}.get(mode, mode)
+        return -_ieee_round(lambda q: -cmp(-q), -approx, mirrored, dtype)
+    top = _IEEE_GRID[dtype][2]
+    val = lambda b: Fraction(_ieee_value(b, dtype))  # noqa: E731
+    b = _ieee_bits(abs(approx), dtype)
+    while b > 0 and cmp(val(b)) < 0:
+        b -= 1
+    while b < top and cmp(val(b + 1)) >= 0:
+        b += 1
+    if cmp(val(b)) == 0:
+        return _ieee_value(b, dtype)
+    if b == top:  # v is above the largest finite value
+        overflow = mode == "ru" or (mode == "rn" and cmp(val(top) + (val(top) - val(top - 1)) / 2) >= 0)
+        return np.inf if overflow else _ieee_value(top, dtype)
+    if mode in ("rd", "rz"):
+        return _ieee_value(b, dtype)
+    if mode == "ru":
+        return _ieee_value(b + 1, dtype)
+    s = cmp((val(b) + val(b + 1)) / 2)
+    return _ieee_value(b + 1 if s > 0 or (s == 0 and b % 2) else b, dtype)
+
+
+def _ieee_reference(op, mode, dtype, a, b, c):
+    """The correctly rounded result of op on finite a, b, c, or None where it
+    is not a finite real number."""
+    from fractions import Fraction as F
+
+    sgn = lambda x: (x > 0) - (x < 0)  # noqa: E731
+    if op in ("fsqrt", "frsqrt"):
+        a = abs(a)
+    fa, fb, fc = F(a), F(b), F(c)
+    if (op == "fdiv" and b == 0) or (op == "frcp" and a == 0) or (op == "frsqrt" and a == 0):
+        return None
+    if op == "fsqrt":
+        if a == 0:
+            return 0.0
+        return _ieee_round(lambda q: 1 if q < 0 else sgn(fa - q * q), np.sqrt(a), mode, dtype)
+    if op == "frsqrt":
+        return _ieee_round(lambda q: 1 if q <= 0 else sgn(1 - q * q * fa), 1 / np.sqrt(a), "rn", dtype)
+    v = {"add": fa + fb, "sub": fa - fb, "mul": fa * fb, "fmul": fa * fb, "fmaf": fa * fb + fc, "fma": fa * fb + fc}.get(op)
+    if v is None:
+        v = fa / fb if op == "fdiv" else 1 / fa
+    try:
+        approx = float(v)
+    except OverflowError:
+        approx = sgn(v) * np.inf
+    return _ieee_round(lambda q: sgn(v - q), approx, "rn" if op in ("fma", "fmul") else mode, dtype)
+
+
+def _ieee_inputs(dtype, M, rng):
+    """Random finite inputs: random bit patterns, values close in magnitude
+    (cancellation), and values whose products and quotients are subnormal."""
+    t, u, top = _IEEE_GRID[dtype]
+    nbits = 16 if dtype == "bfloat16" else np.dtype(u).itemsize * 8
+    bits = rng.integers(0, top + 1, (3, M), dtype=np.uint64)
+    sign = rng.integers(0, 2, (3, M), dtype=np.uint64) << np.uint64(nbits - 1)
+    bits = (bits | sign).astype(u)
+    x = (bits.astype(np.uint32) << 16).view(np.float32) if dtype == "bfloat16" else bits.view(t)
+    x = x.astype(np.float64)
+    if dtype in ("float32", "float64"):
+        small = -140 if dtype == "float32" else -1060
+        q = M // 4
+        x[:, q : 2 * q] = rng.standard_normal((3, q)) * np.exp2(rng.integers(-24, 24, (3, q)))
+        x[1, q : 2 * q] = x[0, q : 2 * q] * (1 + rng.standard_normal(q) * 1e-6)
+        x[0, 2 * q : 3 * q] = rng.standard_normal(q) * np.exp2(rng.integers(small, small + 30, q))
+        x = x.astype(t).astype(np.float64)
+    return x
+
+
+def test_xpu_ieee_math_source():
+    """T.ieee_* take their rounding mode as a template argument of the tl
+    helpers; T.fma / T.fmul round to nearest; T.fast_rcp, T.round ties-away
+    and T.pow with an integer exponent lower to tl helpers; rounding modes and
+    dtypes without an implementation are rejected."""
+    src = _lower_source(_ieee_ops_kernel(256, "float32", "rz", _IEEE_OPS))
+    for name in ("add", "sub", "mul", "fmaf", "fdiv", "frcp", "fsqrt"):
+        assert f"tl::ieee_{name}<tl::Round::rz>(" in src, name
+    assert "tl::ieee_frsqrt<tl::Round::rn>(" in src
+    assert src.count("tl::ieee_fmaf<tl::Round::rn>(") == 1 and "tl::ieee_mul<tl::Round::rn>(" in src
+
+    @T.prim_func
+    def misc(A: T.Tensor((128,), "float32"), B: T.Tensor((3, 128), "float32")):
+        with T.Kernel(1, threads=128):
+            for i in T.Parallel(128):
+                B[0, i] = T.fast_rcp(A[i])
+                B[1, i] = T.round(A[i], "ties-away-from-zero")
+                B[2, i] = T.pow(A[i], 3)
+
+    src = _lower_source(misc)
+    assert "tl::fast_rcp(" in src and "tl::round_ties_away(" in src and "tl::pow_of_int<3>(" in src
+
+    for dtype in ("float16", "bfloat16"):
+        with pytest.raises(Exception, match="Only rounding mode 'rn' is available for half precision"):
+            _lower_source(_ieee_ops_kernel(256, dtype, "ru", ("add",)))
+    with pytest.raises(Exception, match="frsqrt is not supported for float64"):
+        _lower_source(_ieee_ops_kernel(256, "float64", "rn", ("frsqrt",)))
+    with pytest.raises(Exception, match="T.fast_rcp supports float32 only"):
+
+        @T.prim_func
+        def rcp64(A: T.Tensor((128,), "float64"), B: T.Tensor((128,), "float64")):
+            with T.Kernel(1, threads=128):
+                for i in T.Parallel(128):
+                    B[i] = T.fast_rcp(A[i])
+
+        _lower_source(rcp64)
+    with pytest.raises(Exception, match="T.ieee_add needs floating-point operands"):
+        _lower_source(_ieee_ops_kernel(256, "int32", "rn", ("add",)))
+
+
+_IEEE_CASES = [(d, m) for d in ("float32", "float64") for m in ("rn", "rz", "ru", "rd")] + [("float16", "rn"), ("bfloat16", "rn")]
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("dtype,mode", _IEEE_CASES)
+def test_xpu_ieee_math(dtype, mode):
+    """T.ieee_* give the correctly rounded result in each rounding mode,
+    including subnormal results, which BMG's float32 arithmetic flushes, and
+    T.fma / T.fmul round to nearest even."""
+    ops = tuple(op for op in _IEEE_OPS if not (op == "frsqrt" and dtype == "float64"))
+    M = 1024
+    x = _ieee_inputs(dtype, M, np.random.default_rng(_IEEE_CASES.index((dtype, mode))))
+    a, b, c = (torch.tensor(v, dtype=torch.float64).to(getattr(torch, dtype)).xpu() for v in x)
+    kernel = tilelang.compile(_ieee_ops_kernel(M, dtype, mode, ops), target="xpu", out_idx=[3])
+    out = kernel(a, b, c).double().cpu().numpy()
+    for k, op in enumerate(ops):
+        for i in range(M):
+            want = _ieee_reference(op, mode, dtype, *x[:, i])
+            if want is not None:
+                assert out[k, i] == want, (op, mode, dtype, *x[:, i].tolist(), out[k, i], want)
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_xpu_ieee_special_values(dtype):
+    """Infinities, NaN, signed zeros and overflow in each rounding mode: an
+    exact zero sum is -0 when rounding down, overflow goes to the largest
+    finite value when rounding toward it."""
+    big = float(np.finfo(dtype).max)
+    nan, inf = np.nan, np.inf
+    # (op, mode, a, b, c, expected)
+    cases = [
+        ("fdiv", "rn", 1.0, 0.0, 0.0, inf),
+        ("fdiv", "rz", -1.0, 0.0, 0.0, -inf),
+        ("fdiv", "rn", 0.0, 0.0, 0.0, nan),
+        ("fdiv", "ru", inf, 2.0, 0.0, inf),
+        ("frcp", "rn", -0.0, 0.0, 0.0, -inf),
+        ("frcp", "rd", inf, 0.0, 0.0, 0.0),
+        ("add", "rn", inf, -inf, 0.0, nan),
+        ("add", "rn", 1.0, -1.0, 0.0, 0.0),
+        ("add", "rd", 1.0, -1.0, 0.0, -0.0),
+        ("sub", "rd", 2.0, 2.0, 0.0, -0.0),
+        ("sub", "ru", -0.0, 0.0, 0.0, -0.0),
+        ("fmaf", "rd", 1.0, 1.0, -1.0, -0.0),
+        ("fmaf", "rz", 1.0, 1.0, -1.0, 0.0),
+        ("fmaf", "rn", nan, 1.0, 1.0, nan),
+        ("mul", "rn", big, 2.0, 0.0, inf),
+        ("mul", "ru", big, 2.0, 0.0, inf),
+        ("mul", "rz", big, 2.0, 0.0, big),
+        ("mul", "rd", big, 2.0, 0.0, big),
+        ("mul", "ru", -big, 2.0, 0.0, -big),
+        ("mul", "rd", -big, 2.0, 0.0, -inf),
+        ("add", "rz", big, big, 0.0, big),
+        ("fsqrt", "rn", -1.0, 0.0, 0.0, nan),
+        ("fsqrt", "rd", -0.0, 0.0, 0.0, -0.0),
+        ("fsqrt", "ru", inf, 0.0, 0.0, inf),
+    ]
+    if dtype == "float32":
+        cases += [("frsqrt", "rn", 0.0, 0.0, 0.0, inf), ("frsqrt", "rn", -1.0, 0.0, 0.0, nan), ("frsqrt", "rn", 4.0, 0.0, 0.0, 0.5)]
+    ops = tuple(dict.fromkeys(case[0] for case in cases))
+    for mode in ("rn", "rz", "ru", "rd"):
+        chosen = [case for case in cases if case[1] == mode]
+        x = np.array([case[2:5] for case in chosen], dtype).T.copy()
+        kernel = tilelang.compile(_ieee_ops_kernel(128, dtype, mode, ops, abs_roots=False), target="xpu", out_idx=[3])
+        a, b, c = (torch.from_numpy(np.resize(v, 128)).xpu() for v in x)
+        out = kernel(a, b, c).cpu().numpy()
+        for i, (op, _, *args, want) in enumerate(chosen):
+            got = out[ops.index(op), i]
+            ok = np.isnan(got) if np.isnan(want) else got == want and np.signbit(got) == np.signbit(want)
+            assert ok, (op, mode, *args, got, want)
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("dtype", ["float32", "bfloat16", "float64"])
+def test_xpu_round_ties_away_pow_fast_rcp(dtype):
+    """T.round ties-away rounds halves away from zero, T.pow with an integer
+    exponent multiplies as CUDA's pow_of_int does, and T.fast_rcp (float32
+    only, as on CUDA) is within a few ulps of 1 / x."""
+    M = 4096
+    fast = dtype == "float32"
+
+    @T.prim_func
+    def main(A: T.Tensor((M,), dtype), B: T.Tensor((3, M), dtype)):
+        with T.Kernel(T.ceildiv(M, 128), threads=128) as bx:
+            for i in T.Parallel(128):
+                B[0, bx * 128 + i] = T.round(A[bx * 128 + i], "ties-away-from-zero")
+                B[1, bx * 128 + i] = T.pow(A[bx * 128 + i], 3)
+                if fast:
+                    B[2, bx * 128 + i] = T.fast_rcp(A[bx * 128 + i])
+
+    rng = np.random.default_rng(1)
+    x = rng.standard_normal(M) * 100
+    x[: M // 4] = rng.integers(-200, 200, M // 4) + 0.5  # ties
+    x[M // 4 : M // 4 + 4] = [0.49999997, -2.5, 0.0, -0.0]
+    a = torch.tensor(x, dtype=getattr(torch, dtype))
+    kernel = tilelang.compile(main, target="xpu", out_idx=[1])
+    out = kernel(a.xpu()).cpu()
+    xa = a.double()
+    torch.testing.assert_close(out[0].double(), torch.sign(xa) * torch.floor(xa.abs() + 0.5), rtol=0, atol=0)
+    torch.testing.assert_close(out[1], a * a * a, rtol=0, atol=0)
+    if fast:
+        nonzero = xa != 0
+        rel = (out[2].double() * xa - 1).abs()[nonzero]
+        assert rel.max() <= 4 * torch.finfo(torch.float32).eps, rel.max()
+        assert torch.equal(out[2][~nonzero], 1 / a[~nonzero])  # +-inf
+
+
 def test_xpu_default_swizzle_for_large_gemms():
     """GEMMs without T.use_swizzle whose B (streamed by blockIdx.x) is over
     16 MB rasterize their work-groups in row panels of 4; smaller ones, fp8

@@ -23,6 +23,7 @@
 #include <sycl/group_barrier.hpp>
 
 #include <cstdint>
+#include <limits>
 #include <type_traits>
 
 #define TL_DEVICE __attribute__((always_inline)) inline
@@ -363,7 +364,561 @@ TL_UNARY_MATH(fast_tan, sycl::native::tan)
 TL_UNARY_MATH(fast_cos, sycl::native::cos)
 TL_UNARY_MATH(fast_sin, sycl::native::sin)
 #undef TL_UNARY_MATH
+
+// T.fast_rcp: approximate float32 reciprocal, as CUDA's rcp.approx.ftz.f32.
+TL_DEVICE float fast_rcp(float x) { return sycl::native::recip(x); }
 #undef TL_BINARY_MATH
+
+// T.round(x, "ties-away-from-zero"); half, bfloat16 and fp8 round through
+// float, exactly.
+template <typename T> TL_DEVICE T round_ties_away(T x) {
+  if constexpr (std::is_same_v<T, double>) {
+    return sycl::round(x);
+  } else {
+    return static_cast<T>(sycl::round(static_cast<float>(x)));
+  }
+}
+
+// T.pow_of_int(x, N): x multiplied by itself N times, as on CUDA.
+template <int N, typename T> TL_DEVICE T pow_of_int(T x) {
+  T result = x;
+  for (int i = 1; i < N; ++i) {
+    result *= x;
+  }
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// IEEE arithmetic with a rounding mode: T.ieee_add, ..., and T.fma / T.fmul,
+// which are ieee_fmaf / ieee_mul with round-to-nearest, as on CUDA (__fadd_rz,
+// __fmaf_rn, __hfma, ...). Each is correctly rounded and is never contracted
+// or reassociated with its neighbours.
+//
+// float32 computes the exact result in double: a sum or a fused
+// multiply-add as a rounded double plus its exact error (TwoSum), a product
+// exactly, and a quotient or square root by its exact remainder. Rounding to
+// nearest goes through double where that is exact (+, -, *, /, sqrt with 53
+// >= 2 * 24 + 2 bits) and uses the float FMA otherwise; the directed modes
+// then move the nearest float one ulp in the direction of the exact error.
+// float16 and bfloat16 (round-to-nearest only, as on CUDA) compute in float,
+// which is exact for the same reason; their FMA rounds the exact result to
+// float by round-to-odd first. float64 rounds to nearest with the double
+// operations.
+// ---------------------------------------------------------------------------
+enum class Round { rn, rz, ru, rd };
+
+namespace ieee_detail {
+
+// float -> double, keeping float subnormals: the kernels flush float
+// subnormals to zero, conversions included, but not double ones.
+TL_DEVICE double widen(float f) {
+  const uint bits = __builtin_bit_cast(uint, f);
+  if ((bits & 0x7f800000u) == 0u && (bits & 0x7fffffu) != 0u) {
+    const double m =
+        static_cast<double>(static_cast<int>(bits & 0x7fffffu)) * 0x1p-149;
+    return (bits >> 31) != 0u ? -m : m;
+  }
+  return static_cast<double>(f);
+}
+TL_DEVICE double widen(double d) { return d; }
+
+// The value r nearest to an exact value v (float or double), moved by mode
+// M. rem is v - r, or has its sign; NaN when v is infinite or NaN, so that r
+// is kept.
+template <Round M, typename T> TL_DEVICE T directed(T r, double rem) {
+#pragma clang fp reassociate(off) contract(off)
+  if constexpr (M == Round::rn) {
+    return r;
+  } else {
+    if (!(rem < 0.0 || rem > 0.0)) {
+      return r;
+    }
+    const T inf = static_cast<T>(__builtin_inff());
+    const T zero = static_cast<T>(0);
+    const bool above = rem > 0.0;
+    if constexpr (M == Round::ru) {
+      return above ? sycl::nextafter(r, inf) : r;
+    } else if constexpr (M == Round::rd) {
+      return above ? r : sycl::nextafter(r, -inf);
+    } else {
+      if (r == zero) {
+        return sycl::copysign(zero, static_cast<T>(rem));
+      }
+      return (r > zero) == above ? r : sycl::nextafter(r, zero);
+    }
+  }
+}
+
+// v = s + e exactly, for doubles s = a + b rounded.
+TL_DEVICE double two_sum_error(double a, double b, double s) {
+#pragma clang fp reassociate(off) contract(off)
+  const double bb = s - a;
+  return (a - (s - bb)) + (b - bb);
+}
+
+// x * y + z for floats, rounded by M; with kOdd, round-to-odd instead (the
+// last bit set when inexact), from which a narrower format rounds to
+// nearest correctly.
+template <Round M, bool kOdd = false>
+TL_DEVICE float fma32(float x, float y, float z) {
+#pragma clang fp reassociate(off) contract(off)
+  const double p = widen(x) * widen(y);
+  const double s = p + widen(z);
+  const double e = two_sum_error(p, widen(z), s);
+  const float r = sycl::fma(x, y, z);
+  const double rem = (s - widen(r)) + e;
+  // An exact zero sum of x * y and z of opposite signs is -0 when rounding
+  // down.
+  if constexpr (M == Round::rd && !kOdd) {
+    const bool product_negative = sycl::signbit(x) != sycl::signbit(y);
+    if (s == 0.0 && product_negative != static_cast<bool>(sycl::signbit(z))) {
+      return -0.0f;
+    }
+  }
+  if constexpr (kOdd) {
+    float t = directed<Round::rz>(r, rem);
+    if ((rem < 0.0 || rem > 0.0) && sycl::isfinite(t)) {
+      t = __builtin_bit_cast(float, __builtin_bit_cast(uint, t) | 1u);
+    }
+    return t;
+  } else {
+    return directed<M>(r, rem);
+  }
+}
+
+template <Round M> TL_DEVICE float add32(float x, float y) {
+#pragma clang fp reassociate(off) contract(off)
+  const double s = widen(x) + widen(y);
+  const float r = static_cast<float>(s);
+  const double e = two_sum_error(x, y, s);
+  // An exact zero sum of operands of opposite signs is -0 when rounding
+  // down, +0 otherwise.
+  if constexpr (M == Round::rd) {
+    if (s == 0.0 && sycl::signbit(x) != sycl::signbit(y)) {
+      return -0.0f;
+    }
+  }
+  return directed<M>(r, (s - widen(r)) + e);
+}
+
+template <Round M> TL_DEVICE float mul32(float x, float y) {
+#pragma clang fp reassociate(off) contract(off)
+  const double p = widen(x) * widen(y);
+  const float r = static_cast<float>(p);
+  return directed<M>(r, p - widen(r));
+}
+
+// The gap from r to its neighbour nb, signed, in double: r plus half of it
+// is their midpoint, or for an infinite nb the overflow threshold. The
+// whole gap is returned because half of a double subnormal's is not a
+// double. float subnormals are normal doubles, so nothing is flushed.
+template <typename T> TL_DEVICE double gap(T r, T nb) {
+#pragma clang fp reassociate(off) contract(off)
+  const double rd = widen(r);
+  if (sycl::isinf(nb)) {
+    return rd - widen(sycl::nextafter(r, static_cast<T>(0)));
+  }
+  return widen(nb) - rd;
+}
+
+template <typename T> TL_DEVICE bool odd(T r) {
+  if constexpr (std::is_same_v<T, float>) {
+    return __builtin_bit_cast(uint, r) & 1u;
+  } else {
+    return __builtin_bit_cast(uint64_t, r) & 1u;
+  }
+}
+
+// The exact value v rounded to nearest (ties to even) from a candidate r a
+// few codes away. side(q, g) is the exact sign of v - (q + g / 2), for g = 0
+// or the gap to a neighbour of q (a double).
+template <typename T, typename Side> TL_DEVICE T nearest(T r, Side side) {
+  const T inf = static_cast<T>(__builtin_inff());
+  if (sycl::isinf(r)) {
+    r = sycl::copysign(std::numeric_limits<T>::max(), r);
+  }
+  for (int i = 0; i < 4 && sycl::isfinite(r); ++i) {
+    const T up = sycl::nextafter(r, inf);
+    const int above_up = side(r, gap(r, up));
+    if (above_up > 0 || (above_up == 0 && odd(r))) {
+      r = up;
+      continue;
+    }
+    const T down = sycl::nextafter(r, -inf);
+    const int above_down = side(r, gap(r, down));
+    if (above_down < 0 || (above_down == 0 && odd(r))) {
+      r = down;
+      continue;
+    }
+    break;
+  }
+  return r;
+}
+
+TL_DEVICE int sign(double v) { return (v > 0.0) - (v < 0.0); }
+
+// float x / y and sqrt(x): v - q is tested in double, where (q + h) * y and
+// (q + h)^2 are exact; rounding any difference keeps its sign.
+template <Round M> TL_DEVICE float div32(float x, float y) {
+#pragma clang fp reassociate(off) contract(off)
+  const double xd = widen(x), yd = widen(y);
+  // A candidate from double, where float subnormals are not flushed.
+  const float q = static_cast<float>(xd / yd);
+  if (x == 0.0f || !sycl::isfinite(x) || y == 0.0f || !sycl::isfinite(y)) {
+    return q;
+  }
+  auto side = [&](float r, double g) {
+    const double m = widen(r) + g * 0.5;
+    return sign(xd - m * yd) * (y < 0.0f ? -1 : 1);
+  };
+  const float r = nearest(q, side);
+  if (sycl::isinf(r)) {
+    return directed<M>(r, r > 0.0f ? -1.0 : 1.0);
+  }
+  return directed<M>(r, side(r, 0.0));
+}
+
+template <Round M> TL_DEVICE float sqrt32(float x) {
+#pragma clang fp reassociate(off) contract(off)
+  const double xd = widen(x);
+  const float q = static_cast<float>(sycl::sqrt(xd));
+  if (!(x > 0.0f) || !sycl::isfinite(x)) {
+    return q;
+  }
+  auto side = [&](float r, double g) {
+    const double m = widen(r) + g * 0.5;
+    return sign(xd - m * m);
+  };
+  const float r = nearest(q, side);
+  return directed<M>(r, side(r, 0.0));
+}
+
+// float64 x / y and sqrt(x): the residuals x - q * y and x - q * q are exact
+// FMAs, and v - (q + g / 2) has the sign of x - q * y - g * y / 2 (over y's)
+// and of x - q * q - q * g, the last (g / 2)^2 being below the residual's
+// granularity. The residuals stay exact while the operands are well above
+// the subnormals; smaller ones are scaled by powers of two, which a normal
+// result undoes exactly.
+// x / y for a quotient below 2^-1021, whose doubles are the multiples of
+// 2^-1074: with x = x' * 2^ex and y = y' * 2^ey, x' and y' about 1, the
+// quotient is n * 2^-1074 for n = (x' * 2^k) / y', k = ex - ey + 1074, an
+// integer below 2^53 once rounded, which exact FMA residuals round.
+template <Round M> TL_DEVICE double div64_tiny(double x, double y) {
+#pragma clang fp reassociate(off) contract(off)
+  const bool negative = sycl::signbit(x) != sycl::signbit(y);
+  const int ex = sycl::ilogb(x), ey = sycl::ilogb(y);
+  const int k = ex - ey + 1074;
+  const double b = sycl::fabs(sycl::ldexp(y, -ey));
+  // Rounding away from zero: up for a positive quotient, down for a
+  // negative one.
+  constexpr bool rz = M == Round::rz;
+  const bool away =
+      (M == Round::ru && !negative) || (M == Round::rd && negative);
+  double n;
+  if (k < -60) {
+    // Below 2^-60 of the smallest subnormal: rounds to 0, or to it away from
+    // zero.
+    n = away ? 1.0 : 0.0;
+  } else {
+    const double a = sycl::fabs(sycl::ldexp(sycl::ldexp(x, -ex), k));
+    n = sycl::floor(a / b);
+    // Make a - n * b, exact as an FMA, lie in [0, b).
+    for (int i = 0; i < 4 && sycl::fma(-n, b, a) < 0.0; ++i) {
+      n -= 1.0;
+    }
+    for (int i = 0; i < 4 && sycl::fma(-(n + 1.0), b, a) >= 0.0; ++i) {
+      n += 1.0;
+    }
+    const double rem = sycl::fma(-n, b, a);
+    if (rem > 0.0) {
+      if constexpr (M == Round::rn) {
+        const double t = rem - 0.5 * b;
+        if (t > 0.0 || (t == 0.0 && sycl::fmod(n, 2.0) != 0.0)) {
+          n += 1.0;
+        }
+      } else if (!rz && away) {
+        n += 1.0;
+      }
+    }
+  }
+  const double r = sycl::ldexp(n, -1074);
+  return negative ? -r : r;
+}
+
+template <Round M> TL_DEVICE double div64(double x, double y) {
+#pragma clang fp reassociate(off) contract(off)
+  const double q = x / y;
+  if (x == 0.0 || !sycl::isfinite(x) || y == 0.0 || !sycl::isfinite(y)) {
+    return q;
+  }
+  // 2^-1021.5: quotients below it are taken on the subnormal grid.
+  if (sycl::fabs(q) < 0x1.6a09e667f3bcdp-1022) {
+    return div64_tiny<M>(x, y);
+  }
+  double scale = 1.0;
+  if (sycl::fabs(x) < 0x1p-900) {
+    x *= 0x1p200;
+    scale = 0x1p-200;
+  }
+  if (sycl::fabs(y) < 0x1p-900) {
+    y *= 0x1p200;
+    scale *= 0x1p200;
+  }
+  auto side = [&](double r, double g) {
+    return sign(sycl::fma(-r, y, x) - (g * y) * 0.5) * (y < 0.0 ? -1 : 1);
+  };
+  const double r = nearest(x / y, side);
+  const double d =
+      directed<M>(r, sycl::isinf(r) ? (r > 0.0 ? -1.0 : 1.0) : side(r, 0.0)) *
+      scale;
+  // Scaling is exact, so d is infinite only when the quotient overflows: an
+  // infinite r is directed after scaling, toward the largest finite value
+  // where the rounding mode asks for it.
+  return sycl::isinf(d) ? directed<M>(d, d > 0.0 ? -1.0 : 1.0) : d;
+}
+
+template <Round M> TL_DEVICE double sqrt64(double x) {
+#pragma clang fp reassociate(off) contract(off)
+  const double q = sycl::sqrt(x);
+  if (!(x > 0.0) || !sycl::isfinite(x)) {
+    return q;
+  }
+  // sqrt(x * 2^256) = sqrt(x) * 2^128, exactly.
+  const bool tiny = x < 0x1p-900;
+  const double xs = tiny ? x * 0x1p256 : x;
+  auto side = [&](double r, double g) {
+    const double t = sycl::fma(-r, r, xs) - r * g;
+    return g == 0.0 ? sign(t) : (t > 0.0 ? 1 : -1);
+  };
+  const double nearest_root = nearest(sycl::sqrt(xs), side);
+  const double r = directed<M>(nearest_root, side(nearest_root, 0.0));
+  return tiny ? r * 0x1p-128 : r;
+}
+
+// x + y and x * y for doubles: the sum's error is exact (TwoSum), and so is
+// the product's (an FMA); for a product in the subnormal range, its sign is
+// taken from operands scaled to about 1.
+// The sign of x * y - p, for p the double nearest x * y.
+TL_DEVICE double product_error_sign(double x, double y, double p) {
+#pragma clang fp reassociate(off) contract(off)
+  if (sycl::fabs(p) >= 0x1p-968 || x == 0.0 || y == 0.0) {
+    return sycl::fma(x, y, -p);
+  }
+  const int ex = sycl::ilogb(x), ey = sycl::ilogb(y);
+  return sycl::fma(sycl::ldexp(x, -ex), sycl::ldexp(y, -ey),
+                   -sycl::ldexp(p, -ex - ey));
+}
+
+template <Round M> TL_DEVICE double add64(double x, double y) {
+#pragma clang fp reassociate(off) contract(off)
+  const double s = x + y;
+  if constexpr (M == Round::rd) {
+    if (s == 0.0 && sycl::signbit(x) != sycl::signbit(y)) {
+      return -0.0;
+    }
+  }
+  if (!sycl::isfinite(s)) {
+    return directed<M>(s,
+                       sycl::isinf(s) && sycl::isfinite(x) && sycl::isfinite(y)
+                           ? (s > 0.0 ? -1.0 : 1.0)
+                           : 0.0);
+  }
+  return directed<M>(s, two_sum_error(x, y, s));
+}
+
+template <Round M> TL_DEVICE double mul64(double x, double y) {
+#pragma clang fp reassociate(off) contract(off)
+  const double p = x * y;
+  if (!sycl::isfinite(p)) {
+    return directed<M>(p,
+                       sycl::isinf(p) && sycl::isfinite(x) && sycl::isfinite(y)
+                           ? (p > 0.0 ? -1.0 : 1.0)
+                           : 0.0);
+  }
+  return directed<M>(p, product_error_sign(x, y, p));
+}
+
+// The exact sign of a + b + c + d: three passes of TwoSum over the terms
+// leave them non-overlapping, so the largest non-zero one has the sum's
+// sign.
+TL_DEVICE double sum_sign(double a, double b, double c, double d) {
+#pragma clang fp reassociate(off) contract(off)
+  double t[4] = {a, b, c, d};
+  for (int pass = 0; pass < 3; ++pass) {
+    for (int i = 1; i < 4; ++i) {
+      const double s = t[i] + t[i - 1];
+      t[i - 1] = two_sum_error(t[i], t[i - 1], s);
+      t[i] = s;
+    }
+  }
+  for (int i = 3; i >= 0; --i) {
+    if (t[i] != 0.0) {
+      return t[i];
+    }
+  }
+  return 0.0;
+}
+
+template <Round M> TL_DEVICE double fma64(double x, double y, double z) {
+#pragma clang fp reassociate(off) contract(off)
+  const double r = sycl::fma(x, y, z);
+  if constexpr (M == Round::rn) {
+    return r;
+  } else {
+    const double p = x * y;
+    if (!sycl::isfinite(r) || !sycl::isfinite(p)) {
+      return directed<M>(r, sycl::isinf(r) && sycl::isfinite(x) &&
+                                    sycl::isfinite(y) && sycl::isfinite(z)
+                                ? (r > 0.0 ? -1.0 : 1.0)
+                                : 0.0);
+    }
+    double rem;
+    if (sycl::fabs(p) >= 0x1p-968 || x == 0.0 || y == 0.0) {
+      // x * y = p + e exactly; v - r = p + e + z - r.
+      rem = sum_sign(p, sycl::fma(x, y, -p), z, -r);
+    } else {
+      // A product in the subnormal range: v - r = x * y + d, with d = z - r
+      // exact. Its sign is d's when x * y is below every non-zero d, and
+      // otherwise that of the sum scaled by 2^s, for x * y = x' * y' * 2^-s.
+      const double d = z - r;
+      const int ex = sycl::ilogb(x), ey = sycl::ilogb(y);
+      const int s = -ex - ey;
+      if (d == 0.0) {
+        rem = (sycl::signbit(x) != sycl::signbit(y)) ? -1.0 : 1.0;
+      } else if (s > 1080 || sycl::fabs(d) >= 0x1p-960) {
+        rem = d;
+      } else {
+        const double xs = sycl::ldexp(x, -ex), ys = sycl::ldexp(y, -ey);
+        const double ps = xs * ys;
+        rem = sum_sign(ps, sycl::fma(xs, ys, -ps), sycl::ldexp(d, s), 0.0);
+      }
+    }
+    if constexpr (M == Round::rd) {
+      if (r == 0.0 && rem == 0.0 &&
+          (sycl::signbit(x) != sycl::signbit(y)) !=
+              static_cast<bool>(sycl::signbit(z))) {
+        return -0.0;
+      }
+    }
+    return directed<M>(r, rem);
+  }
+}
+
+// The positive finite value one code above or below r.
+template <typename T> TL_DEVICE T step(T r, bool up) {
+  if constexpr (std::is_same_v<T, float>) {
+    return __builtin_bit_cast(float,
+                              __builtin_bit_cast(uint, r) + (up ? 1 : -1));
+  } else if constexpr (std::is_same_v<T, half_t>) {
+    return __builtin_bit_cast(
+        half_t,
+        static_cast<ushort>(__builtin_bit_cast(ushort, r) + (up ? 1 : -1)));
+  } else {
+    return bfloat16_t::from_bits(static_cast<uint16_t>(r.bits + (up ? 1 : -1)));
+  }
+}
+
+// 1 / sqrt(x) rounded to nearest in T: a candidate from double, corrected by
+// testing the exact sign of m * m * x - 1 at the midpoints m beside it.
+template <typename T> TL_DEVICE T rsqrt(float x) {
+#pragma clang fp reassociate(off) contract(off)
+  const double xd = widen(x);
+  T r = static_cast<T>(static_cast<float>(1.0 / sycl::sqrt(xd)));
+  if (!(x > 0.0f) || !sycl::isfinite(x)) {
+    return r;
+  }
+  for (int pass = 0; pass < 2; ++pass) {
+    const double rd = widen(static_cast<float>(r));
+    const T up = step(r, true);
+    const double mu = (rd + widen(static_cast<float>(up))) * 0.5;
+    if (sycl::fma(mu * mu, xd, -1.0) < 0.0) {
+      r = up;
+      continue;
+    }
+    const T down = step(r, false);
+    const double md = (rd + widen(static_cast<float>(down))) * 0.5;
+    if (sycl::fma(md * md, xd, -1.0) > 0.0) {
+      r = down;
+      continue;
+    }
+    break;
+  }
+  return r;
+}
+
+} // namespace ieee_detail
+
+template <Round M, typename T> TL_DEVICE T ieee_add(T x, T y) {
+#pragma clang fp reassociate(off) contract(off)
+  if constexpr (std::is_same_v<T, float>) {
+    return ieee_detail::add32<M>(x, y);
+  } else if constexpr (std::is_same_v<T, double>) {
+    return ieee_detail::add64<M>(x, y);
+  } else {
+    return static_cast<T>(
+        ieee_detail::add32<M>(static_cast<float>(x), static_cast<float>(y)));
+  }
+}
+
+template <Round M, typename T> TL_DEVICE T ieee_sub(T x, T y) {
+  return ieee_add<M>(x, -y);
+}
+
+template <Round M, typename T> TL_DEVICE T ieee_mul(T x, T y) {
+#pragma clang fp reassociate(off) contract(off)
+  if constexpr (std::is_same_v<T, float>) {
+    return ieee_detail::mul32<M>(x, y);
+  } else if constexpr (std::is_same_v<T, double>) {
+    return ieee_detail::mul64<M>(x, y);
+  } else {
+    return static_cast<T>(
+        ieee_detail::mul32<M>(static_cast<float>(x), static_cast<float>(y)));
+  }
+}
+
+template <Round M, typename T> TL_DEVICE T ieee_fmaf(T x, T y, T z) {
+#pragma clang fp reassociate(off) contract(off)
+  if constexpr (std::is_same_v<T, float>) {
+    return ieee_detail::fma32<M>(x, y, z);
+  } else if constexpr (std::is_same_v<T, double>) {
+    return ieee_detail::fma64<M>(x, y, z);
+  } else {
+    return static_cast<T>(ieee_detail::fma32<M, true>(
+        static_cast<float>(x), static_cast<float>(y), static_cast<float>(z)));
+  }
+}
+
+template <Round M, typename T> TL_DEVICE T ieee_fdiv(T x, T y) {
+#pragma clang fp reassociate(off) contract(off)
+  if constexpr (std::is_same_v<T, float>) {
+    return ieee_detail::div32<M>(x, y);
+  } else if constexpr (std::is_same_v<T, double>) {
+    return ieee_detail::div64<M>(x, y);
+  } else {
+    return static_cast<T>(
+        ieee_detail::div32<M>(static_cast<float>(x), static_cast<float>(y)));
+  }
+}
+
+template <Round M, typename T> TL_DEVICE T ieee_frcp(T x) {
+  return ieee_fdiv<M>(static_cast<T>(1.0f), x);
+}
+
+template <Round M, typename T> TL_DEVICE T ieee_fsqrt(T x) {
+#pragma clang fp reassociate(off) contract(off)
+  if constexpr (std::is_same_v<T, float>) {
+    return ieee_detail::sqrt32<M>(x);
+  } else if constexpr (std::is_same_v<T, double>) {
+    return ieee_detail::sqrt64<M>(x);
+  } else {
+    return static_cast<T>(ieee_detail::sqrt32<M>(static_cast<float>(x)));
+  }
+}
+
+template <Round M, typename T> TL_DEVICE T ieee_frsqrt(T x) {
+  static_assert(M == Round::rn && !std::is_same_v<T, double>);
+  return ieee_detail::rsqrt<T>(static_cast<float>(x));
+}
 
 template <typename T> TL_DEVICE T ldexp(T x, int e) {
   using C = typename math_compute_type<T>::type;

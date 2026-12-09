@@ -197,6 +197,13 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
   float16, 16 for bfloat16), a carry rounds away from zero, and overflow
   saturates. As on CUDA, lane pairs of a vectorized cast take the low and
   high halves of a shared `rbits` word, and `sat=False` is rejected.
+- **IEEE arithmetic.** `T.ieee_add`, `T.ieee_fmaf`, `T.ieee_fdiv` and the
+  other `T.ieee_*` operations give the correctly rounded result in the
+  requested mode, as on CUDA: `rn`, `rz`, `ru` and `rd` for float32 and
+  float64, `rn` for float16 and bfloat16, and no float64 `ieee_frsqrt`.
+  Subnormal results are kept, although BMG's float32 arithmetic flushes
+  them; the rounding is done in software. `T.fma` and `T.fmul` round to
+  nearest, and `T.fast_rcp` takes float32 only.
 - **Random numbers.** `T.rng_init`, `T.rng_rand` and `T.rng_rand_float`
   run curand's Philox4x32-10 generator (the default), so a kernel draws the
   same sequence as on CUDA: integers and uniform floats bit for bit,
