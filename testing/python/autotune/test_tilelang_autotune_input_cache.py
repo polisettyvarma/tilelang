@@ -4,6 +4,7 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+from tilelang.utils.device import IS_CUDA, IS_XPU
 from tilelang.autotuner import AutoTuner, set_autotune_inputs
 from tilelang.autotuner.tuner import _BenchmarkWorkerState
 
@@ -201,34 +202,36 @@ def test_autotune_refreshes_inputs_between_runs(change_supplier):
     torch.testing.assert_close(result.kernel(x), x + 1)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_autotune_refreshes_inputs_when_device_changes():
-    if torch.cuda.device_count() < 2:
-        pytest.skip("Requires at least two CUDA devices")
+    device_type = "xpu" if IS_XPU and not IS_CUDA else "cuda"
+    device_module = torch.get_device_module(device_type)
+    if device_module.device_count() < 2:
+        pytest.skip(f"Requires at least two {device_type.upper()} devices")
 
     supplied = []
 
     def supply(params):
-        inputs = [torch.ones(tuple(p.shape), dtype=p.torch_dtype(), device="cuda") for p in params]
+        inputs = [torch.ones(tuple(p.shape), dtype=p.torch_dtype(), device=device_type) for p in params]
         supplied.append(inputs)
         return inputs
 
     def reference(x):
-        assert x.device == torch.device("cuda", torch.cuda.current_device())
+        assert x.device == torch.device(device_type, device_module.current_device())
         return x + 1
 
     tuner = (
         AutoTuner(_add_one, configs=[{"threads": 64}, {"threads": 128}])
-        .set_compile_args(out_idx=[1], target="cuda")
+        .set_compile_args(out_idx=[1], target=device_type)
         .set_profile_args(supply_prog=supply, ref_prog=reference, cache_input_tensors=True)
     )
-    first_device = torch.cuda.current_device()
-    next_device = (first_device + 1) % torch.cuda.device_count()
+    first_device = device_module.current_device()
+    next_device = (first_device + 1) % device_module.device_count()
     for run_index, device in enumerate((first_device, next_device), start=1):
-        with torch.cuda.device(device):
+        with device_module.device(device):
             result = tuner.run(warmup=1, rep=1)
             assert len(supplied) == run_index * 2
-            assert all(inputs[0].device == torch.device("cuda", device) for inputs in supplied[-2:])
+            assert all(inputs[0].device == torch.device(device_type, device) for inputs in supplied[-2:])
             x = supplied[-1][0]
             torch.testing.assert_close(result.kernel(x), x + 1)
 

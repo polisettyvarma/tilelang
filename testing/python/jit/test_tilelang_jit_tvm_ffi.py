@@ -2,7 +2,7 @@ from tilelang import tvm as tvm
 import tilelang.language as T
 import tilelang.testing
 import tilelang
-from tilelang.utils.device import get_current_device
+from tilelang.utils.device import IS_CUDA, IS_XPU, get_current_device
 import torch
 import pytest
 
@@ -528,13 +528,15 @@ def test_tvm_ffi_dynamic_shape_output_before_input():
     tilelang.testing.torch_assert_close(out, a + 9, atol=0, rtol=0)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("callee_allocated_output", [False, True])
 def test_tvm_ffi_restores_current_device(callee_allocated_output):
     """Inputs on a non-current device run there, and the call restores the
     caller's current device (#3871)."""
-    if torch.cuda.device_count() < 2:
-        pytest.skip("requires two CUDA devices")
+    device_type = "xpu" if IS_XPU and not IS_CUDA else "cuda"
+    device_module = torch.get_device_module(device_type)
+    if device_module.device_count() < 2:
+        pytest.skip(f"requires two {device_type.upper()} devices")
     n = 1 << 16
 
     @T.prim_func
@@ -544,16 +546,17 @@ def test_tvm_ffi_restores_current_device(callee_allocated_output):
                 B[bx * 256 + i] = A[bx * 256 + i] + 1.0
 
     kernel = tilelang.compile(add_one, out_idx=[1] if callee_allocated_output else None, execution_backend="tvm_ffi")
-    for caller, device in ((0, "cuda:1"), (0, "cuda:0"), (1, "cuda:0"), (1, "cuda:1")):
+    for caller, index in ((0, 1), (0, 0), (1, 0), (1, 1)):
+        device = torch.device(device_type, index)
         a = torch.randn(n, device=device)
-        with torch.cuda.device(caller):
+        with device_module.device(caller):
             if callee_allocated_output:
                 b = kernel(a)
             else:
                 b = torch.empty_like(a)
                 kernel(a, b)
-            assert torch.cuda.current_device() == caller
-        torch.cuda.synchronize(device)
+            assert device_module.current_device() == caller
+        device_module.synchronize(device)
         assert b.device == a.device
         torch.testing.assert_close(b, a + 1.0, rtol=0, atol=0)
 
