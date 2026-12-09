@@ -111,8 +111,8 @@ def _validate_inputs(
         raise ValueError(f"logits must have rank 2, got shape {tuple(logits.shape)}")
     if logits.dtype != torch.float32:
         raise TypeError(f"logits must be torch.float32, got {logits.dtype}")
-    if not logits.is_cuda:
-        raise ValueError("all tensors must be on a CUDA or ROCm device")
+    if logits.device.type not in ("cuda", "xpu"):
+        raise ValueError("all tensors must be on a CUDA, ROCm or XPU device")
     if pool_size <= 1:
         raise ValueError(f"pool_size must be greater than one, got {pool_size}")
     if token_topk <= 0 or token_topk % pool_size != 0:

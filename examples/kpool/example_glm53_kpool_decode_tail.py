@@ -16,6 +16,7 @@ from examples.kpool.example_glm53_kpool_compress import (
     GLM53_HEAD_DIM,
     GLM53_POOL_SIZE,
     _HADAMARD128_SCALE,
+    WARP32_TARGET,
     _fast_log2_ceil,
     _fast_pow2,
     glm53_kpool_reference,
@@ -76,9 +77,10 @@ def glm53_kpool_seed_tail_kernel(
 
 
 @tilelang.jit(
+    target=WARP32_TARGET,
     pass_configs={
         tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
-    }
+    },
 )
 def glm53_kpool_decode_tail_kernel(
     next_n: int,
@@ -290,8 +292,8 @@ def _validate_seed_inputs(
         raise ValueError(f"cu_seqlens must have rank 1, got shape {tuple(cu_seqlens.shape)}")
     if cu_seqlens.dtype != torch.int32:
         raise TypeError(f"cu_seqlens must be torch.int32, got {cu_seqlens.dtype}")
-    if not key.is_cuda:
-        raise ValueError("all tensors must be on a CUDA or ROCm device")
+    if key.device.type not in ("cuda", "xpu"):
+        raise ValueError("all tensors must be on a CUDA, ROCm or XPU device")
     _require_device_tensors(
         {
             "key": key,
@@ -414,8 +416,8 @@ def _validate_decode_inputs(
         )
     if k_cache.shape[0] <= 0 or k_cache.shape[1] <= 0:
         raise ValueError(f"cache dimensions must be positive, got {tuple(k_cache.shape)}")
-    if not key.is_cuda:
-        raise ValueError("all tensors must be on a CUDA or ROCm device")
+    if key.device.type not in ("cuda", "xpu"):
+        raise ValueError("all tensors must be on a CUDA, ROCm or XPU device")
 
     _require_device_tensors(
         {

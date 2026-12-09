@@ -19,6 +19,11 @@ GLM53_HEAD_DIM = 128
 GLM53_POOL_SIZE = 4
 _HADAMARD128_SCALE = 1.0 / math.sqrt(GLM53_HEAD_DIM)
 
+# The Hadamard butterfly shuffles across 32 lanes. On Intel XPUs, whose
+# sub-groups are 16 lanes by default, compile it for 32-lane sub-groups.
+ON_XPU = not torch.cuda.is_available() and hasattr(torch, "xpu") and torch.xpu.is_available()
+WARP32_TARGET = {"kind": "xpu", "thread_warp_size": 32} if ON_XPU else None
+
 
 def _fast_log2_ceil(x):
     """Compute ceil(log2(x)) through the IEEE-754 float32 representation."""
@@ -34,9 +39,10 @@ def _fast_pow2(x):
 
 
 @tilelang.jit(
+    target=WARP32_TARGET,
     pass_configs={
         tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
-    }
+    },
 )
 def glm53_kpool_compress_kernel(
     pool_size: int = GLM53_POOL_SIZE,
@@ -212,8 +218,8 @@ def _validate_kpool_inputs(
         raise ValueError(f"cache dimensions must be positive, got {tuple(k_cache.shape)}")
 
     tensors = (slot_k, slot_score, ape, loc, k_cache, scale_cache)
-    if not slot_k.is_cuda:
-        raise ValueError("all tensors must be on a CUDA or ROCm device")
+    if slot_k.device.type not in ("cuda", "xpu"):
+        raise ValueError("all tensors must be on a CUDA, ROCm or XPU device")
     if any(t.device != slot_k.device for t in tensors):
         raise ValueError("all tensors must be on the same device")
     if any(not t.is_contiguous() for t in tensors):

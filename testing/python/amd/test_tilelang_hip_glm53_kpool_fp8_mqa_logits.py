@@ -2,6 +2,7 @@ import pytest
 import torch
 
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 from examples.kpool.example_glm53_kpool_compress import GLM53_HEAD_DIM
 from examples.kpool.example_glm53_kpool_fp8_mqa_logits import (
     GLM53_INDEX_HEADS,
@@ -13,7 +14,7 @@ from tilelang.language.fp8 import determine_torch_fp8_type
 
 def _make_inputs():
     torch.manual_seed(20260919)
-    device = torch.device("cuda")
+    device = get_current_device()
     fp8_dtype = determine_torch_fp8_type(device=device)
     num_rows, num_blocks, page_size = 3, 5, 8
     query = (
@@ -58,14 +59,14 @@ def _make_inputs():
     )
 
 
-@tilelang.testing.requires_rocm
+@tilelang.testing.requires_any(tilelang.testing.requires_rocm, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("block_n", [32, 64])
 def test_glm53_kpool_fp8_mqa_logits_paged_ragged_bounds(block_n):
     """Match gated pooled logits through reordered page tables and ragged bounds."""
     inputs = _make_inputs()
     expected = glm53_kpool_fp8_mqa_logits_reference(*inputs, max_num_pools=18)
     actual = glm53_kpool_fp8_mqa_logits(*inputs, max_num_pools=18, block_n=block_n)
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
 
     finite = torch.isfinite(expected)
     assert torch.equal(torch.isfinite(actual), finite)
@@ -73,13 +74,13 @@ def test_glm53_kpool_fp8_mqa_logits_paged_ragged_bounds(block_n):
     assert torch.isneginf(actual[~finite]).all()
 
 
-@tilelang.testing.requires_rocm
+@tilelang.testing.requires_any(tilelang.testing.requires_rocm, tilelang.testing.requires_xpu)
 def test_glm53_kpool_fp8_mqa_logits_infers_width_and_handles_empty_rows():
     """Infer output width from pool ends while preserving empty ranges."""
     inputs = _make_inputs()
     expected = glm53_kpool_fp8_mqa_logits_reference(*inputs)
     actual = glm53_kpool_fp8_mqa_logits(*inputs)
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
 
     assert actual.shape == (3, 17)
     finite = torch.isfinite(expected)
@@ -87,7 +88,7 @@ def test_glm53_kpool_fp8_mqa_logits_infers_width_and_handles_empty_rows():
     assert torch.isneginf(actual[2]).all()
 
 
-@tilelang.testing.requires_rocm
+@tilelang.testing.requires_any(tilelang.testing.requires_rocm, tilelang.testing.requires_xpu)
 def test_glm53_kpool_fp8_mqa_logits_rejects_unsafe_metadata():
     """Reject invalid ranges, page rows, and active physical cache blocks."""
     inputs = list(_make_inputs())

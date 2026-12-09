@@ -208,8 +208,8 @@ def _validate_inputs(
         pool_starts,
         pool_ends,
     )
-    if not query.is_cuda:
-        raise ValueError("all tensors must be on a CUDA or ROCm device")
+    if query.device.type not in ("cuda", "xpu"):
+        raise ValueError("all tensors must be on a CUDA, ROCm or XPU device")
     if any(tensor.device != query.device for tensor in tensors):
         raise ValueError("all tensors must be on the same device")
     if any(not tensor.is_contiguous() for tensor in tensors):

@@ -2,6 +2,7 @@ import pytest
 import torch
 
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 from examples.kpool.example_glm53_kpool_compress import GLM53_HEAD_DIM, GLM53_POOL_SIZE
 from examples.kpool.example_glm53_kpool_decode_tail import (
     glm53_kpool_decode_tail_reference,
@@ -28,7 +29,7 @@ def _assert_fp8_within_one_ulp(actual, expected):
 
 
 def _tail_slots(block, positions):
-    positions = torch.tensor(positions, dtype=torch.int32, device="cuda")
+    positions = torch.tensor(positions, dtype=torch.int32, device=get_current_device())
     return torch.where(
         positions >= 0,
         block * GLM53_POOL_SIZE + positions.remainder(GLM53_POOL_SIZE),
@@ -36,13 +37,13 @@ def _tail_slots(block, positions):
     )
 
 
-@tilelang.testing.requires_rocm
+@tilelang.testing.requires_any(tilelang.testing.requires_rocm, tilelang.testing.requires_xpu)
 def test_glm53_kpool_seed_tail_cache_multi_request():
     """Seed only each request's final rolling window from flattened prefill."""
     torch.manual_seed(20260919)
     request_lengths = (7, 3)
     num_tokens = sum(request_lengths)
-    key = torch.randn(num_tokens, GLM53_HEAD_DIM, dtype=torch.bfloat16, device="cuda")
+    key = torch.randn(num_tokens, GLM53_HEAD_DIM, dtype=torch.bfloat16, device=get_current_device())
     slot_score = torch.randn_like(key)
     tail_slot_mapping = torch.cat(
         (
@@ -50,12 +51,12 @@ def test_glm53_kpool_seed_tail_cache_multi_request():
             _tail_slots(0, range(request_lengths[1])),
         )
     )
-    cu_seqlens = torch.tensor([0, request_lengths[0], num_tokens], dtype=torch.int32, device="cuda")
+    cu_seqlens = torch.tensor([0, request_lengths[0], num_tokens], dtype=torch.int32, device=get_current_device())
     actual_tail = torch.full(
         (4, 2, GLM53_POOL_SIZE, GLM53_HEAD_DIM),
         -7.0,
         dtype=torch.bfloat16,
-        device="cuda",
+        device=get_current_device(),
     )
     expected_tail = actual_tail.clone()
 
@@ -73,7 +74,7 @@ def test_glm53_kpool_seed_tail_cache_multi_request():
         tail_slot_mapping,
         cu_seqlens,
     )
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
 
     assert torch.equal(actual_tail, expected_tail)
     # Request 0 has seven tokens, so only positions 3..6 form its final window.
@@ -84,7 +85,7 @@ def test_glm53_kpool_seed_tail_cache_multi_request():
     assert torch.all(actual_tail[0, 0, 3] == -7)
 
     shared_block_slots = torch.cat((_tail_slots(1, range(3)), _tail_slots(1, range(3))))
-    shared_boundaries = torch.tensor([0, 3, 6], dtype=torch.int32, device="cuda")
+    shared_boundaries = torch.tensor([0, 3, 6], dtype=torch.int32, device=get_current_device())
     with pytest.raises(ValueError, match="distinct tail blocks"):
         glm53_kpool_seed_tail_cache(
             actual_tail,
@@ -95,17 +96,17 @@ def test_glm53_kpool_seed_tail_cache_multi_request():
         )
 
 
-@tilelang.testing.requires_rocm
+@tilelang.testing.requires_any(tilelang.testing.requires_rocm, tilelang.testing.requires_xpu)
 def test_glm53_kpool_seed_tail_cache_rejects_nonzero_initial_phase():
     """Reject a prefill mapping that cannot represent request-local position zero."""
-    key = torch.randn(3, GLM53_HEAD_DIM, dtype=torch.bfloat16, device="cuda")
+    key = torch.randn(3, GLM53_HEAD_DIM, dtype=torch.bfloat16, device=get_current_device())
     slot_score = torch.randn_like(key)
     tail_slot_mapping = _tail_slots(0, range(5, 8))
-    cu_seqlens = torch.tensor([0, 3], dtype=torch.int32, device="cuda")
+    cu_seqlens = torch.tensor([0, 3], dtype=torch.int32, device=get_current_device())
     tail_cache = torch.zeros(
         (1, 2, GLM53_POOL_SIZE, GLM53_HEAD_DIM),
         dtype=torch.bfloat16,
-        device="cuda",
+        device=get_current_device(),
     )
 
     with pytest.raises(ValueError, match="phase zero"):
@@ -118,7 +119,7 @@ def test_glm53_kpool_seed_tail_cache_rejects_nonzero_initial_phase():
         )
 
 
-@tilelang.testing.requires_rocm
+@tilelang.testing.requires_any(tilelang.testing.requires_rocm, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("round_scale", [False, True])
 def test_glm53_kpool_decode_tail_speculative_order_and_pool_close(round_scale):
     """Process grouped speculative tokens in order and write completed pools."""
@@ -129,14 +130,14 @@ def test_glm53_kpool_decode_tail_speculative_order_and_pool_close(round_scale):
         next_n,
         GLM53_HEAD_DIM,
         dtype=torch.bfloat16,
-        device="cuda",
+        device=get_current_device(),
     )
     slot_score = torch.randn_like(key)
     ape = torch.randn(
         GLM53_POOL_SIZE,
         GLM53_HEAD_DIM,
         dtype=torch.float32,
-        device="cuda",
+        device=get_current_device(),
     )
     positions = torch.tensor(
         [
@@ -145,7 +146,7 @@ def test_glm53_kpool_decode_tail_speculative_order_and_pool_close(round_scale):
             [8, 9, 10, -1, -1],
         ],
         dtype=torch.int32,
-        device="cuda",
+        device=get_current_device(),
     )
     tail_slot_mapping = torch.stack(
         (
@@ -164,7 +165,7 @@ def test_glm53_kpool_decode_tail_speculative_order_and_pool_close(round_scale):
         GLM53_POOL_SIZE,
         GLM53_HEAD_DIM,
         dtype=torch.bfloat16,
-        device="cuda",
+        device=get_current_device(),
     )
     actual_tail = initial_tail.clone()
     expected_tail = initial_tail.clone()
@@ -173,9 +174,9 @@ def test_glm53_kpool_decode_tail_speculative_order_and_pool_close(round_scale):
         (3, 16, GLM53_HEAD_DIM),
         1.0,
         dtype=fp8_dtype,
-        device="cuda",
+        device=get_current_device(),
     )
-    actual_scale_cache = torch.full((3, 16), -7.0, dtype=torch.float32, device="cuda")
+    actual_scale_cache = torch.full((3, 16), -7.0, dtype=torch.float32, device=get_current_device())
     expected_k_cache = actual_k_cache.clone()
     expected_scale_cache = actual_scale_cache.clone()
 
@@ -203,7 +204,7 @@ def test_glm53_kpool_decode_tail_speculative_order_and_pool_close(round_scale):
         actual_scale_cache,
         round_scale=round_scale,
     )
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
 
     assert torch.equal(actual_tail, expected_tail)
     active_locs = cache_loc[cache_loc >= 0]
@@ -218,7 +219,7 @@ def test_glm53_kpool_decode_tail_speculative_order_and_pool_close(round_scale):
         atol=1e-6 if not round_scale else 0,
     )
 
-    untouched = torch.ones(actual_k_cache.shape[0] * actual_k_cache.shape[1], dtype=torch.bool, device="cuda")
+    untouched = torch.ones(actual_k_cache.shape[0] * actual_k_cache.shape[1], dtype=torch.bool, device=get_current_device())
     untouched[active_locs] = False
     assert torch.equal(
         actual_k_cache.view(-1, GLM53_HEAD_DIM)[untouched],
@@ -230,19 +231,19 @@ def test_glm53_kpool_decode_tail_speculative_order_and_pool_close(round_scale):
     )
 
 
-@tilelang.testing.requires_rocm
+@tilelang.testing.requires_any(tilelang.testing.requires_rocm, tilelang.testing.requires_xpu)
 def test_glm53_kpool_decode_tail_two_pool_closures_reuse_shared_memory():
     """Keep two pool writes correct when one request reuses shared memory."""
     torch.manual_seed(20260922)
-    positions = torch.arange(2, 8, dtype=torch.int32, device="cuda").unsqueeze(0)
+    positions = torch.arange(2, 8, dtype=torch.int32, device=get_current_device()).unsqueeze(0)
     next_n = positions.shape[1]
-    key = torch.randn(1, next_n, GLM53_HEAD_DIM, dtype=torch.bfloat16, device="cuda")
+    key = torch.randn(1, next_n, GLM53_HEAD_DIM, dtype=torch.bfloat16, device=get_current_device())
     slot_score = torch.randn_like(key)
     ape = torch.randn(
         GLM53_POOL_SIZE,
         GLM53_HEAD_DIM,
         dtype=torch.float32,
-        device="cuda",
+        device=get_current_device(),
     )
     tail_slot_mapping = _tail_slots(1, positions[0].tolist()).unsqueeze(0)
     cache_loc = torch.full_like(positions, -1)
@@ -255,13 +256,13 @@ def test_glm53_kpool_decode_tail_two_pool_closures_reuse_shared_memory():
         GLM53_POOL_SIZE,
         GLM53_HEAD_DIM,
         dtype=torch.bfloat16,
-        device="cuda",
+        device=get_current_device(),
     )
     actual_tail = initial_tail.clone()
     expected_tail = initial_tail.clone()
     fp8_dtype = determine_torch_fp8_type(device=key.device)
-    actual_k_cache = torch.zeros((1, 16, GLM53_HEAD_DIM), dtype=fp8_dtype, device="cuda")
-    actual_scale_cache = torch.zeros((1, 16), dtype=torch.float32, device="cuda")
+    actual_k_cache = torch.zeros((1, 16, GLM53_HEAD_DIM), dtype=fp8_dtype, device=get_current_device())
+    actual_scale_cache = torch.zeros((1, 16), dtype=torch.float32, device=get_current_device())
     expected_k_cache = actual_k_cache.clone()
     expected_scale_cache = actual_scale_cache.clone()
 
@@ -287,7 +288,7 @@ def test_glm53_kpool_decode_tail_two_pool_closures_reuse_shared_memory():
         actual_k_cache,
         actual_scale_cache,
     )
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
 
     assert torch.equal(actual_tail, expected_tail)
     active_locs = cache_loc[cache_loc >= 0]
@@ -303,34 +304,34 @@ def test_glm53_kpool_decode_tail_two_pool_closures_reuse_shared_memory():
     )
 
 
-@tilelang.testing.requires_rocm
+@tilelang.testing.requires_any(tilelang.testing.requires_rocm, tilelang.testing.requires_xpu)
 def test_glm53_kpool_decode_tail_rejects_unsafe_metadata():
     """Reject ordering, ownership, phase, and cache-write violations."""
     torch.manual_seed(20260921)
-    key = torch.randn(2, 3, GLM53_HEAD_DIM, dtype=torch.bfloat16, device="cuda")
+    key = torch.randn(2, 3, GLM53_HEAD_DIM, dtype=torch.bfloat16, device=get_current_device())
     slot_score = torch.randn_like(key)
     ape = torch.randn(
         GLM53_POOL_SIZE,
         GLM53_HEAD_DIM,
         dtype=torch.float32,
-        device="cuda",
+        device=get_current_device(),
     )
-    positions = torch.tensor([[13, 14, 15], [30, 31, -1]], dtype=torch.int32, device="cuda")
+    positions = torch.tensor([[13, 14, 15], [30, 31, -1]], dtype=torch.int32, device=get_current_device())
     tail_slot_mapping = torch.stack(
         (
             _tail_slots(0, positions[0].tolist()),
             _tail_slots(1, positions[1].tolist()),
         )
     )
-    cache_loc = torch.tensor([[-1, -1, 1], [-1, 2, -1]], dtype=torch.int32, device="cuda")
+    cache_loc = torch.tensor([[-1, -1, 1], [-1, 2, -1]], dtype=torch.int32, device=get_current_device())
     tail_cache = torch.zeros(
         (2, 2, GLM53_POOL_SIZE, GLM53_HEAD_DIM),
         dtype=torch.bfloat16,
-        device="cuda",
+        device=get_current_device(),
     )
     fp8_dtype = determine_torch_fp8_type(device=key.device)
-    k_cache = torch.zeros((1, 4, GLM53_HEAD_DIM), dtype=fp8_dtype, device="cuda")
-    scale_cache = torch.zeros((1, 4), dtype=torch.float32, device="cuda")
+    k_cache = torch.zeros((1, 4, GLM53_HEAD_DIM), dtype=fp8_dtype, device=get_current_device())
+    scale_cache = torch.zeros((1, 4), dtype=torch.float32, device=get_current_device())
 
     def launch(test_tail_slots=tail_slot_mapping, test_positions=positions, test_cache_loc=cache_loc):
         glm53_kpool_decode_update_and_maybe_write_cache(
