@@ -7,6 +7,7 @@ import tilelang.testing
 from tilelang import tvm as tvm
 import tilelang as tl
 from tilelang.backend.target import determine_target
+from tilelang.utils.device import get_current_device
 
 
 @tilelang.jit
@@ -35,18 +36,19 @@ def qwq(dtype=torch.float8_e4m3fn):
     return main
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.float8_e5m2, torch.float8_e8m0fnu, torch.float16])
 def test_hoist_broadcast(dtype):
     kernel = qwq(dtype)
     print(kernel.get_kernel_source())
-    matches = re.findall(r"(\w+) broadcast_var(_[0-9]+)? = \1", kernel.get_kernel_source())
+    # XPU (SYCL) source casts the constant as ((half_t)...) for float16.
+    matches = re.findall(r"(\w+) broadcast_var(_[0-9]+)? = (?:\(\()?\1", kernel.get_kernel_source())
     assert len(matches) == 4
-    a = torch.empty((32,), device="cuda", dtype=dtype)
-    b = torch.empty((16,), device="cuda", dtype=dtype)
-    c = torch.empty((8,), device="cuda", dtype=dtype)
-    d = torch.empty((4,), device="cuda", dtype=dtype)
-    e = torch.empty((2,), device="cuda", dtype=dtype)
+    a = torch.empty((32,), device=get_current_device(), dtype=dtype)
+    b = torch.empty((16,), device=get_current_device(), dtype=dtype)
+    c = torch.empty((8,), device=get_current_device(), dtype=dtype)
+    d = torch.empty((4,), device=get_current_device(), dtype=dtype)
+    e = torch.empty((2,), device=get_current_device(), dtype=dtype)
     kernel(a, b, c, d, e)
 
 

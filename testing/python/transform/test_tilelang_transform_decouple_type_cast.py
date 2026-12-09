@@ -521,7 +521,7 @@ def test_cast_buffers_wrapped_in_lexical_alloc_scope():
 # =============================================================================
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_codegen_local_to_memory():
     """Test CUDA codegen for local → memory with vectorized copy."""
 
@@ -539,8 +539,9 @@ def test_codegen_local_to_memory():
 
     # Should have local cast buffer
     assert "b_local_cast" in source, "Expected local cast buffer in generated code"
-    # Should have vectorized copy (fp4_e2_16_t is 16 fp4 elements = 64 bits)
-    assert "fp4_e2_16_t" in source, "Expected vectorized fp4 copy in generated code"
+    # Should have vectorized copy (16 fp4 elements = 64 bits): fp4_e2_16_t on
+    # CUDA, fp4_e2x16 on XPU (SYCL)
+    assert "fp4_e2_16_t" in source or "fp4_e2x16" in source, "Expected vectorized fp4 copy in generated code"
 
 
 @tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
@@ -563,7 +564,7 @@ def test_codegen_memory_to_local():
     assert "b_local_cast" in source, "Expected local cast buffer in generated code"
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_codegen_fp8_local_to_memory():
     """Test CUDA codegen for fp8 local → memory."""
 
@@ -581,8 +582,9 @@ def test_codegen_fp8_local_to_memory():
 
     # Should have local cast buffer
     assert "b_local_cast" in source, "Expected local cast buffer in generated code"
-    # Should have fp8 conversion (uses __nv_cvt for fp8)
-    assert "fp8" in source and "cvt" in source, "Expected fp8 conversion"
+    # Should have fp8 conversion (uses __nv_cvt for fp8 on CUDA; XPU (SYCL)
+    # converts each lane into an fp8_e4x4 vector)
+    assert "fp8" in source and ("cvt" in source or "fp8_e4x4{" in source), "Expected fp8 conversion"
 
 
 @tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
