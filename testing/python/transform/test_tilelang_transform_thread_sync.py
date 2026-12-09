@@ -2057,29 +2057,36 @@ def _masked_extern_write_kernel(use_access_ptr):
     return kern
 
 
-def _barrier_follows_extern(use_access_ptr):
+# Each target with the source spelling of its block-wide barrier.
+_EXTERN_FENCE_TARGETS = [
+    pytest.param("cuda", "__syncthreads", marks=tilelang.testing.requires_cuda.marks(), id="cuda"),
+    pytest.param("xpu", "__tl_item.barrier(", marks=tilelang.testing.requires_xpu.marks(), id="xpu"),
+]
+
+
+def _barrier_follows_extern(use_access_ptr, target, barrier):
     import tilelang
 
-    with tvm.target.Target("cuda"):
-        source = tilelang.lower(_masked_extern_write_kernel(use_access_ptr), target="cuda").kernel_source
+    with tvm.target.Target(target):
+        source = tilelang.lower(_masked_extern_write_kernel(use_access_ptr), target=target).kernel_source
     assert "memset" in source, source
-    return "__syncthreads" in source.split("memset", 1)[1]
+    return barrier in source.split("memset", 1)[1]
 
 
-@tilelang.testing.requires_cuda
-def test_address_of_extern_write_is_fenced_before_block_reads():
+@pytest.mark.parametrize("target, barrier", _EXTERN_FENCE_TARGETS)
+def test_address_of_extern_write_is_fenced_before_block_reads(target, barrier):
     """`address_of` says nothing about how its consumer uses the pointer, so the
     access has to be treated as a write. Classified as a read, the extern write
     never conflicted with the block-wide reads that follow and no barrier was
     planned between them."""
-    assert _barrier_follows_extern(use_access_ptr=False), "no barrier after the extern write"
+    assert _barrier_follows_extern(False, target, barrier), "no barrier after the extern write"
 
 
-@tilelang.testing.requires_cuda
-def test_access_ptr_write_is_fenced_before_block_reads():
+@pytest.mark.parametrize("target, barrier", _EXTERN_FENCE_TARGETS)
+def test_access_ptr_write_is_fenced_before_block_reads(target, barrier):
     """Control: the same kernel using `access_ptr(..., "w")`, which names the
     access type, already got its barrier."""
-    assert _barrier_follows_extern(use_access_ptr=True), "no barrier after the extern write"
+    assert _barrier_follows_extern(True, target, barrier), "no barrier after the extern write"
 
 
 def test_full_sync_after_possibly_empty_thread_loop():
