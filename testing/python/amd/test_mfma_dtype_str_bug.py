@@ -26,6 +26,7 @@ To run:
 import pytest
 import torch
 import tilelang
+import tilelang.testing
 import tilelang.language as T
 
 
@@ -106,6 +107,33 @@ def test_mfma_correctness(in_dtype, out_dtype, torch_in, torch_out):
 
     mod(A, B, C)
     torch.cuda.synchronize()
+
+    ref = (A.float() @ B.float()).to(torch_out)
+    torch.testing.assert_close(C, ref, atol=1e-2, rtol=1e-2)
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize(
+    "in_dtype,out_dtype,torch_in,torch_out",
+    [
+        (T.float32, T.float32, torch.float32, torch.float32),
+        (T.float16, T.float32, torch.float16, torch.float32),
+        (T.bfloat16, T.float32, torch.bfloat16, torch.float32),
+    ],
+    ids=["f32", "f16", "bf16"],
+)
+def test_single_tile_gemm_correctness_xpu(in_dtype, out_dtype, torch_in, torch_out):
+    """Run the same single-tile 16x16x16 GEMM on XPU."""
+    M, N, K = 16, 16, 16
+    func = matmul_kernel(M, N, K, in_dtype, out_dtype)
+    mod = tilelang.compile(func)
+
+    A = torch.randn(M, K, dtype=torch_in, device="xpu")
+    B = torch.randn(K, N, dtype=torch_in, device="xpu")
+    C = torch.empty(M, N, dtype=torch_out, device="xpu")
+
+    mod(A, B, C)
+    torch.xpu.synchronize()
 
     ref = (A.float() @ B.float()).to(torch_out)
     torch.testing.assert_close(C, ref, atol=1e-2, rtol=1e-2)

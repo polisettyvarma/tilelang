@@ -466,10 +466,8 @@ def run_tvm_ffi_im2col_tma_desc(N, C, H, W, F, K, S, D, P, block_M, block_N, blo
 
 def test_tvm_ffi_im2col_tma_desc():
     """Test im2col TMA descriptor with tvm_ffi backend."""
-    if not check_hopper():
-        import pytest
-
-        pytest.skip("Test requires Hopper GPU (compute capability 9.0)")
+    if not (check_hopper() or (IS_XPU and not IS_CUDA)):
+        pytest.skip("Test requires Hopper GPU (compute capability 9.0) or XPU")
 
     # Small test case for im2col TMA descriptor
     run_tvm_ffi_im2col_tma_desc(
