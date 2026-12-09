@@ -114,11 +114,15 @@ def _build_loop_source(backend, start, stop, step, kind, unroll_factor=None, lex
     build = tvm.get_global_func(f"target.build.tilelang_{backend}_without_compile", allow_missing=True)
     if build is None:
         pytest.skip(f"TileLang was built without the {backend} code generator")
-    target_config = {"kind": "cuda", "arch": "sm_80"} if backend == "cuda" else {"kind": "hip", "mcpu": "gfx942"}
+    target_config = {
+        "cuda": {"kind": "cuda", "arch": "sm_80"},
+        "hip": {"kind": "hip", "mcpu": "gfx942"},
+        "xpu": {"kind": "xpu"},
+    }[backend]
     return build(mod, tvm.target.Target(target_config)).inspect_source()
 
 
-@pytest.mark.parametrize("backend", ["cuda", "hip"])
+@pytest.mark.parametrize("backend", ["cuda", "hip", "xpu"])
 @pytest.mark.parametrize("kind", [tvm.tirx.ForKind.SERIAL, tvm.tirx.ForKind.UNROLLED])
 @pytest.mark.parametrize(
     "start, stop, step",
@@ -132,7 +136,7 @@ def test_loop_step_codegen(backend, start, stop, step, kind):
     assert ("#pragma unroll\n" in source) == (kind == tvm.tirx.ForKind.UNROLLED)
 
 
-@pytest.mark.parametrize("backend", ["cuda", "hip"])
+@pytest.mark.parametrize("backend", ["cuda", "hip", "xpu"])
 @pytest.mark.parametrize("start", [0, 3])
 def test_loop_codegen_simplifies_expressions(backend, start):
     n = tvm.tirx.Var("n", "int32")
@@ -144,7 +148,7 @@ def test_loop_codegen_simplifies_expressions(backend, start):
     assert f"for (int i = {start}; i < n; i += 2) {{" in source
 
 
-@pytest.mark.parametrize("backend", ["cuda", "hip"])
+@pytest.mark.parametrize("backend", ["cuda", "hip", "xpu"])
 @pytest.mark.parametrize("kind", [tvm.tirx.ForKind.SERIAL, tvm.tirx.ForKind.UNROLLED])
 def test_symbolic_loop_step_codegen(backend, kind):
     step = tvm.tirx.Var("step", "int32")
@@ -153,14 +157,15 @@ def test_symbolic_loop_step_codegen(backend, kind):
     assert "for (int i = 3; i < 13; i += step) {" in source
 
 
-@pytest.mark.parametrize("backend", ["cuda", "hip"])
+@pytest.mark.parametrize("backend", ["cuda", "hip", "xpu"])
 def test_loop_step_preserves_lexical_scope(backend):
     source = _build_loop_source(backend, 3, 13, 3, tvm.tirx.ForKind.UNROLLED, lexical_scope=True)
 
     assert "#pragma unroll\n  for (int i = 3; i < 13; i += 3) {\n    output[i] = i;\n  }" in source
 
 
-def test_cuda_loop_step_preserves_unroll_factor():
-    source = _build_loop_source("cuda", 3, 13, 3, tvm.tirx.ForKind.UNROLLED, unroll_factor=2)
+@pytest.mark.parametrize("backend", ["cuda", "xpu"])
+def test_cuda_loop_step_preserves_unroll_factor(backend):
+    source = _build_loop_source(backend, 3, 13, 3, tvm.tirx.ForKind.UNROLLED, unroll_factor=2)
 
     assert "#pragma unroll 2\n  for (int i = 3; i < 13; i += 3) {\n    output[i] = i;\n  }" in source
