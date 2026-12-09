@@ -1168,6 +1168,54 @@ void CodeGenTileLangXPU::VisitExpr_(const RampNode *op, std::ostream &os) {
   }
 }
 
+void CodeGenTileLangXPU::VisitExpr_(const ShuffleNode *op,
+                                    std::ostream &os) { // NOLINT(*)
+  // CodeGenC prints a vector shuffle as float4(a, b, ...), which a clang
+  // vector type does not accept; build it as float4{a, b, ...} instead.
+  std::vector<std::string> elems;
+  for (const PrimExpr &vec : op->vectors) {
+    std::string value = PrintExpr(vec);
+    if (vec.dtype().lanes() == 1) {
+      elems.push_back(value);
+      continue;
+    }
+    value = SSAGetID(value, vec.dtype());
+    for (int i = 0; i < vec.dtype().lanes(); ++i) {
+      std::ostringstream elem;
+      PrintVecElemLoad(value, vec.dtype(), i, elem);
+      elems.push_back(elem.str());
+    }
+  }
+  auto elem_at = [&](const PrimExpr &index) -> const std::string & {
+    const auto *imm = index.as<IntImmNode>();
+    TVM_FFI_ICHECK(imm) << "ShuffleNode indices must be constants at codegen "
+                           "time, got "
+                        << index;
+    TVM_FFI_ICHECK(imm->value >= 0 &&
+                   imm->value < static_cast<int64_t>(elems.size()))
+        << "ShuffleNode index " << imm->value << " is out of range";
+    return elems[imm->value];
+  };
+  if (op->indices.size() == 1) {
+    os << elem_at(op->indices[0]);
+    return;
+  }
+  // As for Ramp, integer lanes are cast to the element type: the arithmetic
+  // of narrow integers is int, which a char4{...} initializer may not narrow.
+  std::string elem_type;
+  if (op->dtype.is_int() || op->dtype.is_uint()) {
+    std::ostringstream type;
+    PrintType(op->dtype.element_of(), type);
+    elem_type = type.str();
+  }
+  for (size_t i = 0; i < op->indices.size(); ++i) {
+    const std::string &elem = elem_at(op->indices[i]);
+    PrintVecElemLoadExpr(
+        op->dtype, static_cast<int>(i),
+        elem_type.empty() ? elem : "((" + elem_type + ")(" + elem + "))", os);
+  }
+}
+
 std::string CodeGenTileLangXPU::RngDraw(const CallNode *call, int lanes) const {
   TVM_FFI_CHECK(!rng_state_.empty(), ValueError)
       << "T.rng_rand and T.rng_rand_float need a T.rng_init before them";

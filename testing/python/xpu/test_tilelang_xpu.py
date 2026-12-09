@@ -2728,6 +2728,43 @@ def _bool_vector_loops(case, N=64):
     return main
 
 
+def _vector_constructor(vector_dtype):
+    dtype, lanes = vector_dtype.split("x")
+    lanes = int(lanes)
+
+    @T.prim_func
+    def main(A: T.Tensor((lanes,), dtype), B: T.Tensor((lanes,), dtype)):
+        with T.Kernel(1, threads=1):
+            v = T.alloc_local((1,), vector_dtype)
+            # T.<dtype>x<N>(...) builds the vector with a Shuffle.
+            v[0] = getattr(T, vector_dtype)(*[A[lanes - 1 - j] + T.cast(1, dtype) for j in range(lanes)])
+            B_vec = T.Tensor((1,), vector_dtype, B.data)
+            B_vec[0] = v[0]
+
+    return main
+
+
+@pytest.mark.parametrize(
+    "vector_dtype,constructor",
+    [("float32x4", "(float4{(A[3] + "), ("int8x4", "(char4{((signed char)((A[3] + "), ("bfloat16x2", "(bfloat16x2{{(A[1] + ")],
+)
+def test_xpu_vector_constructor_source(vector_dtype, constructor):
+    # A clang vector type takes float4{a, b, ...}, not float4(a, b, ...).
+    src = _lower_source(_vector_constructor(vector_dtype))
+    assert f"v[0] = {constructor}" in src
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("vector_dtype", ["float32x4", "float16x2", "bfloat16x2", "int32x4", "int8x4", "uint8x4"])
+def test_xpu_vector_constructor(vector_dtype):
+    dtype, lanes = vector_dtype.split("x")
+    kernel = tilelang.compile(_vector_constructor(vector_dtype), target="xpu")
+    a = torch.arange(int(lanes), device="xpu").to(getattr(torch, dtype))
+    b = torch.empty_like(a)
+    kernel(a, b)
+    assert torch.equal(b, a.flip(0) + 1)
+
+
 @pytest.mark.parametrize("case", ["copy", "compare", "not", "and", "cast"])
 def test_xpu_bool_vector_loops_source(case):
     # ScalarizeBoolVectorLoops leaves no vector of bool (stored as signed
