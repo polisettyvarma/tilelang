@@ -590,6 +590,28 @@ def test_tvm_ffi_pdl():
 
 
 @tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
+def test_tvm_ffi_rejects_raw_pointer_for_tensor_argument():
+    """A T.ptr bound to a buffer is read as a DLTensor, so a raw pointer
+    must be rejected rather than dereferenced as a tensor header."""
+    import ctypes
+
+    @T.prim_func
+    def add_seven(a_ptr: T.ptr, D: T.Tensor((16,), T.float32)):
+        A = T.make_tensor(a_ptr, (16,), T.float32)
+        with T.Kernel(1, threads=16) as _:
+            for i in T.Parallel(16):
+                A[i] = D[i] + 7.0
+
+    kernel = tilelang.compile(add_seven, execution_backend="tvm_ffi")
+    a = torch.zeros(16, device=get_current_device())
+    d = torch.zeros(16, device=get_current_device())
+    with pytest.raises(RuntimeError, match="input A expected tensor handle"):
+        kernel(ctypes.c_void_p(a.data_ptr()), d)
+
+    kernel(a, d)
+    tilelang.testing.torch_assert_close(a, d + 7.0, atol=0, rtol=0)
+
+
 def test_tvm_ffi_dynamic_shape_output_before_input():
     """An output may precede the input that supplies its symbolic dimension.
 

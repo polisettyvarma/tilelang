@@ -661,7 +661,8 @@ MakePackedAPI(PrimFunc func,
       // (trim _handle).
       std::string display_name;
       auto it_buf = func_ptr->buffer_map.find(param);
-      if (it_buf != func_ptr->buffer_map.end()) {
+      bool binds_buffer = it_buf != func_ptr->buffer_map.end();
+      if (binds_buffer) {
         const auto &kv = *it_buf;
         display_name = kv.second->data->name_hint;
       } else {
@@ -672,14 +673,26 @@ MakePackedAPI(PrimFunc func,
           display_name.erase(display_name.size() - 7);
         }
       }
-      msg << "kernel " << name_hint << " input " << display_name
-          << " expected pointer or tensor handle";
+      // A handle bound to a buffer is read as a DLTensor below (shape,
+      // strides, device, data), so it must be a tensor: an opaque pointer
+      // there would be dereferenced as a DLTensor header on the host.
+      PrimExpr accepted_type;
+      if (binds_buffer) {
+        msg << "kernel " << name_hint << " input " << display_name
+            << " expected tensor handle";
+        accepted_type = type_index == TypeIndex::kTVMFFINone ||
+                        type_index == TypeIndex::kTVMFFIDLTensorPtr ||
+                        type_index == TypeIndex::kTVMFFITensor;
+      } else {
+        msg << "kernel " << name_hint << " input " << display_name
+            << " expected pointer or tensor handle";
+        accepted_type = type_index == TypeIndex::kTVMFFINone ||
+                        type_index == TypeIndex::kTVMFFIOpaquePtr ||
+                        type_index == TypeIndex::kTVMFFIDLTensorPtr ||
+                        type_index >= TypeIndex::kTVMFFIStaticObjectBegin;
+      }
       seq_init.emplace_back(AssertStmt(
-          type_index == TypeIndex::kTVMFFINone ||
-              type_index == TypeIndex::kTVMFFIOpaquePtr ||
-              type_index == TypeIndex::kTVMFFIDLTensorPtr ||
-              type_index >= TypeIndex::kTVMFFIStaticObjectBegin,
-          tvm::tirx::StringImm("RuntimeError"),
+          accepted_type, tvm::tirx::StringImm("RuntimeError"),
           Array<tvm::tirx::StringImm>({tvm::tirx::StringImm(msg.str())})));
       // if type_index is Tensor, we need to add the offset of the DLTensor
       // header which always equals 16 bytes, this ensures that T.handle always
