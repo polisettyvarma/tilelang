@@ -5,6 +5,7 @@ import example_gqa_bwd
 import example_mha_bwd_bshd
 import example_mha_bwd_bshd_split_dq
 import example_gqa_bwd_split_dq
+import example_gqa_bwd_varlen_split_dq
 import example_mha_bwd_bhsd
 import example_mha_bwd_bhsd_split_dq
 import example_gqa_fwd_bshd
@@ -53,6 +54,13 @@ def test_example_mha_bwd_bshd_split_dq(causal):
 @pytest.mark.parametrize("causal", [False, True])
 def test_example_gqa_bwd_split_dq(causal):
     example_gqa_bwd_split_dq.main(causal=causal)
+
+
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
+@pytest.mark.parametrize("causal", [False, True])
+def test_example_gqa_bwd_varlen_split_dq(causal):
+    # Three packed sequences of different lengths.
+    example_gqa_bwd_varlen_split_dq.main(BATCH=3, N_CTX=300, groups=4, causal=causal)
 
 
 @tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)

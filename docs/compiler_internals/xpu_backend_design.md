@@ -1627,6 +1627,19 @@ Gradients match float32 SDPA as before (3e-4 relative in fp16, 2.4e-3 in bf16). 
 
 GQA gradients match float32 SDPA as closely as the atomic version's (3e-4 relative in fp16, 2.5e-3 in bf16); the partial-sum version's dK and dV are slightly worse, from rounding each partial to fp16.
 
+`example_gqa_bwd_varlen_split_dq.py` does the same on packed variable-length sequences (the layout of `example_gqa_bwd_tma_reduce_varlen.py`, whose TMA reductions do not exist on XPU). Tiles may run past the end of a sequence: their scores are masked to zero, and only rows inside the sequence are stored, since the following rows belong to the next sequence. The dK/dV loop over the query heads of a KV head is nested, a serial loop over the heads around the pipelined loop over query blocks. A single loop over `groups * num_blocks`, as in the non-varlen example, needs a runtime division by the per-sequence `num_blocks` for the tile offsets, and the Q and dO tiles are then not loaded with block loads: 89.2 ms against 15.9 ms for the nested loop (B1 S4096 H32 D128, 8 KV heads, fp16). Full backward through the autograd functions, the varlen one with sequences of full length so that the shapes match, same run, ms (percent of SDPA backward), fp16 / bf16:
+
+| case | non-varlen split dQ | varlen split dQ |
+| --- | --- | --- |
+| B1 S4096 D128, 8 KV heads, non-causal | 21.75 (86%) / 21.71 (88%) | 31.30 (60%) / 45.64 (42%) |
+| B8 S1024 D128, 8 KV heads, non-causal | 10.86 (105%) / 10.90 (106%) | 18.45 (62%) / 21.86 (53%) |
+| B1 S4096 D128, 8 KV heads, causal | 13.17 (154%) / 13.15 (156%) | 15.96 (127%) / 19.46 (105%) |
+| B8 S1024 D128, 8 KV heads, causal | 7.40 (164%) / 7.41 (166%) | 11.92 (102%) / 14.26 (86%) |
+| B1 S4096 D192/128, 2 KV heads, non-causal | | 58.17 (136%) / 65.44 (121%) |
+| B1 S4096 D192/128, 2 KV heads, causal | | 28.56 (264%) / 35.32 (214%) |
+
+The varlen backward includes unpadding dO and padding the gradients. Its kernels, at B1 S4096 D128 non-causal: dK/dV 16.0 ms (non-varlen 12.0), dQ 11.0 ms (9.6) in fp16; dK/dV 29.3 ms (11.8) and dQ 12.7 ms (9.6) in bf16. The fp16 and bf16 dK/dV sources differ only in the fp32-to-16-bit conversion, and the 256-register mode (already IGC's choice) changes nothing, so the bf16 gap is in IGC's code for this kernel. Not resolved.
+
 **Rows read from global memory (2026-12-07).** Each iteration of the backward loop copies a 128-byte row of lse, and one of Δ, to shared memory before reading it element by element (`T.copy(lse[...], lse_shared)`). That costs a work-group barrier before each copy, so the previous iteration's reads finish, and one after it. The new pass `DirectGlobalReads` (`src/xpu/transform/direct_global_reads.cc`), run right after GemmGlobalOperands, replaces the reads with reads of the global row and drops the copy. Every sub-group reads the same few cache lines from L1. The backward loop goes from 4 to 2 barriers per iteration, and the kernel from 24.7 to 21.8 ms in fp16 and bf16 alike. The pass fires only when the buffer is at most 1 KB, is filled whole by one T.copy from a region provably inside the tensor, and is otherwise only read element by element in the statements that follow, with nothing in between writing the source. A read as a tile-op operand, such as `T.copy(row, row_frag)`, keeps the buffer, and so does a read stored to another shared buffer. That store needs the same barriers, so nothing is saved, and in a `T.Pipelined` loop it would become a copy from global memory that PipelinePlanning puts in an earlier stage than the buffer's other writers (an in-place `T.cumsum`, for example), which it rejects. Forward attention and the GEMMs have no such rows, so their kernels are unchanged. The backward examples end to end, B1 H32 S4096 D128, same run, ms (percent of SDPA):
 
 | example | fp16 before | fp16 after | bf16 before | bf16 after |
