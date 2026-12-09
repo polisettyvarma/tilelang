@@ -192,8 +192,10 @@ def test_lazy_jit_closure_specialization_re_elaborates_before_kernel_cache(cache
         import torch
     except ImportError:
         pytest.skip("PyTorch is required for CUDA availability checks")
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA is required to compile the test kernel")
+    from tilelang.utils.device import IS_XPU
+
+    if not (torch.cuda.is_available() or IS_XPU):
+        pytest.skip("CUDA or XPU is required to compile the test kernel")
 
     for cache in _dispatch_map.values():
         cache._memory_cache.clear()
