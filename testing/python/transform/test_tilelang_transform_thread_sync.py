@@ -1293,29 +1293,41 @@ def test_partial_sync_unproven_groups_with_different_counts_stay_isolated():
     assert len({int(call.args[1]) for call in syncs}) == 2, "different participant counts share a barrier"
 
 
-@tilelang.testing.requires_cuda
-def test_partial_sync_pipeline_reuses_id_after_async_wait():
-    """Async waits and buffer-reuse hazards in one thread group share a barrier."""
+@pytest.mark.parametrize(
+    ("target", "row"),
+    [
+        pytest.param({"kind": "cuda", "arch": "sm_80"}, 128, marks=tilelang.testing.requires_cuda.marks(), id="cuda"),
+        # XPU reads rows of at most 1 KB from global memory instead of shared
+        # memory (DirectGlobalReads), which drops the barriers under test.
+        pytest.param("xpu", 512, marks=tilelang.testing.requires_xpu.marks(), id="xpu"),
+    ],
+)
+def test_partial_sync_pipeline_reuses_id_after_async_wait(target, row):
+    """Async waits and buffer-reuse hazards in one thread group share a barrier.
+
+    XPU copies synchronously, so there only the buffer-reuse hazards are checked.
+    """
     from tilelang import language as TL
 
     @TL.prim_func
-    def kernel(A: TL.Tensor((4, 128), "float32"), B: TL.Tensor((4, 128), "float32")):
+    def kernel(A: TL.Tensor((4, row), "float32"), B: TL.Tensor((4, row), "float32")):
         with TL.Kernel(1, threads=96):
             tx = TL.get_thread_binding()
             if tx >= 32:
-                shared = TL.alloc_shared((128,), "float32")
+                shared = TL.alloc_shared((row,), "float32")
                 for i in TL.Pipelined(4, num_stages=2):
                     TL.copy(A[i, 0], shared, disable_tma=True)
-                    for j in TL.Parallel(128):
-                        B[i, j] = shared[(j + 64) % 128]
+                    for j in TL.Parallel(row):
+                        B[i, j] = shared[(j + 64) % row]
 
-    target = tvm.target.Target({"kind": "cuda", "arch": "sm_80"})
+    target = tvm.target.Target(target)
     with target:
         lowered = tilelang.lower(kernel, target=target)
     syncs = _storage_syncs(lowered.device_mod, "shared", arg_count=3)
     syncs += _storage_syncs(lowered.device_mod, "shared.dyn", arg_count=3)
     _assert_partial_sync_params(syncs, 64)
-    assert collect_calls(lowered.device_mod, op="tirx.ptx_wait_group"), "expected a cp.async pipeline"
+    if target.kind.name == "cuda":
+        assert collect_calls(lowered.device_mod, op="tirx.ptx_wait_group"), "expected a cp.async pipeline"
     assert len(syncs) > 1
     assert len({int(call.args[1]) for call in syncs}) == 1, "the pipeline unnecessarily splits one thread group's barriers"
 
