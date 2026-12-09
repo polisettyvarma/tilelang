@@ -1308,7 +1308,7 @@ def test_xpu_direct_output_copies():
     assert src == _lower_source(_gemm(256, 256, 256, 64, 64, 32, T.float16))
     # With shared operands the kernel has shared memory anyway: C stays staged.
     src = _lower_source(_gemm(256, 256, 256, 64, 64, 32, T.float16, staged_out=True), SHARED_OPERANDS)
-    assert "void* Cs = " in src
+    assert "* Cs = " in src
 
 
 def _row_reads(case, M=256, N=256):
@@ -1421,7 +1421,7 @@ def test_xpu_direct_output_copies_beside_small_shared(case):
     # backward). An atomic add out of the buffer (GQA backward) reads the
     # fragment instead.
     src = _lower_source(_staged_epilogue(case))
-    assert "void* Cs = " not in src and "bias" in src and "group_local_memory" in src
+    assert "* Cs = " not in src and "bias" in src and "group_local_memory" in src
 
 
 @tilelang.testing.requires_xpu
@@ -2275,6 +2275,62 @@ def test_xpu_uses_current_stream_and_device():
         c1 = kernel(a1, a1)
         assert c1.device == a1.device
         torch.testing.assert_close(c1, a1 * 2)
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("bits,float_dtype", [(16, T.float16), (16, T.bfloat16), (8, T.float8_e4m3fn)])
+def test_xpu_reinterpret_narrow_integer_expression(bits, float_dtype):
+    # Arithmetic on uint16 / uint8 is done in int in C++, so the expression
+    # reinterpreted here is 4 bytes wide unless cast back first
+    # (examples/dequantize_gemm fp4_hopper builds fp16 bits this way).
+    udtype = f"uint{bits}"
+    N = 256
+
+    @T.prim_func
+    def main(A: T.Tensor((N,), udtype), B: T.Tensor((N,), float_dtype)):
+        with T.Kernel(1, threads=N):
+            tx = T.get_thread_binding()
+            B[tx] = T.reinterpret((A[tx] & T.cast(0x7F, udtype)) | T.cast(0x10, udtype), float_dtype)
+
+    kernel = tilelang.compile(main, target="xpu")
+    tdtype = {16: torch.uint16, 8: torch.uint8}[bits]
+    raw = torch.randint(0, 1 << bits, (N,), dtype=torch.int32)
+    out = torch.empty(N, dtype=getattr(torch, str(float_dtype)), device="xpu")
+    kernel(raw.to(tdtype).to("xpu"), out)
+    expected = ((raw & 0x7F) | 0x10).to(tdtype)
+    assert torch.equal(out.cpu().view(tdtype), expected)
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_gemm_on_tensors_from_pointer_table():
+    # T.make_tensor over an address loaded from a pointer table: the pointer
+    # is declared with its element type, which the DPAS global-operand block
+    # loads deduce (examples/grouped_gemm fwd_ptr).
+    G, M, N, K, BM, BN, BK = 2, 64, 64, 64, 64, 64, 32
+
+    @T.prim_func
+    def main(A_ptrs: T.Tensor((G,), T.ptr), B: T.Tensor((K, N), T.float16), C: T.Tensor((G, M, N), T.float32)):
+        with T.Kernel(G, threads=128) as g:
+            A = T.make_tensor(A_ptrs[g], (M, K), T.float16)
+            A_s = T.alloc_shared((BM, BK), T.float16)
+            B_s = T.alloc_shared((BK, BN), T.float16)
+            C_l = T.alloc_fragment((BM, BN), T.float32)
+            T.clear(C_l)
+            for k in T.Pipelined(K // BK, num_stages=1):
+                T.copy(A[0, k * BK], A_s)
+                T.copy(B[k * BK, 0], B_s)
+                T.gemm(A_s, B_s, C_l)
+            T.copy(C_l, C[g, 0, 0])
+
+    kernel = tilelang.compile(main, target="xpu")
+    a = [torch.randn(M, K, dtype=torch.float16, device="xpu") for _ in range(G)]
+    # XPU device addresses have the top bit set: store the bits as int64.
+    ptrs = torch.tensor([p - (1 << 64) if p >= 1 << 63 else p for p in (t.data_ptr() for t in a)], dtype=torch.int64, device="xpu")
+    b = torch.randn(K, N, dtype=torch.float16, device="xpu")
+    c = torch.empty(G, M, N, dtype=torch.float32, device="xpu")
+    kernel(ptrs, b, c)
+    torch.testing.assert_close(c, torch.stack([t.float() @ b.float() for t in a]), rtol=1e-2, atol=1e-2)
+    assert "half_t* A" in kernel.get_kernel_source()
 
 
 @tilelang.testing.requires_xpu

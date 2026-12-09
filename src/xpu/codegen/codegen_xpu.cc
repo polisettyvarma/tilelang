@@ -857,6 +857,22 @@ void CodeGenTileLangXPU::PrintStorageSync(const CallNode *op) {
   }
 }
 
+void CodeGenTileLangXPU::VisitStmt_(const BindNode *op) {
+  // A pointer bound in the kernel, such as T.make_tensor over an address
+  // loaded from a pointer table, is declared with its element type, as the
+  // kernel parameters are: the block I/O templates deduce it from the pointer.
+  if (op->var.dtype().is_handle() && !handle_data_type_.count(op->var.get())) {
+    if (auto *ptr = op->var->type_annotation.as<PointerTypeNode>()) {
+      if (auto *prim = ptr->element_type.as<PrimTypeNode>()) {
+        if (!prim->dtype.is_void() && !prim->dtype.is_handle()) {
+          RegisterHandleType(op->var.get(), prim->dtype);
+        }
+      }
+    }
+  }
+  CodeGenC::VisitStmt_(op);
+}
+
 void CodeGenTileLangXPU::PrintType(DataType t, std::ostream &os) { // NOLINT(*)
   if (t.is_handle()) {
     TVM_FFI_ICHECK(t.is_scalar()) << "do not yet support vector handle types";
@@ -1558,7 +1574,19 @@ void CodeGenTileLangXPU::VisitExpr_(const CallNode *op, std::ostream &os) {
       os << "__builtin_bit_cast(";
       PrintType(op->dtype, os);
       os << ", ";
-      PrintExpr(op->args[0], os);
+      if (from.is_scalar() && (from.is_int() || from.is_uint()) &&
+          from.bits() < 32) {
+        // C++ promotes arithmetic on narrow integers to int, so a uint16
+        // expression such as (a | b) << 10 has 4 bytes: cast it back to the
+        // source type, whose size the bit cast needs.
+        os << "(";
+        PrintType(from, os);
+        os << ")(";
+        PrintExpr(op->args[0], os);
+        os << ")";
+      } else {
+        PrintExpr(op->args[0], os);
+      }
       os << ")";
     }
   } else if (op->op.same_as(builtin::thread_return())) {
