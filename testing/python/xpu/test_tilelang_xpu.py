@@ -2860,6 +2860,60 @@ def test_xpu_sub_group_32_ops():
     torch.testing.assert_close(lanes, expected)
 
 
+def _shuffle(op, lane, width):
+    @T.prim_func
+    def main(A: T.Tensor((32,), T.float32), B: T.Tensor((32,), T.float32)):
+        with T.Kernel(1, threads=32):
+            tx = T.get_thread_binding()
+            B[tx] = getattr(T, op)(A[tx], lane, width=width)
+
+    return main
+
+
+@pytest.mark.parametrize(
+    "op,lane,width,fits",
+    [
+        # An xor mask below 16 stays inside each 16-lane half of a 32-lane warp.
+        ("shfl_xor", 8, 32, True),
+        ("shfl_down", 0, 32, True),
+        ("shfl_down", 4, 16, True),
+        ("shfl_sync", 3, 16, True),
+        ("shfl_xor", 16, 32, False),
+        ("shfl_down", 1, 32, False),
+        ("shfl_up", 2, 32, False),
+        ("shfl_sync", 0, 32, False),
+    ],
+)
+def test_xpu_shuffle_must_fit_sub_group(op, lane, width, fits):
+    # A sub-group shuffle cannot read another sub-group's lanes, so a shuffle
+    # that would on a CUDA warp of its width is rejected instead of returning
+    # unspecified values; 32-lane sub-groups compile it.
+    func = _shuffle(op, lane, width)
+    if fits:
+        _lower_source(func)
+    else:
+        with pytest.raises(ValueError, match=rf"T\.{op} with width 32 can read lanes outside the 16-lane XPU sub-group"):
+            _lower_source(func)
+    with Target(SUB_GROUP_32) as target:
+        tilelang.lower(func, target=target, enable_device_compile=False)
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("op,lane", [("shfl_xor", 16), ("shfl_down", 3), ("shfl_up", 5), ("shfl_sync", 21)])
+def test_xpu_sub_group_32_shuffles(op, lane):
+    kernel = tilelang.compile(_shuffle(op, lane, 32), target=SUB_GROUP_32)
+    a = torch.arange(32, device="xpu", dtype=torch.float32)
+    b = torch.empty_like(a)
+    kernel(a, b)
+    src = {
+        "shfl_xor": [i ^ lane for i in range(32)],
+        "shfl_down": [i + lane if i + lane < 32 else i for i in range(32)],
+        "shfl_up": [i - lane if i >= lane else i for i in range(32)],
+        "shfl_sync": [lane] * 32,
+    }[op]
+    assert b.tolist() == [float(i) for i in src]
+
+
 @tilelang.testing.requires_xpu
 def test_xpu_sub_group_32_gemm_uses_fma():
     # DPAS needs 16-lane sub-groups, so T.gemm falls back to FMA.

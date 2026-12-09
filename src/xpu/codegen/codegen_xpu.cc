@@ -1216,6 +1216,37 @@ void CodeGenTileLangXPU::VisitExpr_(const ShuffleNode *op,
   }
 }
 
+void CodeGenTileLangXPU::CheckShuffleFitsSubGroup(const CallNode *op,
+                                                  const char *name) const {
+  // (mask, value, lane or delta, width). A sub-group shuffle reads only lanes
+  // of its own sub-group. With a width above the sub-group size, the lanes a
+  // CUDA warp of that width would read can lie in another sub-group, where
+  // the shuffle would return an unspecified value. That is always the case
+  // for shfl_sync, shfl_down and shfl_up, and for shfl_xor with a lane mask
+  // of the sub-group size or more.
+  TVM_FFI_ICHECK_EQ(op->args.size(), 4U);
+  const auto *width = op->args[3].as<IntImmNode>();
+  if (width == nullptr || width->value <= sub_group_size_) {
+    return;
+  }
+  const auto *lane = op->args[2].as<IntImmNode>();
+  const bool is_xor = op->op.same_as(tl::shfl_xor_sync());
+  const bool is_shift = op->op.same_as(tl::shfl_down_sync()) ||
+                        op->op.same_as(tl::shfl_up_sync());
+  if (lane != nullptr &&
+      ((is_xor && lane->value >= 0 && lane->value < sub_group_size_) ||
+       (is_shift && lane->value == 0))) {
+    return;
+  }
+  TVM_FFI_THROW(ValueError)
+      << name << " with width " << width->value << " can read lanes outside "
+      << "the " << sub_group_size_ << "-lane XPU sub-group. Compile with a "
+      << "target of thread_warp_size=" << width->value
+      << " (for example {\"kind\": \"xpu\", \"thread_warp_size\": "
+      << width->value << "}), or pass width=" << sub_group_size_
+      << " or less to shuffle within the sub-group.";
+}
+
 std::string CodeGenTileLangXPU::RngDraw(const CallNode *call, int lanes) const {
   TVM_FFI_CHECK(!rng_state_.empty(), ValueError)
       << "T.rng_rand and T.rng_rand_float need a T.rng_init before them";
@@ -1696,16 +1727,16 @@ void CodeGenTileLangXPU::VisitExpr_(const CallNode *op, std::ostream &os) {
     TVM_FFI_THROW(ValueError)
         << "T.sync_grid() is not supported by the XPU backend";
   } else if (op->op.same_as(tl::shfl_sync())) {
-    TVM_FFI_ICHECK_EQ(op->args.size(), 4U);
+    CheckShuffleFitsSubGroup(op, "T.shfl_sync");
     print_call("tl::shfl", 1);
   } else if (op->op.same_as(tl::shfl_xor_sync())) {
-    TVM_FFI_ICHECK_EQ(op->args.size(), 4U);
+    CheckShuffleFitsSubGroup(op, "T.shfl_xor");
     print_call("tl::shfl_xor", 1);
   } else if (op->op.same_as(tl::shfl_down_sync())) {
-    TVM_FFI_ICHECK_EQ(op->args.size(), 4U);
+    CheckShuffleFitsSubGroup(op, "T.shfl_down");
     print_call("tl::shfl_down", 1);
   } else if (op->op.same_as(tl::shfl_up_sync())) {
-    TVM_FFI_ICHECK_EQ(op->args.size(), 4U);
+    CheckShuffleFitsSubGroup(op, "T.shfl_up");
     print_call("tl::shfl_up", 1);
   } else if (op->op.same_as(tl::any_sync())) {
     TVM_FFI_ICHECK_EQ(op->args.size(), 2U);

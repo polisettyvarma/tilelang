@@ -90,6 +90,9 @@ private:
                             const PrimExpr &index, const PrimExpr &value);
   /*! \brief Whether the loop variable indexes a register array. */
   bool IndexesRegisterArray(const ForNode *loop) const;
+  /*! \brief Reject a T.shfl_* call that can read lanes outside the
+   *  sub-group (\p name is its TileLang spelling). */
+  void CheckShuffleFitsSubGroup(const CallNode *op, const char *name) const;
 
   Target target_;
   int sub_group_size_{16};

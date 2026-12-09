@@ -207,6 +207,12 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
   sub-group size (16, or 32 with `thread_warp_size`), as it is 64 on HIP.
   Warp masks have one bit per sub-group lane. `T.named_barrier_arrive` is not
   supported; use `T.sync_threads(barrier_id, thread_count)` on both sides.
+  `T.shfl_sync`, `T.shfl_xor`, `T.shfl_down` and `T.shfl_up` take a `width`
+  of 32 by default. A shuffle with a width above the sub-group size that can
+  read another sub-group's lanes (any `shfl_sync`, `shfl_down` or `shfl_up`
+  with a nonzero delta, a `shfl_xor` mask of 16 or more) raises a
+  `ValueError`: compile such kernels with `thread_warp_size=32`, or pass
+  `width=16`.
 - **Empty launches.** A kernel launched with a grid dimension of 0, for
   example from an empty input, raises a `ValueError`, as on CUDA. Skip the
   call for empty inputs.
