@@ -5,6 +5,7 @@ import tilelang.testing
 import tilelang.language as T
 import torch
 import pytest
+from tilelang.utils.device import get_current_device
 
 SINGLE_SYMBOLIC_M_VALUES = [128, 256, 512]
 MULTIPLE_SYMBOLIC_CONSTRAINTS = [(128, 128), (256, 512), (512, 256)]
@@ -86,8 +87,8 @@ def test_profiler_dynamic_symbolic_correctness(m_val):
 
     kernel = matmul(M, N, K, block_M, block_N, block_K)
 
-    a = torch.randn(m_val, K, dtype=torch.float16, device="cuda")
-    b = torch.randn(K, N, dtype=torch.float16, device="cuda")
+    a = torch.randn(m_val, K, dtype=torch.float16, device=get_current_device())
+    b = torch.randn(K, N, dtype=torch.float16, device=get_current_device())
 
     c = kernel(a, b)
     ref_c = a @ b
@@ -132,8 +133,8 @@ def test_profiler_dynamic_symbolic_with_input_tensors():
     # Manually create input tensors
     # Note: out_idx=[-1] means C is output, so we only need A and B as inputs
     concrete_M = 512
-    a = torch.randn(concrete_M, K, dtype=torch.float16, device="cuda")
-    b = torch.randn(K, N, dtype=torch.float16, device="cuda")
+    a = torch.randn(concrete_M, K, dtype=torch.float16, device=get_current_device())
+    b = torch.randn(K, N, dtype=torch.float16, device=get_current_device())
 
     # input_tensors should take precedence
     latency = profiler.do_bench(input_tensors=[a, b])
