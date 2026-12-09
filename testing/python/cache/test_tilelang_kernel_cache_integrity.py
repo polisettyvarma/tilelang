@@ -21,6 +21,9 @@ from tilelang.cache.kernel_cache import KernelCache
 from tilelang.engine.param import KernelParam, dump_kernel_params
 from tilelang.env import env
 
+# A CUDA target with a pinned arch, so no NVIDIA GPU is needed to resolve it.
+_CUDA_TARGET = {"kind": "cuda", "arch": "sm_80"}
+
 
 class _FakeAdapter:
     def __init__(self, libpath: str):
@@ -58,7 +61,7 @@ def _load_expecting_no_build(cache: KernelCache, key: str, monkeypatch):
     monkeypatch.setattr(kernel_cache_mod.JITKernel, "from_database", classmethod(fail_from_database))
     return cache._load_kernel_from_disk(
         key,
-        backend_context=create_backend_context("cuda", execution_backend="tvm_ffi"),
+        backend_context=create_backend_context(_CUDA_TARGET, execution_backend="tvm_ffi"),
         out_idx=[0],
         pass_configs=None,
         compile_flags=None,
@@ -71,7 +74,7 @@ def _load_expecting_hit(cache: KernelCache, key: str, monkeypatch):
     monkeypatch.setattr(kernel_cache_mod.JITKernel, "from_database", classmethod(lambda cls, **kwargs: sentinel))
     loaded = cache._load_kernel_from_disk(
         key,
-        backend_context=create_backend_context("cuda", execution_backend="tvm_ffi"),
+        backend_context=create_backend_context(_CUDA_TARGET, execution_backend="tvm_ffi"),
         out_idx=[0],
         pass_configs=None,
         compile_flags=None,
@@ -191,7 +194,7 @@ def test_kernel_cache_multiple_roots(tmp_path, monkeypatch, invalid):
         return SimpleNamespace(loaded_path=path)
 
     monkeypatch.setattr(kernel_cache_mod.JITKernel, "from_database", classmethod(build))
-    context = create_backend_context("cuda", execution_backend="tvm_ffi")
+    context = create_backend_context(_CUDA_TARGET, execution_backend="tvm_ffi")
     if invalid != "load_failure":
         assert cache._load_kernel_from_disk("key", context).loaded_path.is_relative_to(roots[0])
         for root in roots[:2]:

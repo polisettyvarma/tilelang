@@ -16,6 +16,9 @@ from tilelang.jit.adapter.base import CachedTextSource
 from tilelang.jit.adapter.kernel_cache import TVMFFIKernelCache
 from tilelang.jit.adapter.nvrtc.kernel_cache import NVRTCKernelCache
 
+# A CUDA target with a pinned arch, so no NVIDIA GPU is needed to resolve it.
+_CUDA_TARGET = {"kind": "cuda", "arch": "sm_80"}
+
 
 class _FakeAdapter:
     def __init__(self, libpath: str):
@@ -91,7 +94,7 @@ def test_kernel_cache_disk_hit_defers_source_loading(cache_dirs, monkeypatch, pa
     monkeypatch.setattr(cache, "_load_kernel_source", fail_source_load)
     monkeypatch.setattr(kernel_cache_mod.JITKernel, "from_database", classmethod(fake_from_database))
 
-    backend_context = create_backend_context("cuda", execution_backend="tvm_ffi")
+    backend_context = create_backend_context(_CUDA_TARGET, execution_backend="tvm_ffi")
     loaded = cache._load_kernel_from_disk(
         key,
         backend_context=backend_context,
@@ -124,7 +127,7 @@ def test_kernel_cache_disk_hit_rejects_invalid_parameter_metadata(cache_dirs, mo
 
     monkeypatch.setattr(kernel_cache_mod.JITKernel, "from_database", classmethod(fail_from_database))
     with pytest.raises(ValueError, match="Invalid parameter metadata") as error:
-        cache._load_kernel_from_disk(key, create_backend_context("cuda", execution_backend="tvm_ffi"))
+        cache._load_kernel_from_disk(key, create_backend_context(_CUDA_TARGET, execution_backend="tvm_ffi"))
 
     assert error.value.__cause__ is not None
     assert {path.name: path.read_bytes() for path in cache_path.iterdir()} == before
@@ -169,7 +172,7 @@ def test_kernel_cache_disk_hit_perf_skips_large_source_file_reads(cache_dirs, mo
 
     loaded = cache._load_kernel_from_disk(
         key,
-        backend_context=create_backend_context("cuda", execution_backend="tvm_ffi"),
+        backend_context=create_backend_context(_CUDA_TARGET, execution_backend="tvm_ffi"),
         out_idx=[0],
         pass_configs=None,
         compile_flags=None,
@@ -237,7 +240,7 @@ def test_kernel_cache_disk_hit_rejects_entries_missing_sources(cache_dirs, monke
     with pytest.raises(ValueError, match="Incomplete kernel cache entry"):
         cache._load_kernel_from_disk(
             key,
-            backend_context=create_backend_context("cuda", execution_backend="tvm_ffi"),
+            backend_context=create_backend_context(_CUDA_TARGET, execution_backend="tvm_ffi"),
             out_idx=[0],
             pass_configs=None,
             compile_flags=None,

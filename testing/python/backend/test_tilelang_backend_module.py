@@ -7,6 +7,9 @@ import pytest
 from tilelang import tvm
 from tilelang.backend import BackendContext, create_backend_context, get_backend, list_backends, register_backend
 
+# A CUDA target with a pinned arch, so no NVIDIA GPU is needed to resolve it.
+_CUDA_TARGET = {"kind": "cuda", "arch": "sm_80"}
+
 
 def test_builtin_backend_modules_are_explicit():
     expected = {
@@ -73,7 +76,7 @@ def test_backend_variants_require_target_predicates():
     ],
 )
 def test_backend_methods_are_the_primary_component_interface(target_kind: str, backend_name: str, component_name: str):
-    context = create_backend_context(target_kind, "c", "auto")
+    context = create_backend_context(_CUDA_TARGET if target_kind == "cuda" else target_kind, "c", "auto")
     target = context.target
     backend = context.module
 
@@ -114,7 +117,7 @@ def test_webgpu_only_exposes_tvm_ffi_execution():
 
 
 def test_create_backend_context_binds_compile_state():
-    context = create_backend_context("cuda", "c", "tvm_ffi")
+    context = create_backend_context(_CUDA_TARGET, "c", "tvm_ffi")
 
     assert isinstance(context, BackendContext)
     assert context.module is get_backend("cuda")

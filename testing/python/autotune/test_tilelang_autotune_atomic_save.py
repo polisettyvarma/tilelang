@@ -19,6 +19,9 @@ from tilelang.engine.param import KernelParam
 from tilelang.env import env
 from tilelang import tvm
 
+# A CUDA target with a pinned arch, so no NVIDIA GPU is needed to resolve it.
+_CUDA_TARGET = {"kind": "cuda", "arch": "sm_80"}
+
 
 class _FakeAdapter:
     def __init__(self, libpath: str):
@@ -153,7 +156,7 @@ def test_autotune_cache_multiple_roots(tmp_path, monkeypatch, invalid):
 
     roots = [tmp_path / name for name in ("local", "shared", "other")]
     tuner = AutoTuner(_fake_func, configs=[])
-    tuner.compile_args = CompileArgs(target="cuda", execution_backend="cython")
+    tuner.compile_args = CompileArgs(target=_CUDA_TARGET, execution_backend="cython")
     result = _make_result(tmp_path)
     paths = []
     for index, root in enumerate(roots):
@@ -210,7 +213,7 @@ def test_autotune_cache_requires_whole_entry_removal(cache_dirs, tmp_path, monke
     from tilelang.autotuner.param import CompileArgs
 
     tuner = AutoTuner(_fake_func, configs=[])
-    tuner.compile_args = CompileArgs(target="cuda", execution_backend="cython")
+    tuner.compile_args = CompileArgs(target=_CUDA_TARGET, execution_backend="cython")
     result = _make_result(tmp_path)
     tuner._save_result_to_disk("key", result)
     path = tuner.write_cache_dir / "key"
@@ -243,7 +246,7 @@ def test_autotune_cache_read_preserves_concurrent_publication(cache_dirs, tmp_pa
     from tilelang.autotuner.param import CompileArgs
 
     tuner = AutoTuner(_fake_func, configs=[])
-    tuner.compile_args = CompileArgs(target="cuda", execution_backend="cython")
+    tuner.compile_args = CompileArgs(target=_CUDA_TARGET, execution_backend="cython")
     monkeypatch.setattr(
         autotune_param.JITKernel,
         "from_database",
