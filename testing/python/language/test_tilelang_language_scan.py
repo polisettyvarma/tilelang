@@ -1,6 +1,7 @@
 import pytest
 from tilelang import tvm as tvm
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 import tilelang as tl
 import torch
 import tilelang.language as T
@@ -75,7 +76,7 @@ def run_cumsum(M, N, block_M, block_N, dim=0, reverse=False, dtype=T.float32, sc
         program = cumsum_fragment_test(M, N, block_M, block_N, dim, reverse, dtype)
     jit_kernel = tl.compile(program, out_idx=-1)
 
-    A = torch.randn(M, N, dtype=getattr(torch, dtype)).cuda()
+    A = torch.randn(M, N, dtype=getattr(torch, dtype)).to(get_current_device())
 
     def ref_program(A):
         ref_b = torch.empty_like(A)
@@ -145,7 +146,7 @@ def run_cumsum_1d(N, block_N, reverse=False, dtype=T.float32, scope="smem"):
         raise ValueError(f"Unknown scope {scope}")
 
     jit_kernel = tl.compile(program, out_idx=-1)
-    A = torch.randn(N, dtype=getattr(torch, dtype)).cuda()
+    A = torch.randn(N, dtype=getattr(torch, dtype)).to(get_current_device())
 
     def ref_program(A):
         ref_b = torch.empty_like(A)
@@ -229,7 +230,7 @@ def cumsum_pipelined_smem_test(M, N, block_N, dim=0, dtype=T.float32):
 def test_cumsum_smem_pipelined(dim):
     M, N, block_N = 4, 256, 64
     jit_kernel = tl.compile(cumsum_pipelined_smem_test(M, N, block_N, dim), out_idx=-1)
-    A = torch.randn(M, N).cuda()
+    A = torch.randn(M, N).to(get_current_device())
     ref = A.view(M, N // block_N, block_N).cumsum(dim=-1).view(M, N)
     torch.testing.assert_close(jit_kernel(A), ref, atol=1e-3, rtol=1e-3)
 
@@ -262,7 +263,7 @@ def run_cumsum_region_1d(N, chunk_size, reverse=False, dtype=T.float32):
     """Run test for cumsum with region input."""
     program = cumsum_region_test_1d(N, chunk_size, reverse, dtype)
     jit_kernel = tl.compile(program, out_idx=-1)
-    A = torch.randn(N, dtype=getattr(torch, dtype)).cuda()
+    A = torch.randn(N, dtype=getattr(torch, dtype)).to(get_current_device())
 
     def ref_program(A):
         ref_b = torch.empty_like(A)
@@ -317,7 +318,7 @@ def run_cumsum_region_2d(M, N, block_M, block_N, dim=0, reverse=False, dtype=T.f
     """Run test for cumsum with 2D region input."""
     program = cumsum_region_test_2d(M, N, block_M, block_N, dim, reverse, dtype)
     jit_kernel = tl.compile(program, out_idx=-1)
-    A = torch.randn(M, N, dtype=getattr(torch, dtype)).cuda()
+    A = torch.randn(M, N, dtype=getattr(torch, dtype)).to(get_current_device())
 
     def ref_program(A):
         ref_b = torch.empty_like(A)
@@ -429,7 +430,7 @@ def run_cummax(M, N, block_M, block_N, dim=0, reverse=False, dtype=T.float32, sc
         raise ValueError(f"Unknown scope {scope}")
     jit_kernel = tl.compile(program, out_idx=-1)
 
-    A = torch.randn(M, N, dtype=getattr(torch, dtype)).cuda()
+    A = torch.randn(M, N, dtype=getattr(torch, dtype)).to(get_current_device())
 
     def ref_program(A):
         ref_b = torch.empty_like(A)
@@ -495,9 +496,9 @@ def run_cummax_1d(N, block_N, reverse=False, dtype=T.float32, scope="smem", nega
     jit_kernel = tl.compile(program, out_idx=-1)
     torch_dtype = getattr(torch, dtype)
     if negative_input:
-        A = -torch.arange(1, N + 1, dtype=torch.float32, device="cuda").to(torch_dtype)
+        A = -torch.arange(1, N + 1, dtype=torch.float32, device=get_current_device()).to(torch_dtype)
     else:
-        A = torch.randn(N, dtype=torch_dtype).cuda()
+        A = torch.randn(N, dtype=torch_dtype).to(get_current_device())
 
     def ref_program(A):
         ref_b = torch.empty_like(A)
@@ -574,7 +575,7 @@ def run_scan_mixed_scope(
 ):
     program = scan_mixed_scope_test(M, N, block_M, block_N, op, dim, reverse, src_scope, dst_scope, dtype)
     jit_kernel = tl.compile(program, out_idx=-1)
-    A = torch.randn(M, N, dtype=getattr(torch, dtype)).cuda()
+    A = torch.randn(M, N, dtype=getattr(torch, dtype)).to(get_current_device())
 
     def ref_program(A):
         ref_b = torch.empty_like(A)
@@ -611,7 +612,6 @@ def test_scan_fragment_to_smem():
 
 
 def cumsum_strided_region_test(M, N, NBIG, dim=0, reverse=False, dtype=T.float32):
-
     @T.prim_func
     def cumsum_strided(
         A: T.Tensor((M, N), dtype),
@@ -634,7 +634,7 @@ def run_cumsum_strided(M, N, NBIG, dim=0, reverse=False, dtype=T.float32):
     program = cumsum_strided_region_test(M, N, NBIG, dim, reverse, dtype)
     jit_kernel = tl.compile(program, out_idx=-1)
 
-    A = torch.randint(-2, 3, (M, N), dtype=torch.float32).cuda()
+    A = torch.randint(-2, 3, (M, N), dtype=torch.float32).to(get_current_device())
 
     if reverse:
         ref = A.flip(dims=[dim]).cumsum(dim=dim).flip(dims=[dim])
@@ -646,7 +646,6 @@ def run_cumsum_strided(M, N, NBIG, dim=0, reverse=False, dtype=T.float32):
 
 
 def cummax_strided_region_test(M, N, NBIG, dim=0, reverse=False, dtype=T.float32):
-
     @T.prim_func
     def cummax_strided(
         A: T.Tensor((M, N), dtype),
@@ -669,7 +668,7 @@ def run_cummax_strided(M, N, NBIG, dim=0, reverse=False, dtype=T.float32):
     program = cummax_strided_region_test(M, N, NBIG, dim, reverse, dtype)
     jit_kernel = tl.compile(program, out_idx=-1)
 
-    A = torch.randint(-2, 3, (M, N), dtype=torch.float32).cuda()
+    A = torch.randint(-2, 3, (M, N), dtype=torch.float32).to(get_current_device())
 
     if reverse:
         ref = A.flip(dims=[dim]).cummax(dim=dim).values.flip(dims=[dim])
@@ -681,7 +680,6 @@ def run_cummax_strided(M, N, NBIG, dim=0, reverse=False, dtype=T.float32):
 
 
 def scan_strided_out_of_place_test(M, N, src_pitch, dst_pitch, op="cumsum", dim=0, reverse=False, dtype=T.float32, threads=256):
-
     @T.prim_func
     def scan_strided_out_of_place(
         A: T.Tensor((M, N), dtype),
@@ -713,7 +711,7 @@ def run_scan_strided_out_of_place(M, N, src_pitch, dst_pitch, op="cumsum", dim=0
     program = scan_strided_out_of_place_test(M, N, src_pitch, dst_pitch, op, dim, reverse, dtype, threads=threads)
     jit_kernel = tl.compile(program, out_idx=-1)
 
-    A = torch.arange(M * N, dtype=getattr(torch, dtype), device="cuda").reshape(M, N) - N
+    A = torch.arange(M * N, dtype=getattr(torch, dtype), device=get_current_device()).reshape(M, N) - N
     if op == "cumsum":
         ref = A.cumsum(dim=dim)
     else:
@@ -786,7 +784,7 @@ def scan_offset_subregion_test(H, W, r0, r1, op="cumsum", dim=0, reverse=False, 
 def run_scan_offset_subregion(H, W, r0, r1, op="cumsum", dim=0, reverse=False, dtype=T.float32):
     program = scan_offset_subregion_test(H, W, r0, r1, op, dim, reverse, dtype)
     jit_kernel = tl.compile(program, out_idx=-1)
-    A = torch.randn(H, W, dtype=getattr(torch, dtype)).cuda()
+    A = torch.randn(H, W, dtype=getattr(torch, dtype)).to(get_current_device())
 
     def ref_program(A):
         ref_b = A.clone()  # rows outside [r0:r1] must be passed through untouched

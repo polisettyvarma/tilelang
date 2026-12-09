@@ -4,6 +4,7 @@ import tilelang
 import tilelang as tl
 import tilelang.language as T
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 import pytest
 import torch
 from tilelang import tvm
@@ -29,8 +30,8 @@ def _make_input(M, N, dtype, seed=42):
     generator = torch.Generator(device="cpu")
     generator.manual_seed(seed)
     if torch_dtype in (torch.int32, torch.int64):
-        return torch.randint(-100, 100, (M, N), dtype=torch_dtype, generator=generator).cuda()
-    return torch.randn(M, N, dtype=torch_dtype, generator=generator).cuda()
+        return torch.randint(-100, 100, (M, N), dtype=torch_dtype, generator=generator).to(get_current_device())
+    return torch.randn(M, N, dtype=torch_dtype, generator=generator).to(get_current_device())
 
 
 def _ref(A, op):
@@ -343,7 +344,7 @@ def _make_sm80_batch_reduce_kernel():
 @tilelang.testing.requires_cuda_compute_version_ge(8, 0)
 def test_reduce_partial_thread_barrier_correctness():
     torch.manual_seed(0)
-    x = torch.rand((4, 512), dtype=torch.float32, device="cuda")
+    x = torch.rand((4, 512), dtype=torch.float32, device=get_current_device())
     out = _make_partial_reduce_kernel()(x)
     torch.cuda.synchronize()
     torch.testing.assert_close(
@@ -357,7 +358,7 @@ def test_reduce_partial_thread_barrier_correctness():
 @tilelang.testing.requires_cuda_compute_version_ge(8, 0)
 def test_reduce_partial_thread_barrier_full_block_groups():
     torch.manual_seed(1)
-    x = torch.rand((2, 512), dtype=torch.float32, device="cuda")
+    x = torch.rand((2, 512), dtype=torch.float32, device=get_current_device())
     out = _make_two_group_reduce_kernel()(x)
     torch.cuda.synchronize()
     torch.testing.assert_close(out, x.sum(dim=1), rtol=1e-5, atol=1e-5)
@@ -367,7 +368,7 @@ def test_reduce_partial_thread_barrier_full_block_groups():
 def test_reduce_partial_thread_barrier_multiple_groups_in_partial_cta():
     """Two adjacent 64-thread groups form [0, 128) in a 256-thread CTA."""
     torch.manual_seed(2)
-    x = torch.rand((2, 512), dtype=torch.float32, device="cuda")
+    x = torch.rand((2, 512), dtype=torch.float32, device=get_current_device())
     out = _make_two_group_reduce_kernel(block_threads=256)(x)
     torch.cuda.synchronize()
     torch.testing.assert_close(out, x.sum(dim=1), rtol=1e-5, atol=1e-5)
@@ -377,7 +378,7 @@ def test_reduce_partial_thread_barrier_multiple_groups_in_partial_cta():
 @pytest.mark.parametrize("keepdim,clear", [(False, True), (True, True), (True, False)])
 def test_reduce_partial_thread_barrier_offset_thread_range(keepdim, clear):
     torch.manual_seed(3)
-    x = torch.rand((2, 512), dtype=torch.float32, device="cuda")
+    x = torch.rand((2, 512), dtype=torch.float32, device=get_current_device())
     out = _make_offset_thread_reduce_kernel(keepdim=keepdim, clear=clear)(x)
     torch.cuda.synchronize()
     torch.testing.assert_close(
@@ -475,7 +476,6 @@ REDUCE_CASES = [
     ],
 )
 def test_reduce(op, dtype, M, N, src_scope, dst_scope, threads, batch):
-
     @tilelang.jit(out_idx=-1)
     def kernel(M, N, dtype, op, src_scope, dst_scope, threads, batch):
         @T.prim_func
@@ -596,7 +596,7 @@ def test_reduce_local_packed_correctness(op):
         return main
 
     jit_kernel = kernel()
-    A = torch.randn((8,), dtype=torch.float16, device="cuda")
+    A = torch.randn((8,), dtype=torch.float16, device=get_current_device())
     B = jit_kernel(A)
     torch.testing.assert_close(B[0], _ref(A.reshape(1, 8), op)[0], atol=1e-1, rtol=1e-1)
 
@@ -647,7 +647,7 @@ def test_reduce_clear(op, dtype, M, N, src_scope, dst_scope):
         return main
 
     torch_dtype = getattr(torch, dtype)
-    A = torch.randn(M, N, dtype=torch_dtype).cuda()
+    A = torch.randn(M, N, dtype=torch_dtype).to(get_current_device())
     B = kernel(M, N, dtype, op, src_scope, dst_scope)(A)
     if op == "sum":
         ref = A.sum(dim=1) + 1
@@ -694,9 +694,9 @@ def test_reduce_keepdim(op, dtype, shape, dim, clear):
 
     # Small integers give exact references even for the fp16 sum. Alternating
     # positive/negative slices exercise both preserving and updating min/max.
-    A = torch.randint(-2, 3, shape, device="cuda", dtype=getattr(torch, dtype))
+    A = torch.randint(-2, 3, shape, device=get_current_device(), dtype=getattr(torch, dtype))
     if not clear:
-        offsets = torch.arange(A.numel() // shape[dim], device="cuda").reshape(out_shape) % 2 * 8 - 4
+        offsets = torch.arange(A.numel() // shape[dim], device=get_current_device()).reshape(out_shape) % 2 * 8 - 4
         A += offsets.to(A.dtype)
     B = tilelang.compile(kernel, out_idx=-1)(A)
     ref = {"sum": torch.sum, "max": torch.amax, "min": torch.amin}[op](A, dim=dim, keepdim=True)
@@ -826,7 +826,7 @@ def test_finalize_reducer_sm80_uses_named_barrier(batch):
 )
 def test_finalize_reducer_correctness(op, dtype, block_M, block_N, batch):
     """Numerical correctness for the scalar finalization path."""
-    A = torch.randn(block_M, block_N, dtype=getattr(torch, dtype)).cuda()
+    A = torch.randn(block_M, block_N, dtype=getattr(torch, dtype)).to(get_current_device())
     B = tl.compile(
         _make_finalize_reducer_kernel(block_M, block_N, dtype, op, batch),
         out_idx=-1,
@@ -842,7 +842,7 @@ def test_finalize_reducer_correctness(op, dtype, block_M, block_N, batch):
 )
 def test_finalize_reducer_batched_correctness(op, dtype, block_M, block_N, batch):
     """Every output chunk must be processed by the batched wide plan."""
-    A = torch.randn(block_M, block_N, dtype=getattr(torch, dtype)).cuda()
+    A = torch.randn(block_M, block_N, dtype=getattr(torch, dtype)).to(get_current_device())
     B = tl.compile(
         _make_finalize_reducer_kernel(block_M, block_N, dtype, op, batch),
         out_idx=-1,
@@ -868,7 +868,7 @@ def test_finalize_reducer_short_parallel_extent():
             if T.get_thread_binding() == 0:
                 B[0] = total[0]
 
-    A = torch.arange(1, extent + 1, dtype=torch.float32, device="cuda")
+    A = torch.arange(1, extent + 1, dtype=torch.float32, device=get_current_device())
     B = tl.compile(kernel, out_idx=-1, pass_configs=_COMPILE_FLAGS)(A)
     torch.testing.assert_close(B, A.sum().reshape(1), atol=0, rtol=0)
 
@@ -898,8 +898,8 @@ def test_finalize_reducer_mixed_parallel_extents():
             if T.get_thread_binding() == 0:
                 C[0] = total[0]
 
-    A = torch.arange(1, extent + 1, dtype=torch.float32, device="cuda")
-    B = torch.arange(1, 2 * extent + 1, dtype=torch.float32, device="cuda")
+    A = torch.arange(1, extent + 1, dtype=torch.float32, device=get_current_device())
+    B = torch.arange(1, 2 * extent + 1, dtype=torch.float32, device=get_current_device())
     C = tl.compile(kernel, out_idx=-1, pass_configs=_COMPILE_FLAGS)(A, B)
     torch.testing.assert_close(C, (A.sum() + B.sum()).reshape(1), atol=0, rtol=0)
 
@@ -940,7 +940,7 @@ def test_finalize_reducer_epoch_inside_pipelined_loop():
             if T.get_thread_binding() == 0:
                 B[0] = T.log(running_sum[0]) + running_max[0]
 
-    A = torch.randn(K, dtype=torch.float32, device="cuda")
+    A = torch.randn(K, dtype=torch.float32, device=get_current_device())
     B = tl.compile(kernel, out_idx=-1, pass_configs=_COMPILE_FLAGS)(A)
     torch.testing.assert_close(B, torch.logsumexp(A, dim=0).reshape(1), atol=1e-4, rtol=1e-4)
 
@@ -973,8 +973,8 @@ def test_finalize_reducer_default_alloc_v1_syntax():
                 out_frag[i, j] = g_frag[i, j] - reducer[i]
             T.copy(out_frag, O)
 
-    G = torch.randn(BLOCK, K, dtype=torch.float32, device="cuda")
-    Y = torch.randn(BLOCK, K, dtype=torch.float32, device="cuda")
+    G = torch.randn(BLOCK, K, dtype=torch.float32, device=get_current_device())
+    Y = torch.randn(BLOCK, K, dtype=torch.float32, device=get_current_device())
     O = tl.compile(kernel, out_idx=-1, pass_configs=_COMPILE_FLAGS)(G, Y)
     ref = G - (G * Y).sum(dim=1, keepdim=True)
     torch.testing.assert_close(O, ref, atol=1e-4, rtol=1e-4)
@@ -1008,10 +1008,10 @@ def test_finalize_reducer_conditional_finalize():
                 if T.get_thread_binding() == 0:
                     B[bx] = total[0]
 
-    A = torch.arange(1, extent + 1, dtype=torch.float32, device="cuda")
-    S = torch.tensor([-1, 1], dtype=torch.int32, device="cuda")
+    A = torch.arange(1, extent + 1, dtype=torch.float32, device=get_current_device())
+    S = torch.tensor([-1, 1], dtype=torch.int32, device=get_current_device())
     B = tl.compile(kernel, out_idx=-1, pass_configs=_COMPILE_FLAGS)(A, S)
-    expected = torch.stack([torch.zeros((), device="cuda"), A.sum()])
+    expected = torch.stack([torch.zeros((), device=get_current_device()), A.sum()])
     torch.testing.assert_close(B, expected, atol=0, rtol=0)
 
 
@@ -1080,7 +1080,7 @@ def test_reduce_absmax_bf16_noncontiguous_packed_layout_regression():
             T.reduce_absmax(src_reshaped, dst, dim=2)
             B[pid] = T.cast(dst[0, 0], T.float32)
 
-    A = torch.zeros((num_tokens, hidden), dtype=torch.bfloat16, device="cuda")
+    A = torch.zeros((num_tokens, hidden), dtype=torch.bfloat16, device=get_current_device())
     A[:, 512] = -10
     B = _compile(kernel)(A)
     ref = A.abs().amax(dim=1).float()
@@ -1113,7 +1113,7 @@ def test_reduce_sum_reshape_straddle_layout_regression():
             for i, g in T.Parallel(tile_m, group):
                 B[i, g] = dst[i, g]
 
-    A = torch.arange(1, tile_m * hidden + 1, dtype=torch.float32, device="cuda").reshape(tile_m, hidden)
+    A = torch.arange(1, tile_m * hidden + 1, dtype=torch.float32, device=get_current_device()).reshape(tile_m, hidden)
     B = _compile(kernel)(A)
     ref = A.reshape(tile_m, group, group_k).sum(dim=2)
     torch.testing.assert_close(B, ref, atol=1e-3, rtol=1e-3)
@@ -1174,7 +1174,7 @@ def test_allreduce_rejects_non_power_of_two_logical_width(reduce_fn, width):
 def test_allreduce_power_of_two_width_runtime(reduce_fn, width):
     M = 4
     k = _compile(_make_allreduce_width_kernel(reduce_fn, M, width, width))
-    A = torch.randn(M, width, dtype=torch.float32, device="cuda")
+    A = torch.randn(M, width, dtype=torch.float32, device=get_current_device())
     B = k(A)
     ref = A.sum(dim=1) if reduce_fn is T.reduce_sum else A.max(dim=1).values
     torch.testing.assert_close(B, ref, atol=1e-2, rtol=1e-2)
@@ -1184,7 +1184,7 @@ def test_allreduce_power_of_two_width_runtime(reduce_fn, width):
 @pytest.mark.parametrize(("logical_width", "scale"), [(32, 2), (64, 2)])
 def test_allreduce_scale_greater_than_one_valid_runtime(logical_width, scale):
     k = _compile(_make_allreduce_dim0_scale_kernel(T.reduce_sum, logical_width, scale))
-    A = torch.randn(logical_width, scale, dtype=torch.float32, device="cuda")
+    A = torch.randn(logical_width, scale, dtype=torch.float32, device=get_current_device())
     B = k(A)
     torch.testing.assert_close(B, A.sum(dim=0), atol=1e-2, rtol=1e-2)
 
@@ -1250,7 +1250,7 @@ def test_reduce_packed_fp8_to_float16_absmax_runtime():
     source = k.get_kernel_source()
     assert "from_uint1<__half2>(*(fp8" not in source
 
-    base = torch.linspace(-2.0, 2.0, 128, device="cuda", dtype=torch.float16).reshape(4, 32)
+    base = torch.linspace(-2.0, 2.0, 128, device=get_current_device(), dtype=torch.float16).reshape(4, 32)
     base[0, 3] = -7.0
     base[1, 17] = 5.5
     base[2, 31] = -3.25
@@ -1286,7 +1286,7 @@ def test_reduce_fp8_e4m3_dst_runtime(reduce_fn, torch_op):
     M, N = 32, 64
     k = _compile(_make_fp8_e4m3_reduce_kernel(reduce_fn, M, N))
 
-    a = torch.rand(M, N, device="cuda").to(torch.float8_e4m3fn)
+    a = torch.rand(M, N, device=get_current_device()).to(torch.float8_e4m3fn)
     out = k(a)
     # torch has no min/max reduction kernel for float8_e4m3fn; reduce in fp32.
     ref = getattr(a.float(), torch_op)(dim=1).values
@@ -1365,7 +1365,7 @@ def test_reduce_fp4_input_wider_accumulator_runtime(reduce_fn, torch_op, dtype):
 
     vals = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4], dtype=torch.float16)
     vals = torch.cat([vals, -vals])
-    a = vals[torch.randint(0, len(vals), (M, N))].cuda()
+    a = vals[torch.randint(0, len(vals), (M, N))].to(get_current_device())
     # A unique extremum in the last column must reach the other warps.
     a[:, -1] = -6 if torch_op == "amin" else 6
     out = k(a)
@@ -1409,7 +1409,7 @@ def test_fp8_fp4_non_finite_const_codegen(dtype, cuda_type):
 
 def _check_non_finite_const_matches_runtime_conversion(dtype):
     kernel = _compile(_make_non_finite_const_kernel(dtype))
-    values = torch.tensor([float("inf"), float("-inf"), float("nan")], device="cuda")
+    values = torch.tensor([float("inf"), float("-inf"), float("nan")], device=get_current_device())
     output = kernel(values)
     torch.testing.assert_close(output[:3], output[3:], atol=0, rtol=0, equal_nan=True)
 
@@ -1458,7 +1458,7 @@ def test_reduce_packed_max_nan_propagate_runtime():
 
     for tl_dtype, torch_dtype in [(T.float16, torch.float16), (T.bfloat16, torch.bfloat16)]:
         M, N = 128, 128
-        A = torch.arange(N, dtype=torch.float32).to(torch_dtype).repeat(M, 1).cuda()
+        A = torch.arange(N, dtype=torch.float32).to(torch_dtype).repeat(M, 1).to(get_current_device())
         A[0, 7] = float("nan")
         B = _compile(_make_nan_reduce_kernel(T.reduce_max, M, N, tl_dtype, threads=256, nan_propagate=True))(A)
         assert not math.isnan(B[1:].float().max().item()), f"{tl_dtype}: non-NaN rows should not produce NaN"
@@ -1471,7 +1471,7 @@ def test_reduce_packed_min_nan_propagate_runtime():
 
     for tl_dtype, torch_dtype in [(T.float16, torch.float16), (T.bfloat16, torch.bfloat16)]:
         M, N = 128, 128
-        A = torch.arange(N, dtype=torch.float32).to(torch_dtype).repeat(M, 1).cuda()
+        A = torch.arange(N, dtype=torch.float32).to(torch_dtype).repeat(M, 1).to(get_current_device())
         A[1, 13] = float("nan")
         B = _compile(_make_nan_reduce_kernel(T.reduce_min, M, N, tl_dtype, threads=256, nan_propagate=True))(A)
         assert not math.isnan(B[0].float().item()), f"{tl_dtype}: non-NaN rows should not produce NaN"
@@ -1484,7 +1484,7 @@ def test_reduce_packed_max_nan_batch_runtime():
 
     for tl_dtype, torch_dtype in [(T.float16, torch.float16), (T.bfloat16, torch.bfloat16)]:
         M, N = 64, 128
-        A = torch.arange(N, dtype=torch.float32).to(torch_dtype).repeat(M, 1).cuda()
+        A = torch.arange(N, dtype=torch.float32).to(torch_dtype).repeat(M, 1).to(get_current_device())
         A[2, 7] = float("nan")
         B = _compile(_make_nan_reduce_kernel(T.reduce_max, M, N, tl_dtype, threads=256, nan_propagate=True))(A)
         assert not math.isnan(B[0].float().item()), f"{tl_dtype}: non-NaN rows should not produce NaN"
@@ -1572,7 +1572,7 @@ def test_reduce_batch_matches_scalar_on_offset_thread_range():
     untouched registers into the sum. Every output element came out wrong.
     """
     torch.manual_seed(3)
-    x = torch.rand((2, 512), dtype=torch.float32, device="cuda")
+    x = torch.rand((2, 512), dtype=torch.float32, device=get_current_device())
     reference = x / x.sum(dim=1, keepdim=True)
 
     scalar = _make_offset_thread_reduce_kernel(batch=1)
@@ -1674,10 +1674,10 @@ def test_reduce_batch_keeps_shared_memory_before_its_workspace():
     silently rewrote shared memory it does not own.
     """
     kernel = _make_offset_thread_reduce_canary_kernel(batch=2)
-    x = torch.ones(2, 512, device="cuda", dtype=torch.float32)
+    x = torch.ones(2, 512, device=get_current_device(), dtype=torch.float32)
     out, canary = kernel(x)
 
     torch.testing.assert_close(out, x / x.sum(dim=1, keepdim=True))
-    expected_canary = torch.full((512,), 123.0, device="cuda")
+    expected_canary = torch.full((512,), 123.0, device=get_current_device())
     torch.testing.assert_close(canary, expected_canary)
     assert torch.all(canary[256:] == 123.0), "the batched all-reduce wrote before its own workspace, into the canary"

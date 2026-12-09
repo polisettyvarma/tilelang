@@ -2,6 +2,7 @@ import re
 
 import pytest
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 import tilelang.layout
 import tilelang.language as T
 import torch
@@ -30,8 +31,8 @@ def run_atomic_add(K, M, N, block_M, block_N, dtype=T.float32):
     kernel = atomic_add_program(K, M, N, block_M, block_N, dtype=dtype)
     import torch
 
-    A = torch.randn(K, M, N, dtype=getattr(torch, dtype)).cuda()
-    B = torch.zeros(M, N, dtype=getattr(torch, dtype)).cuda()
+    A = torch.randn(K, M, N, dtype=getattr(torch, dtype)).to(get_current_device())
+    B = torch.zeros(M, N, dtype=getattr(torch, dtype)).to(get_current_device())
     ref_B = B + A.sum(dim=0)
     kernel(A, B)
     torch.testing.assert_close(B, ref_B, atol=1e-3, rtol=1e-3)
@@ -56,8 +57,8 @@ def run_atomic_memory_order(K, M, N, block_M, block_N, dtype=T.float32):
     kernel = atomic_memory_order_program(K, M, N, block_M, block_N, dtype=dtype)
     import torch
 
-    A = torch.randn(K, M, N, dtype=getattr(torch, dtype)).cuda()
-    B = torch.zeros(M, N, dtype=getattr(torch, dtype)).cuda()
+    A = torch.randn(K, M, N, dtype=getattr(torch, dtype)).to(get_current_device())
+    B = torch.zeros(M, N, dtype=getattr(torch, dtype)).to(get_current_device())
     ref_B = B + A.sum(dim=0)
     kernel(A, B)
     torch.testing.assert_close(B, ref_B, atol=1e-3, rtol=1e-3)
@@ -81,8 +82,8 @@ def run_atomic_addx2(M, N, block_M, block_N, dtype=T.float16):
 
     import torch
 
-    A = torch.randn(M, N, dtype=torch.float32).cuda().to(getattr(torch, dtype))
-    B = torch.zeros(M, N, dtype=torch.float32).cuda().to(getattr(torch, dtype))
+    A = torch.randn(M, N, dtype=torch.float32).to(get_current_device()).to(getattr(torch, dtype))
+    B = torch.zeros(M, N, dtype=torch.float32).to(get_current_device()).to(getattr(torch, dtype))
     ref_B = B.clone()
 
     for i in range(M):
@@ -111,8 +112,8 @@ def run_atomic_add_mixed_dtype(N, src_dtype, dst_dtype):
     kernel = atomic_add_mixed_dtype_program(N, src_dtype, dst_dtype)
     assert "AtomicAddx2" in kernel.get_kernel_source()
 
-    src = torch.arange(1, N + 1, dtype=getattr(torch, src_dtype)).cuda()
-    out = torch.zeros(N, dtype=getattr(torch, dst_dtype)).cuda()
+    src = torch.arange(1, N + 1, dtype=getattr(torch, src_dtype)).to(get_current_device())
+    out = torch.zeros(N, dtype=getattr(torch, dst_dtype)).to(get_current_device())
     kernel(src, out)
     torch.testing.assert_close(out, src.to(getattr(torch, dst_dtype)), atol=1e-2, rtol=1e-2)
 
@@ -134,8 +135,8 @@ def run_atomic_addx2_mixed_dtype(M, N, block_M, block_N, src_dtype, dst_dtype):
     kernel = atomic_addx2_mixed_dtype_program(M, N, block_M, block_N, src_dtype, dst_dtype)
     assert "AtomicAddx2" in kernel.get_kernel_source()
 
-    A = torch.randn(M, N, dtype=getattr(torch, src_dtype)).cuda()
-    B = torch.zeros(M, N, dtype=getattr(torch, dst_dtype)).cuda()
+    A = torch.randn(M, N, dtype=getattr(torch, src_dtype)).to(get_current_device())
+    B = torch.zeros(M, N, dtype=getattr(torch, dst_dtype)).to(get_current_device())
     ref_B = A.to(getattr(torch, dst_dtype))
     kernel(A, B)
     torch.testing.assert_close(B, ref_B, atol=1e-2, rtol=1e-2)
@@ -164,10 +165,10 @@ def run_atomic_different_memory_orders(M, N, block_M, block_N, dtype=T.float32):
     kernel = atomic_different_memory_orders_program(M, N, block_M, block_N, dtype=dtype)
     import torch
 
-    A = torch.randn(M, N, dtype=getattr(torch, dtype)).cuda()
-    B = torch.zeros(M, N, dtype=getattr(torch, dtype)).cuda()
-    C = torch.zeros(M, N, dtype=getattr(torch, dtype)).cuda()
-    D = torch.full((M, N), float("inf"), dtype=getattr(torch, dtype)).cuda()
+    A = torch.randn(M, N, dtype=getattr(torch, dtype)).to(get_current_device())
+    B = torch.zeros(M, N, dtype=getattr(torch, dtype)).to(get_current_device())
+    C = torch.zeros(M, N, dtype=getattr(torch, dtype)).to(get_current_device())
+    D = torch.full((M, N), float("inf"), dtype=getattr(torch, dtype)).to(get_current_device())
 
     kernel(A, B, C, D)
 
@@ -193,8 +194,8 @@ def run_atomic_addx4(M, N, block_M, block_N):
     kernel = atomic_addx4_program(M, N, block_M, block_N)
     import torch
 
-    A = torch.randn(M, N, dtype=torch.float32).cuda()
-    B = torch.randn(M, N, dtype=torch.float32).cuda()
+    A = torch.randn(M, N, dtype=torch.float32).to(get_current_device())
+    B = torch.randn(M, N, dtype=torch.float32).to(get_current_device())
     ref_B = B.clone()
 
     for i in range(M):
@@ -244,10 +245,10 @@ def run_atomic_addx4_16bit(dtype, offset, nthreads):
     assert "AtomicAddx4" in source
 
     torch_dtype = getattr(torch, str(dtype))
-    A = torch.zeros(16, dtype=torch_dtype, device="cuda")
-    B_init = torch.zeros(16, dtype=torch_dtype, device="cuda")
-    A[offset : offset + 4] = torch.tensor([1, 2, 3, 4], dtype=torch_dtype, device="cuda")
-    B_init[offset : offset + 4] = torch.tensor([10, 20, 30, 40], dtype=torch_dtype, device="cuda")
+    A = torch.zeros(16, dtype=torch_dtype, device=get_current_device())
+    B_init = torch.zeros(16, dtype=torch_dtype, device=get_current_device())
+    A[offset : offset + 4] = torch.tensor([1, 2, 3, 4], dtype=torch_dtype, device=get_current_device())
+    B_init[offset : offset + 4] = torch.tensor([10, 20, 30, 40], dtype=torch_dtype, device=get_current_device())
     B = B_init.clone()
 
     ref_B = B_init.float()
@@ -275,9 +276,9 @@ def run_atomic_return_prev(M, N, block_M, block_N, dtype=T.float32):
     kernel = atomic_return_prev_program(M, N, block_M, block_N, dtype=dtype)
     import torch
 
-    A = torch.ones(M, N, dtype=getattr(torch, dtype)).cuda() * 5.0
-    B = torch.ones(M, N, dtype=getattr(torch, dtype)).cuda() * 2.0
-    old_vals = torch.zeros(M, N, dtype=getattr(torch, dtype)).cuda()
+    A = torch.ones(M, N, dtype=getattr(torch, dtype)).to(get_current_device()) * 5.0
+    B = torch.ones(M, N, dtype=getattr(torch, dtype)).to(get_current_device()) * 2.0
+    old_vals = torch.zeros(M, N, dtype=getattr(torch, dtype)).to(get_current_device())
 
     initial_B = B.clone()
     kernel(A, B, old_vals)
@@ -478,8 +479,8 @@ def test_region_atomic_matching_extents_with_offsets_codegen(operation, region_a
 @pytest.mark.parametrize("operation", ["add", "max", "min"])
 def test_region_atomic_matching_extents_with_offsets(operation):
     kernel = tilelang.compile(region_atomic_offset_program(operation))
-    source = torch.arange(120, dtype=torch.float32, device="cuda").reshape(10, 12)
-    destination = torch.full((12, 16), 200.0 if operation == "min" else 1.0, device="cuda")
+    source = torch.arange(120, dtype=torch.float32, device=get_current_device()).reshape(10, 12)
+    destination = torch.full((12, 16), 200.0 if operation == "min" else 1.0, device=get_current_device())
     expected = destination.clone()
     expected[3:11, 4:12] = source[1:9, 2:10] + (1.0 if operation == "add" else 0.0)
 
@@ -524,9 +525,9 @@ def test_region_atomic_scalar_source_codegen(operation, source_form, source_inde
 @pytest.mark.parametrize("source_index", [0, 1])
 def test_region_atomic_scalar_source(operation, source_form, source_index):
     kernel = tilelang.compile(region_atomic_scalar_source_program(operation, source_form, source_index))
-    source = torch.tensor([99.0, 3.0, -77.0, 55.0], device="cuda")
+    source = torch.tensor([99.0, 3.0, -77.0, 55.0], device=get_current_device())
     value = (99.0 if source_index == 0 else 3.0) + (1.0 if source_form == "expression" else 0.0)
-    destination = torch.full((20,), value + 4.0 if operation == "min" else 1.0, device="cuda")
+    destination = torch.full((20,), value + 4.0 if operation == "min" else 1.0, device=get_current_device())
     expected = destination.clone()
     expected[2:18] = 1.0 + value if operation == "add" else value
 
@@ -546,9 +547,9 @@ def get_tma_atomic_add_descriptor_args(artifact):
 
 @tilelang.testing.requires_cuda_compute_version_ge(9, 0)
 def test_tma_atomic_add():
-    out = torch.zeros((16, 16), dtype=torch.float32, device="cuda")
+    out = torch.zeros((16, 16), dtype=torch.float32, device=get_current_device())
     tma_atomic_add_program(out)
-    torch.testing.assert_close(out, torch.ones((16, 16), dtype=torch.float32, device="cuda") * 16)
+    torch.testing.assert_close(out, torch.ones((16, 16), dtype=torch.float32, device=get_current_device()) * 16)
 
     kernel = tma_atomic_add_program.compile(out=T.Tensor[(16, 16), T.float32])
     assert "tma_store_add" in kernel.get_kernel_source()
@@ -561,7 +562,7 @@ def test_tma_atomic_add():
 
 @tilelang.testing.requires_cuda_compute_version_ge(9, 0)
 def test_tma_atomic_add_uint64_runtime():
-    out = torch.zeros((16, 16), dtype=torch.uint64, device="cuda")
+    out = torch.zeros((16, 16), dtype=torch.uint64, device=get_current_device())
     tma_atomic_add_uint64_program(out)
     torch.testing.assert_close(out, torch.full_like(out, 4), rtol=0, atol=0)
 
@@ -590,7 +591,7 @@ def test_tma_atomic_add_wide_linear_layout_runtime():
         source,
     )
 
-    out = torch.zeros((rows, global_width), dtype=torch.uint64, device="cuda")
+    out = torch.zeros((rows, global_width), dtype=torch.uint64, device=get_current_device())
     compiled(out)
     torch.cuda.synchronize()
     assert torch.all(out[:, :col_offset] == 0)
@@ -621,7 +622,7 @@ def test_tma_atomic_add_versioned_smem_slice_runtime():
         source,
     )
 
-    out = torch.zeros((rows, width), dtype=torch.uint64, device="cuda")
+    out = torch.zeros((rows, width), dtype=torch.uint64, device=get_current_device())
     compiled(out)
     torch.cuda.synchronize()
     torch.testing.assert_close(out, torch.ones_like(out), rtol=0, atol=0)
@@ -629,7 +630,7 @@ def test_tma_atomic_add_versioned_smem_slice_runtime():
 
 @tilelang.testing.requires_cuda_compute_version_ge(9, 0)
 def test_tma_atomic_add_32b_swizzle_runtime():
-    out = torch.zeros((16, 24), dtype=torch.float32, device="cuda")
+    out = torch.zeros((16, 24), dtype=torch.float32, device=get_current_device())
     tma_atomic_add_32b_swizzle_program(out)
     torch.testing.assert_close(out, torch.ones_like(out), rtol=0, atol=0)
 
@@ -742,8 +743,8 @@ def run_atomic_add_vectorized_memory_order(N, threads, memory_order, memory_orde
         # Each order takes a separately spelled asm string in the device helpers,
         # so run the kernel to check this one actually computes the sum.
         torch_dtype = getattr(torch, dtype)
-        X = torch.randn(N, dtype=torch_dtype).cuda()
-        Out = torch.zeros(N, dtype=torch_dtype).cuda()
+        X = torch.randn(N, dtype=torch_dtype).to(get_current_device())
+        Out = torch.zeros(N, dtype=torch_dtype).to(get_current_device())
         kernel(X, Out)
         torch.testing.assert_close(Out, X, atol=1e-2, rtol=1e-2)
 
@@ -897,8 +898,8 @@ def run_tile_atomic_add(K, M, N, block_M, block_N, dtype=T.float32):
     kernel = tile_atomic_add_program(K, M, N, block_M, block_N, dtype=dtype)
     import torch
 
-    A = torch.randn(K, M, N, dtype=getattr(torch, dtype)).cuda()
-    B = torch.zeros(M, N, dtype=getattr(torch, dtype)).cuda()
+    A = torch.randn(K, M, N, dtype=getattr(torch, dtype)).to(get_current_device())
+    B = torch.zeros(M, N, dtype=getattr(torch, dtype)).to(get_current_device())
     ref_B = B + A.sum(dim=0)
     kernel(A, B)
     torch.testing.assert_close(B, ref_B, atol=1e-3, rtol=1e-3)
@@ -923,7 +924,7 @@ def run_tile_atomic_add_expr(M, N, block_M, block_N, dtype=T.float32):
             for j in range(N):
                 A[i, j] += 1
 
-    A = torch.zeros(M, N, dtype=torch.float32).cuda()
+    A = torch.zeros(M, N, dtype=torch.float32).to(get_current_device())
     ref_A = A.clone()
     ref_program(ref_A)
     kernel(A)
@@ -953,8 +954,8 @@ def run_tile_atomic_add_scalar(dtype=T.float32):
     def ref_program(A, B):
         B[0] = A[0] + 1
 
-    A = torch.randn(1, dtype=getattr(torch, dtype)).cuda()
-    B = torch.zeros(1, dtype=getattr(torch, dtype)).cuda()
+    A = torch.randn(1, dtype=getattr(torch, dtype)).to(get_current_device())
+    B = torch.zeros(1, dtype=getattr(torch, dtype)).to(get_current_device())
     ref_B = B.clone()
     ref_program(A, ref_B)
     kernel(A, B)
@@ -1001,8 +1002,8 @@ def run_atomic_max(K, M, N, block_M, block_N, dtype=T.float32):
                 for j in range(N):
                     B[i, j] = max(B[i, j], A[k, i, j])
 
-    A = torch.randn(K, M, N, dtype=getattr(torch, dtype)).cuda()
-    B = torch.zeros(M, N, dtype=getattr(torch, dtype)).cuda()
+    A = torch.randn(K, M, N, dtype=getattr(torch, dtype)).to(get_current_device())
+    B = torch.zeros(M, N, dtype=getattr(torch, dtype)).to(get_current_device())
     ref_B = B.clone()
     ref_program(A, ref_B)
     kernel(A, B)
@@ -1034,8 +1035,8 @@ def run_atomic_min(K, M, N, block_M, block_N, dtype=T.float32):
                 for j in range(N):
                     B[i, j] = min(B[i, j], A[k, i, j])
 
-    A = torch.randn(K, M, N, dtype=getattr(torch, dtype)).cuda()
-    B = torch.full((M, N), float("inf"), dtype=getattr(torch, dtype)).cuda()
+    A = torch.randn(K, M, N, dtype=getattr(torch, dtype)).to(get_current_device())
+    B = torch.full((M, N), float("inf"), dtype=getattr(torch, dtype)).to(get_current_device())
     ref_B = B.clone()
     ref_program(A, ref_B)
     kernel(A, B)
@@ -1061,8 +1062,8 @@ def run_atomic_load_store(M, N, block_M, block_N, dtype=T.float32):
     kernel = atomic_load_store_program(M, N, block_M, block_N, dtype=dtype)
     import torch
 
-    A = torch.randn(M, N, dtype=getattr(torch, dtype)).cuda()
-    B = torch.zeros(M, N, dtype=getattr(torch, dtype)).cuda()
+    A = torch.randn(M, N, dtype=getattr(torch, dtype)).to(get_current_device())
+    B = torch.zeros(M, N, dtype=getattr(torch, dtype)).to(get_current_device())
     kernel(A, B)
     torch.testing.assert_close(B, A, atol=1e-3, rtol=1e-3)
 
@@ -1143,8 +1144,8 @@ def test_atomic_int64(op, return_prev):
                 atomic(B[i], A[i])
 
     kernel = tilelang.compile(main, target="cuda")
-    a = torch.tensor([1 << 40, -(1 << 40), -7, 7, -9, 9, 0, 0] * 4, dtype=torch.int64, device="cuda")
-    initial = torch.tensor([-(1 << 40), 1 << 40, -3, 3, -9, 9, -1, 1] * 4, dtype=torch.int64, device="cuda")
+    a = torch.tensor([1 << 40, -(1 << 40), -7, 7, -9, 9, 0, 0] * 4, dtype=torch.int64, device=get_current_device())
+    initial = torch.tensor([-(1 << 40), 1 << 40, -3, 3, -9, 9, -1, 1] * 4, dtype=torch.int64, device=get_current_device())
     b, prev = initial.clone(), torch.empty_like(initial)
     reference = {"add": torch.add, "max": torch.maximum, "min": torch.minimum}[op]
     kernel(a, b, prev)
@@ -1167,9 +1168,9 @@ def run_atomic_max_scalar_literal(dtype):
         return kernel
 
     kernel = wrapper()
-    dst = torch.full((1,), -1e4, device="cuda", dtype=getattr(torch, dtype))
+    dst = torch.full((1,), -1e4, device=get_current_device(), dtype=getattr(torch, dtype))
     kernel(dst)
-    torch.testing.assert_close(dst, torch.full((1,), 42.0, device="cuda", dtype=getattr(torch, dtype)))
+    torch.testing.assert_close(dst, torch.full((1,), 42.0, device=get_current_device(), dtype=getattr(torch, dtype)))
 
 
 def run_atomic_min_scalar_literal(dtype):
@@ -1183,9 +1184,9 @@ def run_atomic_min_scalar_literal(dtype):
         return kernel
 
     kernel = wrapper()
-    dst = torch.full((1,), 1e4, device="cuda", dtype=getattr(torch, dtype))
+    dst = torch.full((1,), 1e4, device=get_current_device(), dtype=getattr(torch, dtype))
     kernel(dst)
-    torch.testing.assert_close(dst, torch.full((1,), 42.0, device="cuda", dtype=getattr(torch, dtype)))
+    torch.testing.assert_close(dst, torch.full((1,), 42.0, device=get_current_device(), dtype=getattr(torch, dtype)))
 
 
 @tilelang.testing.requires_cuda
@@ -1230,7 +1231,7 @@ def test_atomic_store_dtype(dtype, memory_order):
         values = [-(1 << 40), -7, 3, 1 << 40]
     elif dtype.startswith("float") or dtype == "bfloat16":
         values += [-0.0, float("inf"), -float("inf"), float("nan")]
-    a = torch.tensor(values * (32 // len(values)), dtype=getattr(torch, dtype), device="cuda")
+    a = torch.tensor(values * (32 // len(values)), dtype=getattr(torch, dtype), device=get_current_device())
     b = torch.full_like(a, 42)
     kernel(a, b)
     assert torch.equal(b.view(torch.uint8), a.view(torch.uint8))
@@ -1262,8 +1263,8 @@ def run_tile_atomic_max(K, M, N, block_M, block_N, dtype=T.float32):
                 for j in range(N):
                     B[i, j] = max(B[i, j], A[k, i, j])
 
-    A = torch.randn(K, M, N, dtype=getattr(torch, dtype)).cuda()
-    B = torch.full((M, N), float("-inf"), dtype=getattr(torch, dtype)).cuda()
+    A = torch.randn(K, M, N, dtype=getattr(torch, dtype)).to(get_current_device())
+    B = torch.full((M, N), float("-inf"), dtype=getattr(torch, dtype)).to(get_current_device())
     ref_B = B.clone()
     ref_program(A, ref_B)
     kernel(A, B)
@@ -1293,8 +1294,8 @@ def run_tile_atomic_min(K, M, N, block_M, block_N, dtype=T.float32):
                 for j in range(N):
                     B[i, j] = min(B[i, j], A[k, i, j])
 
-    A = torch.randn(K, M, N, dtype=getattr(torch, dtype)).cuda()
-    B = torch.full((M, N), float("inf"), dtype=getattr(torch, dtype)).cuda()
+    A = torch.randn(K, M, N, dtype=getattr(torch, dtype)).to(get_current_device())
+    B = torch.full((M, N), float("inf"), dtype=getattr(torch, dtype)).to(get_current_device())
     ref_B = B.clone()
     ref_program(A, ref_B)
     kernel(A, B)
@@ -1320,7 +1321,7 @@ def run_tile_atomic_max_expr(M, N, block_M, block_N, dtype=T.float32):
             for j in range(N):
                 A[i, j] = max(A[i, j], 0.5)
 
-    A = torch.randn(M, N, dtype=torch.float32).cuda()
+    A = torch.randn(M, N, dtype=torch.float32).to(get_current_device())
     ref_A = A.clone()
     ref_program(ref_A)
     kernel(A)
@@ -1355,8 +1356,8 @@ def run_atomic_scalar_return_prev(op_name):
     # pass): max needs val > dst, min needs val < dst.
     val = 5.0 if op_name == "atomic_max" else 1.0
     kernel = tilelang.compile(atomic_scalar_return_prev_program(op_name, val))
-    dst = torch.tensor([3.0], dtype=torch.float32).cuda()
-    prev = torch.zeros(1, dtype=torch.float32).cuda()
+    dst = torch.tensor([3.0], dtype=torch.float32).to(get_current_device())
+    prev = torch.zeros(1, dtype=torch.float32).to(get_current_device())
     kernel(dst, prev)
     assert prev.item() == 3.0, f"{op_name} return_prev should be the old value"
     expected = max(3.0, val) if op_name == "atomic_max" else min(3.0, val)
@@ -1426,23 +1427,23 @@ def test_atomic_addx2_return_prev_accepts_ramp():
 def test_atomic_addx2_return_prev():
     kernel = tilelang.compile(atomic_addx2_return_prev_let_bound_program(T.float32))
     assert "AtomicAddx2Ret" in kernel.get_kernel_source()
-    dst = torch.tensor([1.0, 2.0], dtype=torch.float32).cuda()
-    val = torch.tensor([10.0, 20.0], dtype=torch.float32).cuda()
-    prev = torch.zeros(2, dtype=torch.float32).cuda()
+    dst = torch.tensor([1.0, 2.0], dtype=torch.float32).to(get_current_device())
+    val = torch.tensor([10.0, 20.0], dtype=torch.float32).to(get_current_device())
+    prev = torch.zeros(2, dtype=torch.float32).to(get_current_device())
     kernel(dst, val, prev)
-    torch.testing.assert_close(prev, torch.tensor([1.0, 2.0], device="cuda"))
-    torch.testing.assert_close(dst, torch.tensor([11.0, 22.0], device="cuda"))
+    torch.testing.assert_close(prev, torch.tensor([1.0, 2.0], device=get_current_device()))
+    torch.testing.assert_close(dst, torch.tensor([11.0, 22.0], device=get_current_device()))
 
 
 def test_atomic_addx4_return_prev():
     kernel = tilelang.compile(atomic_addx4_return_prev_program(T.float32))
     assert "AtomicAddx4Ret" in kernel.get_kernel_source()
-    dst = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32).cuda()
-    val = torch.tensor([10.0, 20.0, 30.0, 40.0], dtype=torch.float32).cuda()
-    prev = torch.zeros(4, dtype=torch.float32).cuda()
+    dst = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch.float32).to(get_current_device())
+    val = torch.tensor([10.0, 20.0, 30.0, 40.0], dtype=torch.float32).to(get_current_device())
+    prev = torch.zeros(4, dtype=torch.float32).to(get_current_device())
     kernel(dst, val, prev)
-    torch.testing.assert_close(prev, torch.tensor([1.0, 2.0, 3.0, 4.0], device="cuda"))
-    torch.testing.assert_close(dst, torch.tensor([11.0, 22.0, 33.0, 44.0], device="cuda"))
+    torch.testing.assert_close(prev, torch.tensor([1.0, 2.0, 3.0, 4.0], device=get_current_device()))
+    torch.testing.assert_close(dst, torch.tensor([11.0, 22.0, 33.0, 44.0], device=get_current_device()))
 
 
 def run_atomic_addx2_return_prev_16bit(dtype, torch_dtype):
@@ -1453,12 +1454,12 @@ def run_atomic_addx2_return_prev_16bit(dtype, torch_dtype):
     kernel = tilelang.compile(atomic_addx2_return_prev_program(dtype))
     src = kernel.get_kernel_source()
     assert "tl::to_uint1(AtomicAddx2Ret" in src, src
-    dst = torch.tensor([1.0, 2.0], dtype=torch_dtype).cuda()
-    val = torch.tensor([10.0, 20.0], dtype=torch_dtype).cuda()
-    prev = torch.zeros(2, dtype=torch_dtype).cuda()
+    dst = torch.tensor([1.0, 2.0], dtype=torch_dtype).to(get_current_device())
+    val = torch.tensor([10.0, 20.0], dtype=torch_dtype).to(get_current_device())
+    prev = torch.zeros(2, dtype=torch_dtype).to(get_current_device())
     kernel(dst, val, prev)
-    torch.testing.assert_close(prev, torch.tensor([1.0, 2.0], dtype=torch_dtype, device="cuda"))
-    torch.testing.assert_close(dst, torch.tensor([11.0, 22.0], dtype=torch_dtype, device="cuda"))
+    torch.testing.assert_close(prev, torch.tensor([1.0, 2.0], dtype=torch_dtype, device=get_current_device()))
+    torch.testing.assert_close(dst, torch.tensor([11.0, 22.0], dtype=torch_dtype, device=get_current_device()))
 
 
 @tilelang.testing.requires_cuda
@@ -1481,12 +1482,12 @@ def run_atomic_addx4_return_prev_16bit(dtype, torch_dtype):
     kernel = tilelang.compile(atomic_addx4_return_prev_program(dtype))
     src = kernel.get_kernel_source()
     assert "AtomicAddx4Ret" in src, src
-    dst = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch_dtype).cuda()
-    val = torch.tensor([10.0, 20.0, 30.0, 40.0], dtype=torch_dtype).cuda()
-    prev = torch.zeros(4, dtype=torch_dtype).cuda()
+    dst = torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch_dtype).to(get_current_device())
+    val = torch.tensor([10.0, 20.0, 30.0, 40.0], dtype=torch_dtype).to(get_current_device())
+    prev = torch.zeros(4, dtype=torch_dtype).to(get_current_device())
     kernel(dst, val, prev)
-    torch.testing.assert_close(prev, torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch_dtype, device="cuda"))
-    torch.testing.assert_close(dst, torch.tensor([11.0, 22.0, 33.0, 44.0], dtype=torch_dtype, device="cuda"))
+    torch.testing.assert_close(prev, torch.tensor([1.0, 2.0, 3.0, 4.0], dtype=torch_dtype, device=get_current_device()))
+    torch.testing.assert_close(dst, torch.tensor([11.0, 22.0, 33.0, 44.0], dtype=torch_dtype, device=get_current_device()))
 
 
 @tilelang.testing.requires_cuda
@@ -1535,15 +1536,15 @@ def test_atomic_add_return_prev_materialized_once():
 
     # Functional check: with all-positive input the counter must equal n and
     # out must be a permutation of 0..n-1 (no unwritten slots).
-    x = torch.ones(n, dtype=torch.float32).cuda()
-    out = torch.full((cap,), -1, dtype=torch.int32).cuda()
-    counter = torch.zeros(1, dtype=torch.int32).cuda()
+    x = torch.ones(n, dtype=torch.float32).to(get_current_device())
+    out = torch.full((cap,), -1, dtype=torch.int32).to(get_current_device())
+    counter = torch.zeros(1, dtype=torch.int32).to(get_current_device())
     kernel(x, out, counter)
-    torch.cuda.synchronize()
+    torch.get_device_module(x.device).synchronize()
 
     assert counter.item() == n, f"atomic executed {counter.item()} times, expected {n}"
     assert (out < 0).sum().item() == 0, "unwritten slots: atomic return value was re-evaluated"
-    assert torch.equal(out.sort().values.long(), torch.arange(n).cuda())
+    assert torch.equal(out.sort().values.long(), torch.arange(n).to(get_current_device()))
 
 
 # ======================= Contended scalar atomic add =======================
@@ -1565,8 +1566,8 @@ def run_atomic_add_contended(N, threads, dtype):
 
     # Every thread targets the same cell, so a non-atomic read-modify-write
     # loses updates. Ones keep every partial sum exactly representable.
-    a = torch.ones(N, dtype=getattr(torch, dtype)).cuda()
-    out = torch.zeros(1, dtype=getattr(torch, dtype)).cuda()
+    a = torch.ones(N, dtype=getattr(torch, dtype)).to(get_current_device())
+    out = torch.zeros(1, dtype=getattr(torch, dtype)).to(get_current_device())
 
     kernel(a, out)
 
@@ -1611,7 +1612,7 @@ def test_atomic_add_fp32_shared_stays_scalar_on_sm90():
     assert "AtomicAddx2(" not in source
     assert "AtomicAddx4(" not in source
 
-    a = torch.arange(n, dtype=torch.float32, device="cuda")
+    a = torch.arange(n, dtype=torch.float32, device=get_current_device())
     out = torch.empty_like(a)
     kernel(a, out)
 
@@ -1755,8 +1756,8 @@ def test_atomic_add_invariant_destination(which, dtype, max_width):
     kernel = atomic_add_invariant_program(which, dtype)
     widths = [int(w) for w in re.findall(r"AtomicAddx(\d)", kernel.get_kernel_source())]
     assert all(w <= max_width for w in widths), (which, widths, max_width)
-    a = torch.arange(1, _INV_EXTENT + 1, dtype=getattr(torch, dtype), device="cuda")
-    b = torch.zeros(_INV_N, dtype=getattr(torch, dtype), device="cuda")
+    a = torch.arange(1, _INV_EXTENT + 1, dtype=getattr(torch, dtype), device=get_current_device())
+    b = torch.zeros(_INV_N, dtype=getattr(torch, dtype), device=get_current_device())
     kernel(a, b)
     torch.testing.assert_close(b, _invariant_reference(which, a), atol=0, rtol=0)
 
@@ -1764,10 +1765,10 @@ def test_atomic_add_invariant_destination(which, dtype, max_width):
 @tilelang.testing.requires_cuda
 @pytest.mark.parametrize("program", [atomic_add_invariant_shared_program, atomic_add_invariant_memory_order_program])
 def test_atomic_add_invariant_shared_and_memory_order(program):
-    a = torch.arange(1, _INV_EXTENT + 1, dtype=torch.float16, device="cuda")
+    a = torch.arange(1, _INV_EXTENT + 1, dtype=torch.float16, device=get_current_device())
     kernel = program()
     assert "AtomicAddx" not in kernel.get_kernel_source()
-    b = torch.zeros(_INV_N, dtype=torch.float16, device="cuda")
+    b = torch.zeros(_INV_N, dtype=torch.float16, device=get_current_device())
     kernel(a, b)
     torch.testing.assert_close(b, _invariant_reference(2, a), atol=0, rtol=0)
 
@@ -1797,12 +1798,12 @@ def test_atomic_add_dynamic_rows_keep_x4(indirect):
     """Dynamic/indirect row offsets need int64 arithmetic but retain x4 lanes."""
     kernel = atomic_add_dynamic_rows_program(indirect)
     assert "AtomicAddx4" in kernel.get_kernel_source()
-    a = torch.randint(1, 5, (4, 256), device="cuda").to(torch.bfloat16)
-    b = torch.zeros((8, 256), dtype=torch.float32, device="cuda")
-    indices = torch.tensor([0, 1, 0, 1], dtype=torch.int64, device="cuda")
+    a = torch.randint(1, 5, (4, 256), device=get_current_device()).to(torch.bfloat16)
+    b = torch.zeros((8, 256), dtype=torch.float32, device=get_current_device())
+    indices = torch.tensor([0, 1, 0, 1], dtype=torch.int64, device=get_current_device())
     kernel(a, b, indices)
     ref = torch.zeros_like(b)
-    ref.index_add_(0, indices if indirect else torch.arange(4, device="cuda"), a.float())
+    ref.index_add_(0, indices if indirect else torch.arange(4, device=get_current_device()), a.float())
     torch.testing.assert_close(b, ref, atol=0, rtol=0)
 
 

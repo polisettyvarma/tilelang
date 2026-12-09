@@ -17,6 +17,7 @@ import tilelang
 import tilelang as tl
 import tilelang.language as T
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 import torch
 import tvm
 
@@ -51,7 +52,7 @@ def test_scalar_sum_regression_36_not_576():
             if T.get_thread_binding() == 0:
                 B[0] = result[0]
 
-    A = torch.arange(1, extent + 1, dtype=torch.float32, device="cuda")
+    A = torch.arange(1, extent + 1, dtype=torch.float32, device=get_current_device())
     B = tl.compile(kernel, out_idx=-1)(A)
     torch.testing.assert_close(B, A.sum().reshape(1), atol=0, rtol=0)
 
@@ -75,7 +76,7 @@ def test_deferred_sum_across_serial_tiles():
             T.finalize_reducer(acc, result)
             T.copy(result, B)
 
-    A = torch.randn(M, K, dtype=torch.float32, device="cuda")
+    A = torch.randn(M, K, dtype=torch.float32, device=get_current_device())
     B = tl.compile(kernel, out_idx=-1)(A)
     torch.testing.assert_close(B, A.sum(dim=1), atol=1e-2, rtol=1e-2)
 
@@ -105,7 +106,7 @@ def test_pipelined_accumulation():
             T.finalize_reducer(acc, result)
             T.copy(result, B)
 
-    A = torch.randn(M, K, dtype=torch.float32, device="cuda")
+    A = torch.randn(M, K, dtype=torch.float32, device=get_current_device())
     B = tl.compile(
         kernel,
         out_idx=-1,
@@ -140,8 +141,8 @@ def test_multiple_update_sites_mixed_extents():
             if T.get_thread_binding() == 0:
                 C[0] = result[0]
 
-    A = torch.arange(1, extent + 1, dtype=torch.float32, device="cuda")
-    B = torch.arange(1, 2 * extent + 1, dtype=torch.float32, device="cuda")
+    A = torch.arange(1, extent + 1, dtype=torch.float32, device=get_current_device())
+    B = torch.arange(1, 2 * extent + 1, dtype=torch.float32, device=get_current_device())
     C = tl.compile(kernel, out_idx=-1)(A, B)
     torch.testing.assert_close(C, (A.sum() + B.sum()).reshape(1), atol=0, rtol=0)
 
@@ -163,7 +164,7 @@ def test_max_min(op):
             T.finalize_reducer(acc, result)
             T.copy(result, B)
 
-    A = torch.randn(M, N, dtype=torch.float32, device="cuda")
+    A = torch.randn(M, N, dtype=torch.float32, device=get_current_device())
     B = tl.compile(kernel, out_idx=-1)(A)
     ref = A.max(dim=1).values if op == "max" else A.min(dim=1).values
     torch.testing.assert_close(B, ref, atol=0, rtol=0)
@@ -188,7 +189,7 @@ def test_seed_applied_exactly_once():
             if T.get_thread_binding() == 0:
                 B[0] = result[0]
 
-    A = torch.arange(1, extent + 1, dtype=torch.float32, device="cuda")
+    A = torch.arange(1, extent + 1, dtype=torch.float32, device=get_current_device())
     B = tl.compile(kernel, out_idx=-1)(A)
     torch.testing.assert_close(B, (A.sum() + seed).reshape(1), atol=0, rtol=0)
 
@@ -210,7 +211,7 @@ def test_int32_sum():
             if T.get_thread_binding() == 0:
                 B[0] = result[0]
 
-    A = torch.arange(1, extent + 1, dtype=torch.int32, device="cuda")
+    A = torch.arange(1, extent + 1, dtype=torch.int32, device=get_current_device())
     B = tl.compile(kernel, out_idx=-1)(A)
     torch.testing.assert_close(B, A.sum().to(torch.int32).reshape(1), atol=0, rtol=0)
 
@@ -256,7 +257,7 @@ def test_narrow_plan_scalar_sum_uses_projected_allreduce():
     assert f"SumOp, {extent}" in source, source
     assert f"SumOp, {threads}" not in source, source
 
-    A = torch.arange(1, extent + 1, dtype=torch.float32, device="cuda")
+    A = torch.arange(1, extent + 1, dtype=torch.float32, device=get_current_device())
     B = tl.compile(_scalar_sum_kernel(extent, threads), out_idx=-1)(A)
     torch.testing.assert_close(B, A.sum().reshape(1), atol=0, rtol=0)
 
@@ -282,7 +283,7 @@ def test_narrow_plan_local_complete_no_collective():
     source = tl.compile(kernel, out_idx=-1).get_kernel_source()
     assert "AllReduce" not in source, source
 
-    A = torch.randn(M, dtype=torch.float32, device="cuda")
+    A = torch.randn(M, dtype=torch.float32, device=get_current_device())
     B = tl.compile(kernel, out_idx=-1)(A)
     torch.testing.assert_close(B, A, atol=0, rtol=0)
 
@@ -309,7 +310,7 @@ def test_narrow_plan_local_complete_inner_serial():
     source = tl.compile(kernel, out_idx=-1).get_kernel_source()
     assert "AllReduce" not in source, source
 
-    A = torch.randn(M, K, dtype=torch.float32, device="cuda")
+    A = torch.randn(M, K, dtype=torch.float32, device=get_current_device())
     B = tl.compile(kernel, out_idx=-1)(A)
     torch.testing.assert_close(B, A.sum(dim=1), atol=1e-3, rtol=1e-3)
 
@@ -335,7 +336,7 @@ def test_narrow_plan_row_reduction_projected_width():
     source = tl.compile(kernel, out_idx=-1).get_kernel_source()
     assert f"SumOp, {threads}" not in source, source
 
-    A = torch.randn(M, K, dtype=torch.float32, device="cuda")
+    A = torch.randn(M, K, dtype=torch.float32, device=get_current_device())
     B = tl.compile(kernel, out_idx=-1)(A)
     torch.testing.assert_close(B, A.sum(dim=1), atol=1e-3, rtol=1e-3)
 
@@ -362,7 +363,7 @@ def test_narrow_plan_rejects_non_power_of_two_thread_stride():
     assert f"MaxOp, {threads}, 1" in source, source  # wide plan
     assert f"MaxOp, {R * C}, {C}" not in source, source
 
-    A = torch.arange(R * C, dtype=torch.int32, device="cuda").reshape(R, C)
+    A = torch.arange(R * C, dtype=torch.int32, device=get_current_device()).reshape(R, C)
     B = tl.compile(kernel, out_idx=-1)(A)
     torch.testing.assert_close(B, A.amax(dim=0), atol=0, rtol=0)
 
@@ -390,7 +391,7 @@ def test_seed_with_narrow_plan():
     assert f"SumOp, {extent}" in source, source  # narrow plan fires
     assert f"SumOp, {threads}" not in source, source
 
-    A = torch.arange(1, extent + 1, dtype=torch.float32, device="cuda")
+    A = torch.arange(1, extent + 1, dtype=torch.float32, device=get_current_device())
     B = tl.compile(kernel, out_idx=-1)(A)
     torch.testing.assert_close(B, (A.sum() + seed).reshape(1), atol=0, rtol=0)
 
@@ -416,7 +417,7 @@ def test_seed_with_local_complete():
     source = tl.compile(kernel, out_idx=-1).get_kernel_source()
     assert "AllReduce" not in source, source
 
-    A = torch.randn(M, dtype=torch.float32, device="cuda")
+    A = torch.randn(M, dtype=torch.float32, device=get_current_device())
     B = tl.compile(kernel, out_idx=-1)(A)
     torch.testing.assert_close(B, A + seed, atol=0, rtol=0)
 
@@ -443,7 +444,7 @@ def test_narrow_plan_permuted_indices():
     source = tl.compile(kernel, out_idx=-1).get_kernel_source()
     assert "AllReduce" not in source, source
 
-    A = torch.randn(M, N, dtype=torch.float32, device="cuda")
+    A = torch.randn(M, N, dtype=torch.float32, device=get_current_device())
     B = tl.compile(kernel, out_idx=-1)(A)
     torch.testing.assert_close(B, A.t().contiguous(), atol=0, rtol=0)
 
@@ -470,7 +471,7 @@ def test_narrow_plan_unit_dim_indices():
     assert "AllReduce" in source, source
     assert f"SumOp, {threads}" not in source, source
 
-    A = torch.randn(M, K, dtype=torch.float32, device="cuda")
+    A = torch.randn(M, K, dtype=torch.float32, device=get_current_device())
     B = tl.compile(kernel, out_idx=-1)(A)
     torch.testing.assert_close(B, A.sum(dim=1).reshape(1, M), atol=1e-3, rtol=1e-3)
 
@@ -494,7 +495,7 @@ def test_differential_forced_baseline_vs_auto(force_baseline):
             T.copy(result, B)
 
     configs = _FORCE_BASELINE if force_baseline else None
-    A = torch.randn(M, K, dtype=torch.float32, device="cuda")
+    A = torch.randn(M, K, dtype=torch.float32, device=get_current_device())
     B = tl.compile(kernel, out_idx=-1, pass_configs=configs)(A)
     torch.testing.assert_close(B, A.sum(dim=1), atol=1e-2, rtol=1e-2)
 
@@ -537,7 +538,7 @@ def test_packed_accumulation_fp16_parallel_reduction():
     assert "_pk" in source, source
     assert "SumOp, 8" in source, source  # collective width unchanged by packing
 
-    A = torch.randn(M, K, dtype=torch.float16, device="cuda")
+    A = torch.randn(M, K, dtype=torch.float16, device=get_current_device())
     B = tl.compile(_rowsum_kernel(M, K, threads, T.float16), out_idx=-1, pass_configs=configs)(A)
     torch.testing.assert_close(B, A.float().sum(dim=1).to(torch.float16), atol=1e-2, rtol=1e-2)
 
@@ -565,7 +566,7 @@ def test_packed_accumulation_fp16_inner_serial():
     assert "_pk" in source, source
     assert "AllReduce" not in source, source  # still LocalComplete
 
-    A = torch.randn(M, K, dtype=torch.float16, device="cuda")
+    A = torch.randn(M, K, dtype=torch.float16, device=get_current_device())
     B = tl.compile(kernel, out_idx=-1)(A)
     torch.testing.assert_close(B, A.float().sum(dim=1).to(torch.float16), atol=1e-2, rtol=1e-2)
 
@@ -591,7 +592,7 @@ def test_packed_accumulation_bf16_max():
     source = tl.compile(kernel, out_idx=-1).get_kernel_source()
     assert "_pk" in source, source
 
-    A = torch.randn(M, K, dtype=torch.bfloat16, device="cuda")
+    A = torch.randn(M, K, dtype=torch.bfloat16, device=get_current_device())
     B = tl.compile(kernel, out_idx=-1)(A)
     torch.testing.assert_close(B, A.max(dim=1).values, atol=0, rtol=0)
 
@@ -609,7 +610,7 @@ def test_differential_packed_vs_baseline_fp16(force_baseline):
     (fp16 sum: same contribution multiset up to reassociation)."""
     M, K, threads = 32, 64, 128
     configs = _FORCE_BASELINE if force_baseline else None
-    A = torch.randn(M, K, dtype=torch.float16, device="cuda")
+    A = torch.randn(M, K, dtype=torch.float16, device=get_current_device())
     B = tl.compile(_rowsum_kernel(M, K, threads, T.float16), out_idx=-1, pass_configs=configs)(A)
     torch.testing.assert_close(B, A.float().sum(dim=1).to(torch.float16), atol=1e-2, rtol=1e-2)
 
@@ -659,7 +660,7 @@ def test_bitwise_reduce(op, force_baseline):
     commutative and exact)."""
     M, K, threads = 16, 64, 128
     configs = _FORCE_BASELINE if force_baseline else None
-    A = torch.randint(0, 2**31 - 1, (M, K), dtype=torch.int32, device="cuda")
+    A = torch.randint(0, 2**31 - 1, (M, K), dtype=torch.int32, device=get_current_device())
     B = tl.compile(_bitwise_rowreduce_kernel(M, K, threads, op), out_idx=-1, pass_configs=configs)(A)
     torch.testing.assert_close(B, _bitwise_ref(A, op), atol=0, rtol=0)
 
@@ -898,7 +899,7 @@ def test_epoch_inside_serial_loop_online_softmax():
             if T.get_thread_binding() == 0:
                 B[0] = T.log(running_sum[0]) + running_max[0]
 
-    A = torch.randn(K, dtype=torch.float32, device="cuda")
+    A = torch.randn(K, dtype=torch.float32, device=get_current_device())
     B = tl.compile(kernel, out_idx=-1)(A)
     torch.testing.assert_close(B, torch.logsumexp(A, dim=0).reshape(1), atol=1e-4, rtol=1e-4)
 
@@ -929,7 +930,7 @@ def test_epoch_inside_pipelined_loop():
             if T.get_thread_binding() == 0:
                 B[0] = running_max[0]
 
-    A = torch.randn(K, dtype=torch.float32, device="cuda")
+    A = torch.randn(K, dtype=torch.float32, device=get_current_device())
     B = tl.compile(
         kernel,
         out_idx=-1,
@@ -959,9 +960,9 @@ def test_epoch_inside_uniform_conditional():
             if T.get_thread_binding() == 0:
                 B[bx] = result[0]
 
-    A = torch.arange(1, extent + 1, dtype=torch.float32, device="cuda")
+    A = torch.arange(1, extent + 1, dtype=torch.float32, device=get_current_device())
     B = tl.compile(kernel, out_idx=-1)(A)
-    expected = torch.stack([A.sum(), torch.zeros((), device="cuda")])
+    expected = torch.stack([A.sum(), torch.zeros((), device=get_current_device())])
     torch.testing.assert_close(B, expected, atol=0, rtol=0)
 
 
@@ -988,7 +989,7 @@ def test_seed_captured_at_init_site():
             if T.get_thread_binding() == 0:
                 B[0] = result[0]
 
-    A = torch.arange(1, extent + 1, dtype=torch.float32, device="cuda")
+    A = torch.arange(1, extent + 1, dtype=torch.float32, device=get_current_device())
     B = tl.compile(kernel, out_idx=-1)(A)
     torch.testing.assert_close(B, (A.sum() + 5.0).reshape(1), atol=0, rtol=0)
 
@@ -1046,10 +1047,10 @@ def test_finalize_in_conditional_refinement():
                 if T.get_thread_binding() == 0:
                     B[bx] = result[0]
 
-    A = torch.arange(1, extent + 1, dtype=torch.float32, device="cuda")
-    S = torch.tensor([-1, 1], dtype=torch.int32, device="cuda")
+    A = torch.arange(1, extent + 1, dtype=torch.float32, device=get_current_device())
+    S = torch.tensor([-1, 1], dtype=torch.int32, device=get_current_device())
     B = tl.compile(kernel, out_idx=-1)(A, S)
-    expected = torch.stack([torch.zeros((), device="cuda"), A.sum()])
+    expected = torch.stack([torch.zeros((), device=get_current_device()), A.sum()])
     torch.testing.assert_close(B, expected, atol=0, rtol=0)
 
 
@@ -1094,10 +1095,22 @@ def test_reject_finalize_in_extra_loop():
 # indices everywhere and a replica-zero guard on the global store.
 
 
-def _assert_static_wide_publication(source, local_arrays):
+def _thread_x(source):
+    """The x thread index as spelled in CUDA or XPU (SYCL) kernel source, as a regex."""
+    return r"__tl_item\.get_local_id\(2\)" if "__tl_item" in source else r"threadIdx\.x"
+
+
+def _assert_publication_by_thread_0(source, local_arrays):
+    """Local arrays are indexed statically, and thread 0 publishes."""
+    tx = _thread_x(source)
+    thread_index = tx.split(r"\.", 1)[0]
     for name in local_arrays:
-        assert not re.search(rf"\b{name}\[[^\]\n]*threadIdx", source), source
-    assert "if (((int)threadIdx.x) == 0)" in source, source
+        assert not re.search(rf"\b{name}\[[^\]\n]*{thread_index}", source), source
+    assert re.search(rf"if \(\(\(int\){tx}\) == 0\)", source), source
+
+
+def _assert_static_wide_publication(source, local_arrays):
+    _assert_publication_by_thread_0(source, local_arrays)
 
 
 def _wide_plan_outer_product_kernel(K=256, threads=128):
@@ -1132,8 +1145,8 @@ def test_wide_plan_finalize_publication_static_indices_2d():
     kernel = tl.compile(_wide_plan_outer_product_kernel(K), out_idx=-1)
     _assert_static_wide_publication(kernel.get_kernel_source(), ["acc", "result"])
 
-    A = torch.randn(4, K, dtype=torch.float32, device="cuda")
-    A2 = torch.randn(4, K, dtype=torch.float32, device="cuda")
+    A = torch.randn(4, K, dtype=torch.float32, device=get_current_device())
+    A2 = torch.randn(4, K, dtype=torch.float32, device=get_current_device())
     B = kernel(A, A2)
     torch.testing.assert_close(B, A @ A2.T, atol=1e-2, rtol=1e-2)
 
@@ -1158,7 +1171,7 @@ def test_wide_plan_finalize_publication_static_indices_1d():
     compiled = tl.compile(kernel, out_idx=-1)
     _assert_static_wide_publication(compiled.get_kernel_source(), ["acc", "result"])
 
-    A = torch.randn(4, K, dtype=torch.float32, device="cuda")
+    A = torch.randn(4, K, dtype=torch.float32, device=get_current_device())
     B = compiled(A)
     torch.testing.assert_close(B, A.sum(dim=1), atol=1e-2, rtol=1e-2)
 
@@ -1191,8 +1204,8 @@ def test_wide_plan_finalize_publication_legacy_entry():
     compiled = tl.compile(kernel, out_idx=-1)
     _assert_static_wide_publication(compiled.get_kernel_source(), ["acc", "acc_result"])
 
-    A = torch.randn(4, K, dtype=torch.float32, device="cuda")
-    A2 = torch.randn(4, K, dtype=torch.float32, device="cuda")
+    A = torch.randn(4, K, dtype=torch.float32, device=get_current_device())
+    A2 = torch.randn(4, K, dtype=torch.float32, device=get_current_device())
     B = compiled(A, A2)
     torch.testing.assert_close(B, A @ A2.T, atol=1e-2, rtol=1e-2)
 
@@ -1229,8 +1242,8 @@ def test_wide_plan_finalize_staged_chain_override():
     compiled = tl.compile(kernel, out_idx=-1)
     _assert_static_wide_publication(compiled.get_kernel_source(), ["acc", "result", "staged"])
 
-    A = torch.randn(4, K, dtype=torch.float32, device="cuda")
-    A2 = torch.randn(4, K, dtype=torch.float32, device="cuda")
+    A = torch.randn(4, K, dtype=torch.float32, device=get_current_device())
+    A2 = torch.randn(4, K, dtype=torch.float32, device=get_current_device())
     B = compiled(A, A2)
     torch.testing.assert_close(B, (A @ A2.T).to(torch.float16), atol=1e-1, rtol=1e-2)
 
@@ -1274,11 +1287,10 @@ def test_wide_steering_static_accumulator_with_compute_consumer():
 
     compiled = tl.compile(kernel, out_idx=[-2, -1])
     source = compiled.get_kernel_source()
-    assert not re.search(r"\bacc\[[^\]\n]*threadIdx", source), source
-    assert "if (((int)threadIdx.x) == 0)" in source, source
+    _assert_publication_by_thread_0(source, ["acc"])
 
-    A = torch.randn(4, K, dtype=torch.float32, device="cuda")
-    A2 = torch.randn(4, K, dtype=torch.float32, device="cuda")
+    A = torch.randn(4, K, dtype=torch.float32, device=get_current_device())
+    A2 = torch.randn(4, K, dtype=torch.float32, device=get_current_device())
     B, C = compiled(A, A2)
     ref = A @ A2.T
     torch.testing.assert_close(B, ref, atol=1e-2, rtol=1e-2)
@@ -1317,7 +1329,7 @@ def test_narrow_steering_dst_compute_consumer():
     assert "SumOp, 16" in source, source  # collective over the K-splits only
     assert "workspace" not in source, source
 
-    A = torch.randn(M, K, dtype=torch.float32, device="cuda")
+    A = torch.randn(M, K, dtype=torch.float32, device=get_current_device())
     C = compiled(A)
     torch.testing.assert_close(C, A.sum(dim=1) * 2, atol=1e-3, rtol=1e-3)
 
@@ -1361,8 +1373,8 @@ def test_annotated_dst_not_steered():
     source = compiled.get_kernel_source()
     assert "float result[1];" in source, source
 
-    A = torch.randn(4, K, dtype=torch.float32, device="cuda")
-    A2 = torch.randn(4, K, dtype=torch.float32, device="cuda")
+    A = torch.randn(4, K, dtype=torch.float32, device=get_current_device())
+    A2 = torch.randn(4, K, dtype=torch.float32, device=get_current_device())
     B, C = compiled(A, A2)
     ref = A @ A2.T
     torch.testing.assert_close(B, ref, atol=1e-2, rtol=1e-2)
@@ -1407,8 +1419,8 @@ def test_narrow_steering_unsatisfiable_falls_back_wide():
     assert f"float result[{M}];" in source, source
     assert re.search(r"SumOp, 256", source), source
 
-    A = torch.randn(M, K, dtype=torch.float32, device="cuda")
-    O = torch.randn(M, dtype=torch.float32, device="cuda")
+    A = torch.randn(M, K, dtype=torch.float32, device=get_current_device())
+    O = torch.randn(M, dtype=torch.float32, device=get_current_device())
     C = compiled(A, O)
     torch.testing.assert_close(C, A.sum(dim=1) * 2 + O, atol=1e-2, rtol=1e-2)
 
@@ -1423,6 +1435,14 @@ def test_narrow_steering_unsatisfiable_falls_back_wide():
 # ---------------------------------------------------------------------------
 
 _VECTOR_RMW_RE = r"float\d+ v\w* = \*\(float\d+\*\)\(acc"
+# XPU also declares a vector load of `acc` for the finalize publish copy (a
+# bare load), so there a vectorized RMW is the load combined with the update
+# operand in the same declaration.
+_XPU_VECTOR_RMW_RE = r"float\d+ v\w* = \*\(float\d+\*\)\(acc[^;\n]*\) [-+*/] "
+
+
+def _has_vector_rmw(source):
+    return re.search(_XPU_VECTOR_RMW_RE if "__tl_item" in source else _VECTOR_RMW_RE, source) is not None
 
 
 def _contiguous_update_kernel(M, threads, dtype, run, op="sum"):
@@ -1450,8 +1470,8 @@ def test_update_vectorizes_on_contiguous_layout():
     M, threads = 512, 128
     kern = tl.compile(_contiguous_update_kernel(M, threads, T.float32, run=4), out_idx=-1)
     src = kern.get_kernel_source()
-    assert re.search(_VECTOR_RMW_RE, src), src
-    A = torch.randn(M, dtype=torch.float32, device="cuda")
+    assert _has_vector_rmw(src), src
+    A = torch.randn(M, dtype=torch.float32, device=get_current_device())
     torch.testing.assert_close(kern(A), A, atol=0, rtol=0)
 
 
@@ -1466,8 +1486,8 @@ def test_update_vectorizes_wide_plan():
         pass_configs={tilelang.PassConfigKey.TL_REDUCER_FORCE_BASELINE: True},
     )
     src = kern.get_kernel_source()
-    assert re.search(_VECTOR_RMW_RE, src), src
-    A = torch.randn(M, dtype=torch.float32, device="cuda")
+    assert _has_vector_rmw(src), src
+    A = torch.randn(M, dtype=torch.float32, device=get_current_device())
     torch.testing.assert_close(kern(A), A, atol=0, rtol=0)
 
 
@@ -1496,7 +1516,7 @@ def test_update_vectorize_attempt_keeps_replica_guard():
         out_idx=-1,
         pass_configs={tilelang.PassConfigKey.TL_REDUCER_FORCE_BASELINE: True},
     )
-    A = torch.arange(1, extent + 1, dtype=torch.float32, device="cuda")
+    A = torch.arange(1, extent + 1, dtype=torch.float32, device=get_current_device())
     torch.testing.assert_close(kern(A), A.sum().reshape(1), atol=0, rtol=0)
 
 
@@ -1522,8 +1542,8 @@ def test_update_reduction_axis_stays_scalar():
 
     kern = tl.compile(kernel, out_idx=-1)
     src = kern.get_kernel_source()
-    assert re.search(_VECTOR_RMW_RE, src) is None, src
-    A = torch.arange(M * K, dtype=torch.float32, device="cuda").reshape(M, K)
+    assert not _has_vector_rmw(src), src
+    A = torch.arange(M * K, dtype=torch.float32, device=get_current_device()).reshape(M, K)
     torch.testing.assert_close(kern(A), A.sum(dim=1), atol=0, rtol=0)
 
 
@@ -1538,7 +1558,7 @@ def test_update_packed_fp16(op, packed_fn):
     kern = tl.compile(_contiguous_update_kernel(M, threads, T.float16, run=4, op=op), out_idx=-1)
     src = kern.get_kernel_source()
     assert packed_fn in src, src
-    A = torch.randn(M, dtype=torch.float16, device="cuda")
+    A = torch.randn(M, dtype=torch.float16, device=get_current_device())
     torch.testing.assert_close(kern(A), A, atol=0, rtol=0)
 
 
@@ -1579,8 +1599,8 @@ def test_partial_layout_widen_on_disagreeing_sites():
             T.finalize_reducer(acc, result)
             T.copy(result, C)
 
-    A = torch.randn(M, 4, dtype=torch.float32, device="cuda")
-    B = torch.randn(M, 8, dtype=torch.float32, device="cuda")
+    A = torch.randn(M, 4, dtype=torch.float32, device=get_current_device())
+    B = torch.randn(M, 8, dtype=torch.float32, device=get_current_device())
     C = tl.compile(kernel, out_idx=-1)(A, B)
     torch.testing.assert_close(C, A.sum(dim=1) + B.sum(dim=1), atol=1e-5, rtol=1e-5)
 
@@ -1602,7 +1622,7 @@ def test_zero_update_epoch_wide_floor():
                 B[0] = result[0]
 
     B = tl.compile(kernel, out_idx=-1)()
-    torch.testing.assert_close(B, torch.full((1,), 3.5, dtype=torch.float32, device="cuda"), atol=0, rtol=0)
+    torch.testing.assert_close(B, torch.full((1,), 3.5, dtype=torch.float32, device=get_current_device()), atol=0, rtol=0)
 
 
 def _annotated_partial_kernel(annotate: bool, lanes: int):
@@ -1653,7 +1673,7 @@ def test_annotated_partial_middle_plan():
     kern = tl.compile(_annotated_partial_kernel(annotate=True, lanes=4), out_idx=-1, pass_configs=_ANNOTATED_PARTIAL_CONFIGS)
     src = kern.get_kernel_source()
     assert "AllReduce<tl::SumOp, 4," in src, src
-    A = torch.randn(32, 32, dtype=torch.float32, device="cuda")
+    A = torch.randn(32, 32, dtype=torch.float32, device=get_current_device())
     torch.testing.assert_close(kern(A), A.sum(dim=1), atol=1e-5, rtol=1e-5)
 
 
@@ -1666,7 +1686,7 @@ def test_annotated_partial_steers_inputs():
     pinned = tl.compile(_annotated_partial_kernel(annotate=True, lanes=4), out_idx=-1, pass_configs=_ANNOTATED_PARTIAL_CONFIGS)
     assert "AllReduce<tl::SumOp, 8," in base.get_kernel_source(), base.get_kernel_source()
     assert "AllReduce<tl::SumOp, 4," in pinned.get_kernel_source(), pinned.get_kernel_source()
-    A = torch.randn(32, 32, dtype=torch.float32, device="cuda")
+    A = torch.randn(32, 32, dtype=torch.float32, device=get_current_device())
     torch.testing.assert_close(base(A), A.sum(dim=1), atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(pinned(A), A.sum(dim=1), atol=1e-5, rtol=1e-5)
 
@@ -1715,7 +1735,6 @@ def test_annotate_plain_fragment_on_reducer_raises():
     M, threads = 32, 128
 
     def build():
-
         @T.prim_func
         def kernel(A: T.Tensor((M,), T.float32), B: T.Tensor((M,), T.float32)):
             with T.Kernel(1, threads=threads):
@@ -1768,7 +1787,7 @@ def test_annotated_dst_incompatible_unconstrained_chain_overridden():
     src = kern.get_kernel_source()
     assert "SumOp, 8," in src, src  # narrow plan survives the override
     assert f"SumOp, {threads}" not in src, src
-    A = torch.randn(M, K, dtype=torch.float32, device="cuda")
+    A = torch.randn(M, K, dtype=torch.float32, device=get_current_device())
     torch.testing.assert_close(kern(A), A.sum(dim=1), atol=1e-5, rtol=1e-5)
 
 
@@ -1832,8 +1851,8 @@ def test_same_storage_different_combine_widens_at_commit():
 
     kern = tl.compile(kernel, out_idx=-1)
     assert f"SumOp, {threads}" in kern.get_kernel_source(), kern.get_kernel_source()
-    A = torch.arange(1, 9, dtype=torch.float32, device="cuda")
-    B = torch.arange(1, 17, dtype=torch.float32, device="cuda")
+    A = torch.arange(1, 9, dtype=torch.float32, device=get_current_device())
+    B = torch.arange(1, 17, dtype=torch.float32, device=get_current_device())
     C = kern(A, B)
     torch.testing.assert_close(C, (A.sum() + B.sum()).reshape(1), atol=0, rtol=0)
 
@@ -1901,7 +1920,7 @@ def test_annotated_partial_copy_groups_pins_replicated_loop():
     src = kern.get_kernel_source()
     assert "AllReduce<tl::SumOp, 8," in src, src
     assert f"SumOp, {threads}" not in src, src
-    A = torch.arange(1, extent + 1, dtype=torch.float32, device="cuda")
+    A = torch.arange(1, extent + 1, dtype=torch.float32, device=get_current_device())
     torch.testing.assert_close(kern(A), A.sum().reshape(1), atol=0, rtol=0)
 
 
@@ -1914,7 +1933,7 @@ def test_annotated_partial_copy_groups_middle_plan():
     src = kern.get_kernel_source()
     assert "AllReduce<tl::SumOp, 4," in src, src
     assert "SumOp, 8," not in src, src
-    A = torch.arange(1, extent + 1, dtype=torch.float32, device="cuda")
+    A = torch.arange(1, extent + 1, dtype=torch.float32, device=get_current_device())
     torch.testing.assert_close(kern(A), A.sum().reshape(1), atol=0, rtol=0)
 
 
