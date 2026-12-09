@@ -2728,6 +2728,17 @@ def _bool_vector_loops(case, N=64):
     return main
 
 
+@pytest.mark.parametrize("case", ["copy", "compare", "not", "and", "cast"])
+def test_xpu_bool_vector_loops_source(case):
+    # ScalarizeBoolVectorLoops leaves no vector of bool (stored as signed
+    # char): each bool lane is its own access in an unrolled loop.
+    src = _lower_source(_bool_vector_loops(case))
+    body = src[src.index("void main_kernel(") :]
+    assert not re.search(r"\b(u?char|bool)\d+\b", body)
+    assert "for (int vec = 0; vec < 8; ++vec)" in body
+    assert "buf[vec] = ((signed char)(((bool)(M[((t * 8) + vec)]))));" in body
+
+
 @tilelang.testing.requires_xpu
 @pytest.mark.parametrize("case", ["copy", "compare", "not", "and", "cast"])
 def test_xpu_bool_vector_loops(case):
@@ -4003,8 +4014,7 @@ def test_xpu_analyzer_gemm():
     assert result.expected_tflops > 0 and result.expected_bandwidth_GBps == device.bandwidth[1] / 1000
 
 
-@tilelang.testing.requires_xpu
-def test_xpu_gemms_with_different_n_share_row_layout():
+def _two_gemm_row_sums(policy=T.GemmWarpPolicy.Square):
     # 64x64 and 64x32 GEMMs split 2x4 and 4x2 among 8 sub-groups (Square),
     # so their row sums sit on different threads and the loop adding them has
     # no layout. The pipeline retries with whole-row splits
@@ -4029,13 +4039,38 @@ def test_xpu_gemms_with_different_n_share_row_layout():
             T.copy(A, A_s)
             T.copy(B1, B1_s)
             T.copy(B2, B2_s)
-            T.gemm(A_s, B1_s, C1, clear_accum=True)
-            T.gemm(A_s, B2_s, C2, clear_accum=True)
+            T.gemm(A_s, B1_s, C1, clear_accum=True, policy=policy)
+            T.gemm(A_s, B2_s, C2, clear_accum=True, policy=policy)
             T.reduce_sum(C1, s1, dim=1)
             T.reduce_sum(C2, s2, dim=1)
             for i in T.Parallel(M):
                 Out[i] = s1[i] + s2[i]
 
+    return row_sums
+
+
+@pytest.mark.parametrize("policy", ["Square", "FullRow"])
+def test_xpu_full_row_split_retry_source(monkeypatch, policy):
+    # Only the Square kernel fails layout inference and is retried with
+    # GemmFullRowSplits; the retry gives the same code as FullRow.
+    retries = []
+    full_row_splits = tilelang.xpu.transform.GemmFullRowSplits
+
+    def counted():
+        retries.append(policy)
+        return full_row_splits()
+
+    monkeypatch.setattr(tilelang.xpu.transform, "GemmFullRowSplits", counted)
+    src = _lower_source(_two_gemm_row_sums(getattr(T.GemmWarpPolicy, policy)))
+    assert len(retries) == (policy == "Square")
+    monkeypatch.undo()
+    assert src == _lower_source(_two_gemm_row_sums(T.GemmWarpPolicy.FullRow))
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_gemms_with_different_n_share_row_layout():
+    M, N1, N2, K = 64, 64, 32, 64
+    row_sums = _two_gemm_row_sums()
     kernel = tilelang.compile(row_sums, target="xpu")
     a = torch.randn(M, K, dtype=torch.float16, device="xpu")
     b1 = torch.randn(K, N1, dtype=torch.float16, device="xpu")
