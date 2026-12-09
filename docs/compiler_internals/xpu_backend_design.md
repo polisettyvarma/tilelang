@@ -1614,6 +1614,19 @@ The atomics already are native relaxed `atomic_fadd` with no return value. Closi
 
 Gradients match float32 SDPA as before (3e-4 relative in fp16, 2.4e-3 in bf16). Larger work-groups do not help the original kernel: 256x32 on 512 threads takes 33 ms, and 128x32 on 512 threads fails layout inference.
 
+`example_mha_bwd_bshd_split_dq.py` is the same split in the bshd layout. `example_gqa_bwd_split_dq.py` also drops the dK/dV atomics (or per-group partial sums) of `example_gqa_bwd.py`: a dK/dV work-group takes one KV block of one KV head and runs a single pipelined loop over the query blocks of all `groups` query heads that share it, so dK and dV are summed in registers and written once. Full backward through the examples' autograd functions, B1 H32 S4096 D128 (GQA: 8 KV heads), 128x32 on 256 threads for both kernels, same run, ms (percent of SDPA backward), fp16 / bf16:
+
+| case | original | split dQ |
+| --- | --- | --- |
+| bshd non-causal | 27.36 (66%) / 27.31 (68%) | 19.79 (92%) / 19.78 (94%) |
+| bshd causal | 15.23 (130%) / 15.27 (131%) | 10.64 (186%) / 10.64 (188%) |
+| GQA non-causal, atomics | 26.96 (70%) / 26.86 (71%) | 21.80 (86%) / 21.77 (88%) |
+| GQA non-causal, partial sums | 31.02 (60%) / 30.91 (62%) | |
+| GQA causal, atomics | 15.15 (134%) / 15.14 (136%) | 13.15 (154%) / 13.12 (157%) |
+| GQA causal, partial sums | 17.09 (119%) / 17.05 (121%) | |
+
+GQA gradients match float32 SDPA as closely as the atomic version's (3e-4 relative in fp16, 2.5e-3 in bf16); the partial-sum version's dK and dV are slightly worse, from rounding each partial to fp16.
+
 **Rows read from global memory (2026-12-07).** Each iteration of the backward loop copies a 128-byte row of lse, and one of Δ, to shared memory before reading it element by element (`T.copy(lse[...], lse_shared)`). That costs a work-group barrier before each copy, so the previous iteration's reads finish, and one after it. The new pass `DirectGlobalReads` (`src/xpu/transform/direct_global_reads.cc`), run right after GemmGlobalOperands, replaces the reads with reads of the global row and drops the copy. Every sub-group reads the same few cache lines from L1. The backward loop goes from 4 to 2 barriers per iteration, and the kernel from 24.7 to 21.8 ms in fp16 and bf16 alike. The pass fires only when the buffer is at most 1 KB, is filled whole by one T.copy from a region provably inside the tensor, and is otherwise only read element by element in the statements that follow, with nothing in between writing the source. A read as a tile-op operand, such as `T.copy(row, row_frag)`, keeps the buffer, and so does a read stored to another shared buffer. That store needs the same barriers, so nothing is saved, and in a `T.Pipelined` loop it would become a copy from global memory that PipelinePlanning puts in an earlier stage than the buffer's other writers (an in-place `T.cumsum`, for example), which it rejects. Forward attention and the GEMMs have no such rows, so their kernels are unchanged. The backward examples end to end, B1 H32 S4096 D128, same run, ms (percent of SDPA):
 
 | example | fp16 before | fp16 after | bf16 before | bf16 after |

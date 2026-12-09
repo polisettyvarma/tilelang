@@ -3,6 +3,8 @@ import tilelang.testing
 
 import example_gqa_bwd
 import example_mha_bwd_bshd
+import example_mha_bwd_bshd_split_dq
+import example_gqa_bwd_split_dq
 import example_mha_bwd_bhsd
 import example_mha_bwd_bhsd_split_dq
 import example_gqa_fwd_bshd
@@ -33,6 +35,24 @@ def test_example_mha_bwd():
         D_HEAD=64,
         causal=False,
     )
+
+
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
+@pytest.mark.parametrize("causal", [False, True])
+def test_example_mha_bwd_bshd_split_dq(causal):
+    example_mha_bwd_bshd_split_dq.main(
+        BATCH=1,
+        H=16,
+        N_CTX=512,
+        D_HEAD=64,
+        causal=causal,
+    )
+
+
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
+@pytest.mark.parametrize("causal", [False, True])
+def test_example_gqa_bwd_split_dq(causal):
+    example_gqa_bwd_split_dq.main(causal=causal)
 
 
 @tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
