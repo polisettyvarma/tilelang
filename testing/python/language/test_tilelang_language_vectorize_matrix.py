@@ -180,8 +180,8 @@ def _fill_var_kernel(dtype, execution_backend=None):
     return factory()
 
 
-@tilelang.testing.requires_cuda
-@pytest.mark.parametrize("execution_backend", ["tvm_ffi", "nvrtc"])
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
+@pytest.mark.parametrize("execution_backend", ["tvm_ffi", pytest.param("nvrtc", marks=tilelang.testing.requires_cuda.marks())])
 def test_fill_scalar_var_fp32_numeric(execution_backend):
     """Preserve float32 bits when broadcasting into the 256-bit carrier."""
     kernel = _fill_var_kernel("float32", execution_backend=execution_backend)

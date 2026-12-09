@@ -214,14 +214,20 @@ def _reference(inputs, operation, clear):
     return result.to(inputs.dtype).to(torch.int64)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize(
     ("operation", "dtype"),
     [(operation, dtype) for operation in _REDUCERS for dtype in ("int32", "uint32")] + [("sum", "int16"), ("max", "uint16")],
 )
 @pytest.mark.parametrize(
     ("width", "batch", "clear", "execution_backend"),
-    [(32, 1, True, "auto"), (64, 1, False, "auto"), (128, 2, True, "auto"), (64, 2, False, "auto"), (64, 2, False, "nvrtc")],
+    [
+        (32, 1, True, "auto"),
+        (64, 1, False, "auto"),
+        (128, 2, True, "auto"),
+        (64, 2, False, "auto"),
+        pytest.param(64, 2, False, "nvrtc", marks=tilelang.testing.requires_cuda.marks()),
+    ],
 )
 def test_reduce_redux_integer_runtime(operation, dtype, width, batch, clear, execution_backend):
     generator = torch.Generator().manual_seed(42)
@@ -262,11 +268,17 @@ def test_reduce_single_round_cross_warp_ptx(width, scale, batch):
     assert ptx.count("st.shared") == ptx_64.count("st.shared")
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("operation", ["max", "min"])
 @pytest.mark.parametrize(
     ("dtype", "width", "execution_backend"),
-    [("float32", 32, "auto"), ("float32", 128, "auto"), ("float32", 32, "nvrtc"), ("float16", 32, "auto"), ("bfloat16", 128, "auto")],
+    [
+        ("float32", 32, "auto"),
+        ("float32", 128, "auto"),
+        pytest.param("float32", 32, "nvrtc", marks=tilelang.testing.requires_cuda.marks()),
+        ("float16", 32, "auto"),
+        ("bfloat16", 128, "auto"),
+    ],
 )
 def test_reduce_redux_float_runtime(operation, dtype, width, execution_backend):
     torch_dtype = getattr(torch, dtype)
