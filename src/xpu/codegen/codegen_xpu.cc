@@ -1959,6 +1959,12 @@ void CodeGenTileLangXPU::VisitStmt_(const AllocBufferNode *op) {
     PrintType(dtype, stream);
     stream << ' ' << vid << " = " << PrintExpr(init) << ";\n";
   } else {
+    // Other shared scopes name CUDA memories. LegalizeCUDAScopes maps or
+    // rejects them; a register array in their place would give each
+    // work-item its own copy of a buffer the work-group shares.
+    TVM_FFI_CHECK(scope.rfind("shared", 0) != 0, ValueError)
+        << "XPU backend does not support " << scope << " memory (buffer "
+        << op->buffer->name << ")";
     TVM_FFI_CHECK(opt_size.has_value() && opt_size.value() > 0, ValueError)
         << "XPU backend requires a constant-size allocation for "
         << op->buffer->name;

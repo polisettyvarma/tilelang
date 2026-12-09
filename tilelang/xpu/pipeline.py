@@ -48,6 +48,7 @@ def _infer_layouts(mod: IRModule) -> IRModule:
 
 def XPUPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tirx.transform.BindTarget(target)(mod)
+    mod = tilelang.xpu.transform.LegalizeCUDAScopes()(mod)
     mod = tilelang.transform.MaterializeKernelLaunch(
         lower_grid_binding=True, lower_thread_binding=True, default_threads=128, unsupported_annotations=["cluster_dims"]
     )(mod)

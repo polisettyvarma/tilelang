@@ -2860,6 +2860,95 @@ def test_xpu_sub_group_32_ops():
     torch.testing.assert_close(lanes, expected)
 
 
+def _rescaled_accumulator(accumulator, dtype=T.float16):
+    # A flash-attention-shaped accumulator: rescaled between the GEMMs that
+    # accumulate onto it, then read once more after the loop.
+    @T.prim_func
+    def main(
+        A: T.Tensor((4, 128, 64), dtype),
+        B: T.Tensor((4, 64, 64), dtype),
+        Scale: T.Tensor((4,), T.float32),
+        C: T.Tensor((128, 64), T.float32),
+    ):
+        with T.Kernel(1, threads=128):
+            A_shared = T.alloc_shared((128, 64), dtype)
+            B_shared = T.alloc_shared((64, 64), dtype)
+            C_acc = accumulator((128, 64), T.float32)
+            C_frag = T.alloc_fragment((128, 64), T.float32)
+            for k in T.Pipelined(4, num_stages=2):
+                T.copy(A[k, 0, 0], A_shared)
+                T.copy(B[k, 0, 0], B_shared)
+                if k > 0:
+                    T.copy(C_acc, C_frag)
+                    for i, j in T.Parallel(128, 64):
+                        C_frag[i, j] *= Scale[k]
+                    T.copy(C_frag, C_acc)
+                T.gemm(A_shared, B_shared, C_acc, transpose_B=True, clear_accum=k == 0)
+            T.copy(C_acc, C_frag)
+            T.copy(C_frag, C)
+
+    return main
+
+
+def _alloc_scopes(func):
+    scopes = []
+    tirx.stmt_functor.post_order_visit(
+        func.body, lambda n: scopes.extend(b.scope() for b in n.alloc_buffers) if isinstance(n, tirx.SBlock) else None
+    )
+    return scopes
+
+
+def test_xpu_tensor_memory_becomes_fragment():
+    # Tensor memory is a work-group-wide GEMM accumulator, which on XPU lives
+    # in registers: LegalizeCUDAScopes makes it a fragment, so the kernel
+    # compiles as if written with T.alloc_fragment.
+    func = _rescaled_accumulator(tilelang.language.alloc_tmem)
+    assert "shared.tmem" in _alloc_scopes(func)
+    mod = tilelang.xpu.transform.LegalizeCUDAScopes()(tvm.IRModule({"main": func}))
+    scopes = _alloc_scopes(mod["main"])
+    assert "shared.tmem" not in scopes and scopes.count("local.fragment") == 2
+    assert _lower_source(func) == _lower_source(_rescaled_accumulator(T.alloc_fragment))
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("dtype", [T.float16, T.bfloat16])
+def test_xpu_tensor_memory_accumulator(dtype):
+    kernel = tilelang.compile(_rescaled_accumulator(tilelang.language.alloc_tmem, dtype), target="xpu", out_idx=[3])
+    a = torch.randn((4, 128, 64), device="xpu", dtype=dtype.as_torch())
+    b = torch.randn((4, 64, 64), device="xpu", dtype=dtype.as_torch())
+    scale = torch.rand((4,), device="xpu") + 0.5
+    expected = torch.zeros((128, 64), device="xpu")
+    for k in range(4):
+        expected = expected * scale[k] + a[k].float() @ b[k].float().T
+    torch.testing.assert_close(kernel(a, b, scale), expected, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize(
+    "alloc,match",
+    [
+        (
+            tilelang.language.alloc_barrier,
+            r"T\.alloc_barrier \(CUDA mbarrier, buffer bar\) is not supported by the XPU backend: XPU has no mbarriers",
+        ),
+        (tilelang.language.alloc_cluster_barrier, r"T\.alloc_cluster_barrier \(buffer bar\) is not supported by the XPU backend"),
+    ],
+)
+def test_xpu_mbarriers_are_rejected(alloc, match):
+    @T.prim_func
+    def main(A: T.Tensor((128,), T.float32), C: T.Tensor((128,), T.float32)):
+        with T.Kernel(1, threads=128):
+            tx = T.get_thread_binding()
+            s = T.alloc_shared((128,), T.float32)
+            bar = alloc(128)
+            s[tx] = A[tx]
+            tilelang.language.mbarrier_arrive(bar[0])
+            tilelang.language.mbarrier_wait_parity(bar[0], 0)
+            C[tx] = s[127 - tx]
+
+    with pytest.raises(ValueError, match=match):
+        _lower_source(main)
+
+
 def _shuffle(op, lane, width):
     @T.prim_func
     def main(A: T.Tensor((32,), T.float32), B: T.Tensor((32,), T.float32)):

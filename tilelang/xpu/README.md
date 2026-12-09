@@ -222,8 +222,12 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
 - **`T.print`** uses the SYCL device printf. The output appears when the
   queue is synchronized, for example by
   `torch.xpu.current_stream().synchronize()`.
+- **Tensor memory.** `T.alloc_tmem` buffers become fragments: a kernel that
+  accumulates `T.gemm` into tensor memory and moves it with `T.copy` runs as
+  if written with `T.alloc_fragment`.
 - **Not supported:** Hopper and Blackwell features (TMA, WGMMA,
-  TCGEN05, `gemm_sp`, block-scaled GEMMs), host-mapped tensors, and the
+  TCGEN05, `gemm_sp`, block-scaled GEMMs), mbarriers (`T.alloc_barrier`,
+  `T.alloc_cluster_barrier`; use `T.sync_threads`), host-mapped tensors, and the
   `cupti` and `cudagraph` profiler backends. Use `backend="event"` or
   `backend="wall"` with `do_bench`. nvcc-only compile flags passed in
   `compile_flags` are dropped with a warning.

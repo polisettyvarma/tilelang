@@ -109,3 +109,19 @@ def ScalarizeBoolVectorLoops():
     fpass : tvm.transform.Pass
     """
     return _ffi_api.ScalarizeBoolVectorLoops()  # type: ignore
+
+
+def LegalizeCUDAScopes():
+    """Make T.alloc_tmem buffers fragments; reject CUDA mbarriers.
+
+    Tensor memory is a work-group-wide T.gemm accumulator, which on XPU lives
+    in registers, so its buffers become local.fragment before layout
+    inference. T.alloc_barrier and T.alloc_cluster_barrier raise a ValueError:
+    XPU has no mbarriers or thread-block clusters
+    (src/xpu/transform/legalize_cuda_scopes.cc). Runs first.
+
+    Returns
+    -------
+    fpass : tvm.transform.Pass
+    """
+    return _ffi_api.LegalizeCUDAScopes()  # type: ignore
