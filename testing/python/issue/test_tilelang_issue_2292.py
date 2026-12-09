@@ -2,6 +2,7 @@ import torch
 
 import tilelang
 import tilelang.language as T
+from tilelang.utils.device import get_current_device
 
 
 @tilelang.jit(
@@ -43,13 +44,13 @@ def _fp4_lazy_kernel():
 
 
 def _assert_runs_packed_fp4_storage(kernel, dtype):
-    tensor = torch.empty((256, 256), dtype=dtype, device="cuda")
+    tensor = torch.empty((256, 256), dtype=dtype, device=get_current_device())
     kernel(tensor)
-    torch.cuda.synchronize()
+    torch.get_device_module(tensor.device).synchronize()
 
 
 def _assert_accepts_packed_fp4_storage(kernel):
-    assert torch.cuda.is_available()
+    assert get_current_device() is not None
     assert hasattr(torch, "float4_e2m1fn_x2")
 
     _assert_runs_packed_fp4_storage(kernel, torch.int8)
