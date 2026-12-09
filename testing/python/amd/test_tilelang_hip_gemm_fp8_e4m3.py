@@ -8,6 +8,7 @@ import tilelang.testing
 import tilelang.language as T
 from tilelang import tvm
 from tilelang.language.fp8 import determine_fp8_type
+from tilelang.utils.device import IS_XPU, get_current_device
 
 
 def _gemm(M, N, K, dtype):
@@ -39,18 +40,19 @@ def test_gemm_fp8_e4m3_lower(mcpu, dtype):
     assert "__builtin_amdgcn_mfma_f32_16x16x32_fp8_fp8(*(((long*)" in src
 
 
-@tilelang.testing.requires_cdna
+@tilelang.testing.requires_cdna_or_xpu
 @pytest.mark.parametrize("M, N, K", [(64, 64, 32), (128, 128, 128)])
 def test_gemm_fp8_e4m3_correctness(M, N, K):
-    arch = torch.cuda.get_device_properties(0).gcnArchName
-    if not arch.startswith(("gfx94", "gfx95")):
-        pytest.skip(f"FP8 MFMA requires gfx94x/gfx950, got {arch}")
+    if not IS_XPU:
+        arch = torch.cuda.get_device_properties(0).gcnArchName
+        if not arch.startswith(("gfx94", "gfx95")):
+            pytest.skip(f"FP8 MFMA requires gfx94x/gfx950, got {arch}")
     kernel = tilelang.compile(_gemm(M, N, K, T.float8_e4m3))
     # fp8_e4_t is the device-native E4M3 encoding (FNUZ on gfx942, OCP on gfx950).
     fp8 = getattr(torch, str(determine_fp8_type("e4m3")))
-    A = torch.randn(M, K, device="cuda").to(fp8)
-    B = torch.randn(K, N, device="cuda").to(fp8)
-    C = torch.empty(M, N, device="cuda", dtype=torch.float32)
+    A = torch.randn(M, K, device=get_current_device()).to(fp8)
+    B = torch.randn(K, N, device=get_current_device()).to(fp8)
+    C = torch.empty(M, N, device=get_current_device(), dtype=torch.float32)
     kernel(A, B, C)
     ref = A.to(torch.float32) @ B.to(torch.float32)
     torch.testing.assert_close(C, ref, rtol=1e-2, atol=1e-2)

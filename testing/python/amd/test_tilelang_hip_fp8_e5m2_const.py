@@ -8,6 +8,7 @@ import tilelang.testing
 import tilelang.language as T
 from tilelang import tvm
 from tilelang.language.fp8 import determine_fp8_type
+from tilelang.utils.device import get_current_device
 
 
 def _clear(dtype):
@@ -58,21 +59,21 @@ def test_fp8_e5m2_const_lower(mcpu, dtype, kernel):
     assert "fp8_e5_t(" in src
 
 
-@tilelang.testing.requires_cdna
+@tilelang.testing.requires_cdna_or_xpu
 def test_fp8_e5m2_const_correctness():
     dtype = determine_fp8_type("e5m2")
     torch_dtype = getattr(torch, str(dtype))
 
-    O = torch.full((128,), 7.0, device="cuda").to(torch_dtype)
+    O = torch.full((128,), 7.0, device=get_current_device()).to(torch_dtype)
     tilelang.compile(_clear(dtype))(O)
     assert (O.float() == 0).all()
 
-    O = torch.zeros(2048, device="cuda").to(torch_dtype)
+    O = torch.zeros(2048, device=get_current_device()).to(torch_dtype)
     tilelang.compile(_fill(dtype))(O)
     assert (O.float() == 1.5).all()
 
-    X = torch.randn(100, 64, device="cuda").to(torch_dtype)
-    O = torch.full((128, 64), 7.0, device="cuda").to(torch_dtype)
+    X = torch.randn(100, 64, device=get_current_device()).to(torch_dtype)
+    O = torch.full((128, 64), 7.0, device=get_current_device()).to(torch_dtype)
     tilelang.compile(_masked_copy(dtype))(X, O)
     assert torch.equal(O[:100].float(), X.float())
     assert (O[100:].float() == 0).all()
