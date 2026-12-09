@@ -5,6 +5,29 @@ import tilelang.language as T
 import torch
 from tvm import tirx
 import tilelang.testing
+from tilelang.utils.device import IS_CUDA, IS_XPU, get_current_device
+
+# The shuffle kernels exchange values across 32 lanes. Intel XPU sub-groups
+# are 16 lanes unless the target asks for 32.
+TARGET = {"kind": "xpu", "thread_warp_size": 32} if IS_XPU and not IS_CUDA else None
+
+# XPU (SYCL) source calls tl:: shuffle helpers where CUDA calls the intrinsics.
+_XPU_TO_CUDA_SHFL = {
+    "tl::shfl(": "__shfl_sync(",
+    "tl::shfl_xor(": "__shfl_xor_sync(",
+    "tl::shfl_down(": "__shfl_down_sync(",
+    "tl::shfl_up(": "__shfl_up_sync(",
+}
+
+
+def _kernel_body(source):
+    """The kernel body, with XPU shuffle spellings replaced by CUDA ones."""
+    if "TL_XPU_KERNEL" in source:
+        body = source[source.rindex("TL_XPU_KERNEL") :]
+        for xpu, cuda in _XPU_TO_CUDA_SHFL.items():
+            body = body.replace(xpu, cuda)
+        return body
+    return source[source.rindex("__global__") :]
 
 
 @tilelang.jit
@@ -36,7 +59,7 @@ def test_warp_sync():
     assert b[0] == -1
 
 
-@tilelang.jit
+@tilelang.jit(target=TARGET)
 def kernel_with_shfl_sync():
     @T.prim_func
     def main(
@@ -51,11 +74,11 @@ def kernel_with_shfl_sync():
     return main
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_shfl_sync():
-    a = torch.empty((32), device="cuda", dtype=torch.int32)
+    a = torch.empty((32), device=get_current_device(), dtype=torch.int32)
     kernel = kernel_with_shfl_sync()
-    assert "__shfl_sync" in kernel.get_kernel_source()
+    assert "__shfl_sync" in _kernel_body(kernel.get_kernel_source())
     kernel(a)
     assert torch.all(a == 310)
 
@@ -152,22 +175,22 @@ def shfl_all_ops_kernel(dtype):
     return main
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("dtype", [T.float16, T.bfloat16, T.float8_e4m3, T.float8_e5m2])
 def test_shfl_narrow_float_dtypes(dtype):
-    kernel = tilelang.compile(shfl_all_ops_kernel(dtype))
+    kernel = tilelang.compile(shfl_all_ops_kernel(dtype), target=TARGET)
     source = kernel.get_kernel_source()
 
-    values = torch.tensor(LANE_VALUES, device="cuda", dtype=torch.float32)
+    values = torch.tensor(LANE_VALUES, device=get_current_device(), dtype=torch.float32)
     torch_dtype = dtype.as_torch()
     rows = len(SHFL_TEMP_OPS) + len(SHFL_INLINE_OPS)
     # out_idx would rebuild a torch tensor from float8 DLPack, unsupported on some versions.
-    b = torch.empty(rows, 32, device="cuda", dtype=torch_dtype)
+    b = torch.empty(rows, 32, device=get_current_device(), dtype=torch_dtype)
     kernel(values.to(torch_dtype), b)
 
     # Both shapes must still reach the raw builtin, or these overloads stop being
     # covered. Count in the kernel body, not the preamble.
-    body = source[source.rindex("__global__") :]
+    body = _kernel_body(source)
     for builtin, _ in SHFL_TEMP_OPS:
         assert body.count(f"{builtin}(") == 2
 
