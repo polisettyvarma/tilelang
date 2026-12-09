@@ -407,7 +407,7 @@ def test_disk_cache_load_failure_propagates(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match="bad host executable"):
         cache._load_kernel_from_disk(
             key,
-            backend_context=create_backend_context("cuda", execution_backend="tvm_ffi"),
+            backend_context=create_backend_context({"kind": "cuda", "arch": "sm_90a"}, execution_backend="tvm_ffi"),
             out_idx=[0],
             pass_configs=None,
             compile_flags=None,
