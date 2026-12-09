@@ -6,6 +6,7 @@ import tilelang.language as language
 import tilelang.testing
 from tilelang import tvm
 from tilelang.contrib import nvcc
+from tilelang.utils.device import get_current_device
 
 
 _REDUCERS = {
@@ -230,7 +231,7 @@ def test_reduce_redux_integer_runtime(operation, dtype, width, batch, clear, exe
     inputs = torch.randint(lower, upper, (4, width, 1), generator=generator, dtype=torch.int64)
     inputs[:, 0, 0] = lower
     inputs[:, 1, 0] = upper - 1
-    inputs = inputs.to(getattr(torch, dtype)).cuda()
+    inputs = inputs.to(getattr(torch, dtype)).to(get_current_device())
     compiled = tilelang.compile(
         _make_kernel(operation, dtype, width, batch=batch, clear=clear), out_idx=-1, execution_backend=execution_backend
     )
@@ -238,13 +239,13 @@ def test_reduce_redux_integer_runtime(operation, dtype, width, batch, clear, exe
     torch.testing.assert_close(actual.cpu().to(torch.int64), _reference(inputs, operation, clear), rtol=0, atol=0)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize(
     ("width", "scale", "thread_offset"),
     [(16, 1, 0), (32, 2, 0), (64, 1, 32), (256, 1, 0), (128, 2, 0), (64, 4, 0), (32, 8, 0), (16, 16, 0), (8, 32, 0)],
 )
 def test_reduce_redux_layout_runtime(width, scale, thread_offset):
-    inputs = torch.arange(4 * width * scale, dtype=torch.int32).reshape(4, width, scale).cuda()
+    inputs = torch.arange(4 * width * scale, dtype=torch.int32).reshape(4, width, scale).to(get_current_device())
     compiled = tilelang.compile(_make_kernel("sum", "int32", width, scale=scale, thread_offset=thread_offset), out_idx=-1)
     torch.testing.assert_close(compiled(inputs).cpu().to(torch.int64), _reference(inputs, "sum", True), rtol=0, atol=0)
 
@@ -269,7 +270,7 @@ def test_reduce_single_round_cross_warp_ptx(width, scale, batch):
 )
 def test_reduce_redux_float_runtime(operation, dtype, width, execution_backend):
     torch_dtype = getattr(torch, dtype)
-    inputs = torch.zeros((4, width, 1), dtype=torch_dtype, device="cuda")
+    inputs = torch.zeros((4, width, 1), dtype=torch_dtype, device=get_current_device())
     inputs[0, :, 0] = float("nan")
     inputs[0, 1, 0] = 3.0
     inputs[1, 0, 0] = float("inf")
@@ -280,7 +281,7 @@ def test_reduce_redux_float_runtime(operation, dtype, width, execution_backend):
     compiled = tilelang.compile(_make_kernel(operation, dtype, width), out_idx=-1, execution_backend=execution_backend)
     actual = compiled(inputs)
     expected = torch.tensor(
-        [[3.0], [float("inf") if operation == "max" else -float("inf")], [-0.0], [0.0]], dtype=torch_dtype, device="cuda"
+        [[3.0], [float("inf") if operation == "max" else -float("inf")], [-0.0], [0.0]], dtype=torch_dtype, device=get_current_device()
     )
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     assert torch.signbit(actual[2]).all()

@@ -9,6 +9,7 @@ import tilelang
 import tilelang.language as T
 import tilelang.testing
 from tilelang.layout import Layout
+from tilelang.utils.device import get_current_device
 
 REJECT_MATCH = r"Shared buffer `shared` has symbolic extent"
 
@@ -47,7 +48,7 @@ def test_inferred_layout_on_symbolic_shared_rejected():
         tilelang.compile(kernel, out_idx=[1])
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_symbolic_shared_without_layout_still_compiles():
     m = T.dynamic("m")
 
@@ -60,7 +61,7 @@ def test_symbolic_shared_without_layout_still_compiles():
 
     compiled = tilelang.compile(kernel, out_idx=[1])
     for length in (7, 17):
-        a = torch.randn((length, 256), device="cuda", dtype=torch.float16)
+        a = torch.randn((length, 256), device=get_current_device(), dtype=torch.float16)
         torch.testing.assert_close(compiled(a), a, rtol=0, atol=0)
 
 

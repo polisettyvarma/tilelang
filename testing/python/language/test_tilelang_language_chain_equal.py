@@ -1,6 +1,7 @@
 import tilelang
 import tilelang.testing
 import tilelang.language as T
+from tilelang.utils.device import get_current_device
 import torch
 
 
@@ -24,9 +25,9 @@ def chain_equal(N, block_size, dtype=T.float32):
 
 def run_chain_equal(N=128, block_size=64, dtype=T.float32):
     kernel = chain_equal(N, block_size, dtype)
-    A = torch.zeros((N,), dtype=torch.float32, device="cuda")
-    B = torch.zeros((N,), dtype=torch.float32, device="cuda")
-    C = torch.zeros((N,), dtype=torch.float32, device="cuda")
+    A = torch.zeros((N,), dtype=torch.float32, device=get_current_device())
+    B = torch.zeros((N,), dtype=torch.float32, device=get_current_device())
+    C = torch.zeros((N,), dtype=torch.float32, device=get_current_device())
     kernel(A, B, C)
     ref = torch.ones_like(A)
     torch.testing.assert_close(A, ref)
@@ -34,7 +35,7 @@ def run_chain_equal(N=128, block_size=64, dtype=T.float32):
     torch.testing.assert_close(C, ref)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_chain_equal():
     run_chain_equal()
 

@@ -4,6 +4,7 @@ import pytest
 import tilelang
 import tilelang.testing
 import tilelang.language as T
+from tilelang.utils.device import get_current_device
 
 
 @tilelang.jit
@@ -29,7 +30,7 @@ def _issue1993_static_grid():
     return kernel
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_issue_1993_dynamic_zero_grid_dim():
     """Regression test for issue #1993.
 
@@ -41,19 +42,19 @@ def test_issue_1993_dynamic_zero_grid_dim():
     kernel = _issue1993_dynamic_grid()
 
     # Positive case: should work correctly
-    out = torch.zeros(4, dtype=torch.float32, device="cuda")
+    out = torch.zeros(4, dtype=torch.float32, device=get_current_device())
     kernel(out)
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     assert out.eq(1.0).all()
 
     # Zero case: should raise an error, not crash with illegal memory access
-    out_empty = torch.zeros(0, dtype=torch.float32, device="cuda")
+    out_empty = torch.zeros(0, dtype=torch.float32, device=get_current_device())
     with pytest.raises(Exception):  # noqa: B017
         kernel(out_empty)
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_issue_1993_static_zero_grid_dim():
     """Regression test for issue #1993.
 
@@ -63,10 +64,10 @@ def test_issue_1993_static_zero_grid_dim():
     """
     kernel = _issue1993_static_grid()
 
-    out = torch.zeros(4, dtype=torch.float32, device="cuda")
+    out = torch.zeros(4, dtype=torch.float32, device=get_current_device())
     with pytest.raises(Exception):  # noqa: B017
         kernel(out)
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
 
     # Buffer should remain untouched
     assert out.eq(0.0).all()

@@ -9,6 +9,7 @@ import torch
 import tilelang
 import tilelang.testing
 from tilelang import language as T, tvm
+from tilelang.utils.device import get_current_device
 
 N = 4
 
@@ -73,10 +74,10 @@ def test_unary_plus_on_loop_var_compound_expr_and_macro():
     tvm.ir.assert_structural_equal(_compound_unary_plus_kernel(), _compound_expected_kernel())
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_unary_plus_runs_on_cuda():
     kernel = tilelang.compile(_unary_plus_kernel("int32"), out_idx=[1])
-    a = torch.tensor([-5, 10, 0, 7], dtype=torch.int32, device="cuda")
+    a = torch.tensor([-5, 10, 0, 7], dtype=torch.int32, device=get_current_device())
     assert kernel(a).tolist() == a.tolist()
 
 

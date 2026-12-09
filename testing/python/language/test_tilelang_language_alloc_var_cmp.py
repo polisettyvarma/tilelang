@@ -3,6 +3,7 @@ import warnings
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 import torch
 
 
@@ -40,23 +41,23 @@ def kernel_alloc_var_ne(data):
     return out
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_alloc_var_eq():
     with warnings.catch_warnings():
         warnings.filterwarnings("error", message="Immutable value.*is re-bound")
-        data = torch.tensor([0, 1, 2, 3, 2], dtype=torch.int32, device="cuda")
+        data = torch.tensor([0, 1, 2, 3, 2], dtype=torch.int32, device=get_current_device())
         result = kernel_alloc_var_eq(data)
-        expected = torch.tensor([0, 0, 1, 0, 1], dtype=torch.int32, device="cuda")
+        expected = torch.tensor([0, 0, 1, 0, 1], dtype=torch.int32, device=get_current_device())
         torch.testing.assert_close(result, expected)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_alloc_var_ne():
     with warnings.catch_warnings():
         warnings.filterwarnings("error", message="Immutable value.*is re-bound")
-        data = torch.tensor([0, 1, 2, 3, 0], dtype=torch.int32, device="cuda")
+        data = torch.tensor([0, 1, 2, 3, 0], dtype=torch.int32, device=get_current_device())
         result = kernel_alloc_var_ne(data)
-        expected = torch.tensor([0, 1, 1, 1, 0], dtype=torch.int32, device="cuda")
+        expected = torch.tensor([0, 1, 1, 1, 0], dtype=torch.int32, device=get_current_device())
         torch.testing.assert_close(result, expected)
 
 

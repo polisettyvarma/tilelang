@@ -5,6 +5,7 @@ import pytest
 import torch
 
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 
 
 _SOURCE = Path(__file__).resolve().parents[3] / "examples" / "deepseek_v32" / "topk_selector.py"
@@ -13,7 +14,7 @@ _MODULE = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(_MODULE)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize(
     "distribution,seq_len,topk,partial",
     [
@@ -43,31 +44,31 @@ def test_topk_candidate_overflow(distribution, seq_len, topk, partial):
     torch.manual_seed(42)
     batch = 2
     if distribution in ("low_bits", "negative_low_bits"):
-        bits = torch.randint(0, 1024, (batch, seq_len), dtype=torch.int32, device="cuda")
+        bits = torch.randint(0, 1024, (batch, seq_len), dtype=torch.int32, device=get_current_device())
         values = (bits | 0x3F900000).view(torch.float32)
         if distribution == "negative_low_bits":
             values = -values
     elif distribution == "equal":
-        values = torch.ones((batch, seq_len), device="cuda")
+        values = torch.ones((batch, seq_len), device=get_current_device())
     elif distribution == "boundary":
         # Exactly k - 1 larger values, followed by an oversized tied bucket.
-        values = torch.ones((batch, seq_len), device="cuda")
+        values = torch.ones((batch, seq_len), device=get_current_device())
         values[:, : topk - 1] = 2.0
-        values = values[:, torch.randperm(seq_len, device="cuda")].contiguous()
+        values = values[:, torch.randperm(seq_len, device=get_current_device())].contiguous()
     else:
-        values = torch.randn((batch, seq_len), device="cuda")
-    starts = torch.tensor([0, 257] if partial else [0, 0], dtype=torch.int32, device="cuda")
-    ends = torch.tensor([seq_len - 137, seq_len - 31] if partial else [seq_len, seq_len], dtype=torch.int32, device="cuda")
+        values = torch.randn((batch, seq_len), device=get_current_device())
+    starts = torch.tensor([0, 257] if partial else [0, 0], dtype=torch.int32, device=get_current_device())
+    ends = torch.tensor([seq_len - 137, seq_len - 31] if partial else [seq_len, seq_len], dtype=torch.int32, device=get_current_device())
 
     indices = _MODULE.tl_topk(values, starts, ends, topk)
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     assert indices.shape == (batch, topk)
     assert indices.dtype == torch.int32
     assert ((indices >= starts[:, None]) & (indices < ends[:, None])).all().item()
     sorted_indices = indices.sort(dim=-1).values
     assert (sorted_indices[:, 1:] != sorted_indices[:, :-1]).all().item()
 
-    positions = torch.arange(seq_len, device="cuda")[None, :]
+    positions = torch.arange(seq_len, device=get_current_device())[None, :]
     valid = (positions >= starts[:, None]) & (positions < ends[:, None])
     reference = values.masked_fill(~valid, float("-inf")).topk(topk, dim=-1).values
     selected = values.gather(1, indices.long()).sort(dim=-1, descending=True).values

@@ -1,5 +1,6 @@
 import tilelang.language as T
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 import torch
 
 
@@ -73,13 +74,13 @@ def _align_up_kernel_dyn(b: int):
 
 def run_ceildiv_dyn(a=128, b=32):
     kernel = _ceildiv_kernel_dyn(b)
-    A = torch.empty((1,), dtype=torch.int32, device="cuda")
+    A = torch.empty((1,), dtype=torch.int32, device=get_current_device())
     kernel(A, a)
     print(kernel.get_kernel_source())
     print(A)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_ceildiv_dyn():
     run_ceildiv_dyn(a=128, b=32)
     run_ceildiv_dyn(a=1, b=32)
@@ -89,13 +90,13 @@ def test_ceildiv_dyn():
 
 def run_align_up_dyn(a=128, b=32):
     kernel = _align_up_kernel_dyn(b)
-    A = torch.empty((1,), dtype=torch.int32, device="cuda")
+    A = torch.empty((1,), dtype=torch.int32, device=get_current_device())
     kernel(A, a)
     print(kernel.get_kernel_source())
     print(A)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_align_up_dyn():
     run_align_up_dyn(a=128, b=32)
     run_align_up_dyn(a=1, b=32)

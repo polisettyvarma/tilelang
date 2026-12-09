@@ -2,6 +2,7 @@ import torch
 import tilelang
 import tilelang.testing
 from tilelang import language as T
+from tilelang.utils.device import get_current_device
 
 
 @tilelang.jit(
@@ -33,17 +34,17 @@ def _fill_with_dynamic_region_kernel():
     return buggy_kernel
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_fill_with_static_region_kernel():
     kernel = _fill_with_static_region_kernel()
-    x = torch.zeros((256,), dtype=torch.int64, device="cuda")
+    x = torch.zeros((256,), dtype=torch.int64, device=get_current_device())
     kernel(x)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_fill_with_dynamic_region_kernel():
     kernel = _fill_with_dynamic_region_kernel()
-    x = torch.zeros((256,), dtype=torch.int64, device="cuda")
+    x = torch.zeros((256,), dtype=torch.int64, device=get_current_device())
     kernel(x)
 
 

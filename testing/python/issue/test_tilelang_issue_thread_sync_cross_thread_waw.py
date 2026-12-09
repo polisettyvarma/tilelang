@@ -3,6 +3,7 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 
 
 @tilelang.jit
@@ -17,9 +18,9 @@ def _copy_then_offset_fill(
         T.copy(a_shared, B)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_copy_then_offset_fill_orders_cross_thread_writes():
-    a = torch.arange(16, device="cuda", dtype=torch.float32)
+    a = torch.arange(16, device=get_current_device(), dtype=torch.float32)
     expected = a.clone()
     expected[10:16] = 99.0
 

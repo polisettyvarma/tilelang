@@ -18,6 +18,7 @@ import tilelang.cpu.language as Tcpu
 import tilelang.language as T
 import tilelang.rocm.language as Trocm
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 from tvm import tirx
 from tvm.tirx.stmt_functor import post_order_visit
 
@@ -205,7 +206,7 @@ def test_cuda_atomic_add_use_tma_rejected_on_cpu():
         tilelang.compile(main, target="c", out_idx=[1])
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_cuda_hinted_copy_compiles_and_runs():
     @tilelang.jit(out_idx=[-1])
     def add(N):
@@ -221,7 +222,7 @@ def test_cuda_hinted_copy_compiles_and_runs():
         return main
 
     k = add(256)
-    a = torch.randn(256, device="cuda")
+    a = torch.randn(256, device=get_current_device())
     torch.testing.assert_close(k(a), a + 1)
 
 

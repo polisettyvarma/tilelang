@@ -2,6 +2,7 @@ import tilelang.language as T
 from tilelang import tvm as tvm
 import tilelang.testing
 import tilelang as tl
+from tilelang.utils.device import get_current_device
 import pytest
 import torch
 
@@ -118,7 +119,7 @@ def test_view_shared_fp4_to_uint8_compile():
     src = kernel.get_kernel_source()
     assert "fp4_e2" in src
 
-    dummy_input = torch.randn((16, 256), device="cuda", dtype=torch.bfloat16)
+    dummy_input = torch.randn((16, 256), device=get_current_device(), dtype=torch.bfloat16)
     output = kernel(dummy_input)
     assert output.shape == (16, 128)
     assert output.dtype == torch.uint8
@@ -178,20 +179,20 @@ def run_shared_reinterpret_view(shape, dtype, new_shape, new_dtype, swizzled):
     jit_kernel = tl.compile(program, out_idx=-1)
 
     torch_dtype = T.dtype(dtype).as_torch()
-    lanes = torch.randn(shape[0], shape[1] * torch_dtype.itemsize // 2, device="cuda", dtype=torch.bfloat16)
+    lanes = torch.randn(shape[0], shape[1] * torch_dtype.itemsize // 2, device=get_current_device(), dtype=torch.bfloat16)
     a = lanes.view(dtype=torch_dtype)
     d = jit_kernel(a)
     ref = a.view(dtype=T.dtype(new_dtype).as_torch()).view(new_shape)
     torch.testing.assert_close(d.view(torch.int16), ref.view(torch.int16), rtol=0, atol=0)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("swizzled", [False, True], ids=["linear", "swizzled"])
 def test_shared_view_narrowing_numeric(swizzled):
     run_shared_reinterpret_view((64, 64), T.float32, (64, 128), T.bfloat16, swizzled)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("swizzled", [False, True], ids=["linear", "swizzled"])
 def test_shared_view_widening_numeric(swizzled):
     run_shared_reinterpret_view((64, 128), T.bfloat16, (64, 64), T.float32, swizzled)

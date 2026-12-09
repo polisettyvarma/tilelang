@@ -18,6 +18,7 @@ import torch
 import tilelang
 import tilelang.testing
 import tilelang.language as T
+from tilelang.utils.device import get_current_device
 
 MATRIX_DTYPES = [
     "float4_e2m1fn",
@@ -95,22 +96,22 @@ def _pred_copy_kernel(dtype):
 def _check_pred_copy_packed(kernel):
     """Run a predicated copy on byte-backed packed storage and check both
     predicate branches. src/dst are uint8 views so equality is bitwise."""
-    src = torch.randint(0, 256, (128, 64), dtype=torch.uint8, device="cuda")
-    dst = torch.full((128, 64), 0xEE, dtype=torch.uint8, device="cuda")
+    src = torch.randint(0, 256, (128, 64), dtype=torch.uint8, device=get_current_device())
+    dst = torch.full((128, 64), 0xEE, dtype=torch.uint8, device=get_current_device())
     packed = torch.float4_e2m1fn_x2
-    pred1 = torch.tensor([1], dtype=torch.int32, device="cuda")
-    pred0 = torch.tensor([0], dtype=torch.int32, device="cuda")
+    pred1 = torch.tensor([1], dtype=torch.int32, device=get_current_device())
+    pred0 = torch.tensor([0], dtype=torch.int32, device=get_current_device())
 
     kernel(src.view(packed), pred1, dst.view(packed))
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     assert torch.equal(dst, src)
 
     kernel(src.view(packed), pred0, dst.view(packed))
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     assert (dst == 0).all()
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.skipif(
     not hasattr(torch, "float4_e2m1fn_x2"),
     reason="PyTorch float4_e2m1fn_x2 dtype is unavailable",
@@ -122,26 +123,26 @@ def test_pred_copy_fp4_numeric():
     _check_pred_copy_packed(_pred_copy_kernel("float4_e2m1fn"))
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_pred_copy_int4_numeric():
     """int4 predicated copy: on sm_100+ this vectorizes to 64 lanes and used
     to emit the nonexistent CUDA type `int8` plus a 64-arg make_int8 call."""
     kernel = _pred_copy_kernel("int4")
-    src = torch.randint(0, 256, (128, 64), dtype=torch.uint8, device="cuda")
-    dst = torch.full((128, 64), 0xEE, dtype=torch.uint8, device="cuda")
-    pred1 = torch.tensor([1], dtype=torch.int32, device="cuda")
-    pred0 = torch.tensor([0], dtype=torch.int32, device="cuda")
+    src = torch.randint(0, 256, (128, 64), dtype=torch.uint8, device=get_current_device())
+    dst = torch.full((128, 64), 0xEE, dtype=torch.uint8, device=get_current_device())
+    pred1 = torch.tensor([1], dtype=torch.int32, device=get_current_device())
+    pred0 = torch.tensor([0], dtype=torch.int32, device=get_current_device())
 
     kernel(src, pred1, dst)
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     assert torch.equal(dst, src)
 
     kernel(src, pred0, dst)
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     assert (dst == 0).all()
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("fill_value", [1, 5])
 def test_fill_int4_nonzero_numeric(fill_value):
     """int4 constant fill: checks the packed-nibble constant path (every
@@ -158,9 +159,9 @@ def test_fill_int4_nonzero_numeric(fill_value):
         return kern
 
     kernel = factory()
-    dst = torch.full((128, 64), 0xEE, dtype=torch.uint8, device="cuda")
+    dst = torch.full((128, 64), 0xEE, dtype=torch.uint8, device=get_current_device())
     kernel(dst)
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     expected = (fill_value & 0xF) | ((fill_value & 0xF) << 4)
     assert (dst == expected).all()
 
@@ -184,39 +185,39 @@ def _fill_var_kernel(dtype, execution_backend=None):
 def test_fill_scalar_var_fp32_numeric(execution_backend):
     """Preserve float32 bits when broadcasting into the 256-bit carrier."""
     kernel = _fill_var_kernel("float32", execution_backend=execution_backend)
-    dst = torch.empty((128, 128), dtype=torch.float32, device="cuda")
+    dst = torch.empty((128, 128), dtype=torch.float32, device=get_current_device())
     # Include signed zero, subnormals, infinities, and a NaN payload.
     for bits in [0, -2147483648, 1, 0x3FC00000, 0x7F800000, -8388608, 0x7FC01234]:
-        scalar_bits = torch.full((2,), bits, dtype=torch.int32, device="cuda")
+        scalar_bits = torch.full((2,), bits, dtype=torch.int32, device=get_current_device())
         kernel(scalar_bits.view(torch.float32), dst)
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
         assert (dst.view(torch.int32) == bits).all()
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_fill_scalar_var_fp8_numeric():
     """fp8 fill from a runtime scalar: a non-constant broadcast replicated
     across the 256-bit carrier (tl::broadcast byte replication)."""
     kernel = _fill_var_kernel("float8_e4m3fn")
-    scalar = torch.full((2,), 1.5, device="cuda").to(torch.float8_e4m3fn)
-    dst = torch.zeros((128, 128), device="cuda").to(torch.float8_e4m3fn)
+    scalar = torch.full((2,), 1.5, device=get_current_device()).to(torch.float8_e4m3fn)
+    dst = torch.zeros((128, 128), device=get_current_device()).to(torch.float8_e4m3fn)
     kernel(scalar, dst)
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     assert (dst.view(torch.uint8) == scalar.view(torch.uint8)[0]).all()
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_fill_scalar_var_int8_numeric():
     """int8 fill from a runtime scalar (non-constant byte broadcast)."""
     kernel = _fill_var_kernel("int8")
-    scalar = torch.full((2,), -42, dtype=torch.int8, device="cuda")
-    dst = torch.zeros((128, 128), dtype=torch.int8, device="cuda")
+    scalar = torch.full((2,), -42, dtype=torch.int8, device=get_current_device())
+    dst = torch.zeros((128, 128), dtype=torch.int8, device=get_current_device())
     kernel(scalar, dst)
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     assert (dst == -42).all()
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.skipif(
     not hasattr(torch, "float4_e2m1fn_x2"),
     reason="PyTorch float4_e2m1fn_x2 dtype is unavailable",
@@ -227,15 +228,15 @@ def test_fill_scalar_var_fp4_numeric():
     kernel = _fill_var_kernel("float4_e2m1fn")
     # Both nibbles hold 0x4 (fp4 e2m1 value 2.0), so every destination byte
     # must equal 0x44.
-    scalar = torch.full((1,), 0x44, dtype=torch.uint8, device="cuda")
-    dst = torch.zeros((128, 64), dtype=torch.uint8, device="cuda")
+    scalar = torch.full((1,), 0x44, dtype=torch.uint8, device=get_current_device())
+    dst = torch.zeros((128, 64), dtype=torch.uint8, device=get_current_device())
     packed = torch.float4_e2m1fn_x2
     kernel(scalar.view(packed), dst.view(packed))
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     assert (dst == 0x44).all()
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_fill_fp16_numeric():
     """fp16 constant fill: at 16 lanes (256 bits) the broadcast goes through
     tl::pack_float16x4, which used to reject cutlass::half_t arguments."""
@@ -251,9 +252,9 @@ def test_fill_fp16_numeric():
         return kern
 
     kernel = factory()
-    dst = torch.zeros((128, 128), dtype=torch.float16, device="cuda")
+    dst = torch.zeros((128, 128), dtype=torch.float16, device=get_current_device())
     kernel(dst)
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     assert (dst == 1.5).all()
 
 

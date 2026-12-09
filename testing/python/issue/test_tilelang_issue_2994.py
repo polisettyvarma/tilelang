@@ -4,6 +4,7 @@ import torch
 import tilelang
 import tilelang.testing
 from tilelang import language as T, tvm
+from tilelang.utils.device import get_current_device
 from tvm import tirx
 
 
@@ -23,7 +24,7 @@ def _generated_call_count(source, function):
 
 def _packed_input(dtype, n):
     values = [(((byte // 8) % 8) << 4) | (byte % 8) for byte in range(n // 2)]
-    packed = torch.tensor(values, dtype=torch.uint8, device="cuda")
+    packed = torch.tensor(values, dtype=torch.uint8, device=get_current_device())
     return packed if dtype == "uint4" else packed.view(torch.int8)
 
 
@@ -541,7 +542,7 @@ def test_packed_int4_wide_strided_gather_runtime(dtype, lanes):
     )
     logical = [i % 16 for i in range(64)]
     packed = [logical[i] | (logical[i + 1] << 4) for i in range(0, 64, 2)]
-    source = torch.tensor(packed, dtype=torch.uint8, device="cuda")
+    source = torch.tensor(packed, dtype=torch.uint8, device=get_current_device())
     if dtype == "int4":
         source = source.view(torch.int8)
 
@@ -550,7 +551,7 @@ def test_packed_int4_wide_strided_gather_runtime(dtype, lanes):
     expected = torch.tensor(
         [gathered[i] | (gathered[i + 1] << 4) for i in range(0, lanes, 2)],
         dtype=torch.uint8,
-        device="cuda",
+        device=get_current_device(),
     )
 
     assert torch.equal(result.view(torch.uint8), expected)
@@ -567,7 +568,7 @@ def test_packed_int4_wide_strided_gather_runtime(dtype, lanes):
 )
 def test_packed_int4x2_strided_gather_runtime(dtype, values, expected):
     compiled = tilelang.compile(_packed_x2_gather_kernel(dtype), out_idx=[1])
-    source = torch.tensor(values, dtype=torch.uint8, device="cuda")
+    source = torch.tensor(values, dtype=torch.uint8, device=get_current_device())
     if dtype == "int4":
         source = source.view(torch.int8)
 
@@ -579,15 +580,15 @@ def test_packed_int4x2_strided_gather_runtime(dtype, values, expected):
     assert result.view(torch.uint8).item() == expected
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("dtype", ["int4", "uint4"])
 def test_packed_int4x2_aligned_store_preserves_neighboring_bytes(dtype):
     compiled = tilelang.compile(_packed_x2_store_kernel(dtype))
-    source = torch.tensor([0x21], dtype=torch.uint8, device="cuda")
+    source = torch.tensor([0x21], dtype=torch.uint8, device=get_current_device())
     output = torch.tensor(
         [0xBA, 0xDC, 0xFE, 0x98],
         dtype=torch.uint8,
-        device="cuda",
+        device=get_current_device(),
     )
     if dtype == "int4":
         source = source.view(torch.int8)
@@ -598,26 +599,26 @@ def test_packed_int4x2_aligned_store_preserves_neighboring_bytes(dtype):
     expected = torch.tensor(
         [0xBA, 0x21, 0xFE, 0x98],
         dtype=torch.uint8,
-        device="cuda",
+        device=get_current_device(),
     )
     assert torch.equal(output.view(torch.uint8), expected)
     assert f"tl_{dtype}_packed_store(" not in compiled.get_kernel_source()
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_packed_int4_scalar_load_sign_extension():
     compiled = tilelang.compile(_packed_int4_scalar_load_kernel(), out_idx=[1])
     source = torch.tensor(
         [0xF8, 0x70],
         dtype=torch.uint8,
-        device="cuda",
+        device=get_current_device(),
     ).view(torch.int8)
 
     result = compiled(source)
     expected = torch.tensor(
         [-8, -1, 0, 7],
         dtype=torch.int32,
-        device="cuda",
+        device=get_current_device(),
     )
 
     assert torch.equal(result, expected)
@@ -628,7 +629,7 @@ def test_packed_int4_scalar_load_sign_extension():
 def test_packed_int4x2_broadcast_runtime(dtype, value):
     compiled = tilelang.compile(_packed_x2_broadcast_kernel(dtype, value))
     storage_dtype = torch.uint8 if dtype == "uint4" else torch.int8
-    output = torch.empty((1,), dtype=storage_dtype, device="cuda")
+    output = torch.empty((1,), dtype=storage_dtype, device=get_current_device())
 
     compiled(output)
 
@@ -641,7 +642,7 @@ def test_packed_int4x2_broadcast_runtime(dtype, value):
 def test_packed_int4x2_distinct_lane_runtime(dtype, offset, expected):
     compiled = tilelang.compile(_packed_x2_ramp_kernel(dtype, offset))
     storage_dtype = torch.uint8 if dtype == "uint4" else torch.int8
-    output = torch.empty((1,), dtype=storage_dtype, device="cuda")
+    output = torch.empty((1,), dtype=storage_dtype, device=get_current_device())
 
     compiled(output)
 

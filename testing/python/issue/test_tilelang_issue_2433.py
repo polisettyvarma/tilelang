@@ -4,6 +4,7 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 
 
 @tilelang.jit
@@ -32,7 +33,7 @@ def _persistent_visit_kernel_3d(D0, D1, D2, sm_num):
 
 def run_persistent_visit(m_blocks: int, n_blocks: int, sm_num: int):
     kernel = _persistent_visit_kernel(m_blocks, n_blocks, sm_num)
-    visited = torch.zeros(m_blocks, n_blocks, device="cuda", dtype=torch.int32)
+    visited = torch.zeros(m_blocks, n_blocks, device=get_current_device(), dtype=torch.int32)
     kernel(visited)
     expected = torch.ones_like(visited)
     assert torch.equal(visited, expected), (
@@ -45,7 +46,7 @@ def run_persistent_visit(m_blocks: int, n_blocks: int, sm_num: int):
 
 def run_persistent_visit_3d(d0: int, d1: int, d2: int, sm_num: int):
     kernel = _persistent_visit_kernel_3d(d0, d1, d2, sm_num)
-    visited = torch.zeros(d0, d1, d2, device="cuda", dtype=torch.int32)
+    visited = torch.zeros(d0, d1, d2, device=get_current_device(), dtype=torch.int32)
     kernel(visited)
     expected = torch.ones_like(visited)
     assert torch.equal(visited, expected), (
@@ -56,7 +57,7 @@ def run_persistent_visit_3d(d0: int, d1: int, d2: int, sm_num: int):
     )
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_issue_2433():
     """Reproduce the failure table from the issue and the divisor controls.
 

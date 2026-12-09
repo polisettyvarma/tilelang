@@ -13,6 +13,7 @@ import tilelang
 import tilelang.language as T
 import tilelang.testing
 from tilelang import PassConfigKey
+from tilelang.utils.device import get_current_device
 
 N = 1024
 
@@ -73,7 +74,7 @@ def _make_no_overlap_kernel(disable_reuse: bool):
     return kernel
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_disable_reuse_data_integrity():
     """Allocate multiple shared buffers, copy data in, compute sum, copy out.
 
@@ -81,10 +82,10 @@ def test_disable_reuse_data_integrity():
     """
     kernel = _make_data_integrity_kernel()
 
-    a = torch.randn(N, device="cuda", dtype=torch.float16)
-    b = torch.randn(N, device="cuda", dtype=torch.float16)
-    c = torch.randn(N, device="cuda", dtype=torch.float16)
-    d = torch.empty(N, device="cuda", dtype=torch.float16)
+    a = torch.randn(N, device=get_current_device(), dtype=torch.float16)
+    b = torch.randn(N, device=get_current_device(), dtype=torch.float16)
+    c = torch.randn(N, device=get_current_device(), dtype=torch.float16)
+    d = torch.empty(N, device=get_current_device(), dtype=torch.float16)
 
     kernel(a, b, c, d)
     ref = a + b + c
@@ -102,18 +103,18 @@ def test_disable_reuse_no_overlap():
     kernel_no_reuse = _make_no_overlap_kernel(disable_reuse=True)
     kernel_reuse = _make_no_overlap_kernel(disable_reuse=False)
 
-    a = torch.randn(N, device="cuda", dtype=torch.float16)
-    b = torch.randn(N, device="cuda", dtype=torch.float16)
-    a_out = torch.empty(N, device="cuda", dtype=torch.float16)
-    b_out = torch.empty(N, device="cuda", dtype=torch.float16)
+    a = torch.randn(N, device=get_current_device(), dtype=torch.float16)
+    b = torch.randn(N, device=get_current_device(), dtype=torch.float16)
+    a_out = torch.empty(N, device=get_current_device(), dtype=torch.float16)
+    b_out = torch.empty(N, device=get_current_device(), dtype=torch.float16)
 
     # Correctness: both should produce correct results
     kernel_no_reuse(a, b, a_out, b_out)
     torch.testing.assert_close(a_out, a, rtol=0, atol=0)
     torch.testing.assert_close(b_out, b, rtol=0, atol=0)
 
-    a_out2 = torch.empty(N, device="cuda", dtype=torch.float16)
-    b_out2 = torch.empty(N, device="cuda", dtype=torch.float16)
+    a_out2 = torch.empty(N, device=get_current_device(), dtype=torch.float16)
+    b_out2 = torch.empty(N, device=get_current_device(), dtype=torch.float16)
     kernel_reuse(a, b, a_out2, b_out2)
     torch.testing.assert_close(a_out2, a, rtol=0, atol=0)
     torch.testing.assert_close(b_out2, b, rtol=0, atol=0)

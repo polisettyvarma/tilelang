@@ -17,6 +17,7 @@ import tilelang
 import tilelang.language as T
 import tilelang.testing
 from tilelang.language import GemmWarpPolicy
+from tilelang.utils.device import get_current_device
 
 # Front-end error emitted by the fixed partition search.
 _REJECT = "No valid warp partition"
@@ -51,8 +52,8 @@ def _matmul(M, N, K, threads, policy):
 def _check(M, N, K, threads, policy, pass_configs=None):
     kernel = tilelang.compile(_matmul(M, N, K, threads, policy), out_idx=[2], pass_configs=pass_configs)
     torch.manual_seed(0)
-    A = torch.randint(0, 3, (M, K), dtype=torch.float16, device="cuda")
-    B = torch.randint(0, 3, (K, N), dtype=torch.float16, device="cuda")
+    A = torch.randint(0, 3, (M, K), dtype=torch.float16, device=get_current_device())
+    B = torch.randint(0, 3, (K, N), dtype=torch.float16, device=get_current_device())
     ref = A.float() @ B.float()
     out = kernel(A, B).float()
     torch.testing.assert_close(out, ref, atol=1e-2, rtol=1e-2)
@@ -101,19 +102,19 @@ def test_fullcol_uncovered_m_rejected():
 # ---------------------------------------------------------------------------
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_square_covering_warps_numeric():
     """13 warps cover N=104 (13 * 8 = 104): the shape itself is computable."""
     _check(16, 104, 32, 416, GemmWarpPolicy.Square)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_square_divisible_control_numeric():
     """Control: N=96 divides evenly across 12 warps; unchanged by the fix."""
     _check(16, 96, 32, 384, GemmWarpPolicy.Square)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_fullcol_fallback_covering_numeric():
     """FullCol, N=104, 12 warps used to die on an internal ICHECK
     (n_warp = 104 / 8 = 13 does not divide 12).  The fixed search falls back

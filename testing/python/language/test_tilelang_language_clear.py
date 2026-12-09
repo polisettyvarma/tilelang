@@ -79,11 +79,11 @@ def test_shared_fill_cast_zero_uses_st_bulk():
 
     out = torch.empty((128,), dtype=torch.float32, device=get_current_device())
     kernel(out)
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     assert torch.allclose(out, torch.zeros_like(out))
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_fill_int8_negative():
     M, N = 8, 128
 
@@ -100,7 +100,7 @@ def test_fill_int8_negative():
     for value in (-7, -128, -1, 5):
         kernel = tilelang.compile(program(value), out_idx=[0])
         out = kernel()
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
         ref = torch.full((M, N), value, dtype=torch.int8, device=get_current_device())
         torch.testing.assert_close(out, ref)
 

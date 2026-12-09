@@ -12,9 +12,10 @@ import tilelang
 import tilelang.language as T
 import tilelang.testing
 from tilelang.layout import Layout
+from tilelang.utils.device import get_current_device
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("dynamic_axis", [0, 1])
 def test_symbolic_parallel_loop_layout(dynamic_axis):
     n = T.dynamic("n")
@@ -28,7 +29,7 @@ def test_symbolic_parallel_loop_layout(dynamic_axis):
 
     compiled = tilelang.compile(kernel, out_idx=[1])
     for length in (7, 129):
-        a = torch.randint(-10, 11, (length, 16) if dynamic_axis == 0 else (16, length), device="cuda", dtype=torch.int32)
+        a = torch.randint(-10, 11, (length, 16) if dynamic_axis == 0 else (16, length), device=get_current_device(), dtype=torch.int32)
         torch.testing.assert_close(compiled(a), a, rtol=0, atol=0)
 
 

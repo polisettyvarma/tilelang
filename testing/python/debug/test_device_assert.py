@@ -2,6 +2,7 @@
 import tilelang
 import tilelang.testing
 import tilelang.language as T
+from tilelang.utils.device import get_current_device
 
 
 def test_device_assert_no_trigger():
@@ -16,7 +17,7 @@ def test_device_assert_no_trigger():
     profiler.run_once()
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_kernel_body_assert_compiles_and_runs():
     """A plain ``assert`` in a kernel body must lower to a device-legal check.
 
@@ -35,12 +36,12 @@ def test_kernel_body_assert_compiles_and_runs():
             B[tid] = A[tid] + T.float32(1)
 
     jit_kernel = tilelang.compile(program, out_idx=[1])
-    a = torch.arange(128, dtype=torch.float32, device="cuda")
+    a = torch.arange(128, dtype=torch.float32, device=get_current_device())
     b = jit_kernel(a)
     assert torch.equal(b, a + 1)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_kernel_body_assert_without_message_compiles():
     """The message-less form takes the same ``AssertStmt`` path.
 
@@ -57,7 +58,7 @@ def test_kernel_body_assert_without_message_compiles():
             B[tid] = A[tid] + T.float32(2)
 
     jit_kernel = tilelang.compile(program, out_idx=[1])
-    a = torch.arange(128, dtype=torch.float32, device="cuda")
+    a = torch.arange(128, dtype=torch.float32, device=get_current_device())
     b = jit_kernel(a)
     assert torch.equal(b, a + 2)
 

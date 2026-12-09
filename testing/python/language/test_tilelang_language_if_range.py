@@ -2,6 +2,7 @@ import tilelang
 import tilelang.language as T
 import torch
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 
 
 @tilelang.jit(
@@ -29,7 +30,7 @@ def tilelang_if_range(M, N, block_M, block_N, dtype=T.float16):
 
 def run_tilelang_if_range(M=128, N=128, block_M=32, block_N=32, dtype=T.float16):
     kernel = tilelang_if_range(M, N, block_M, block_N, dtype)
-    a = torch.randn(M, N, device="cuda", dtype=getattr(torch, dtype))
+    a = torch.randn(M, N, device=get_current_device(), dtype=getattr(torch, dtype))
     b = kernel(a)
 
     # Reference computation
@@ -45,7 +46,7 @@ def run_tilelang_if_range(M=128, N=128, block_M=32, block_N=32, dtype=T.float16)
     torch.testing.assert_close(b, ref_b, rtol=1e-2, atol=1e-2)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_tilelang_if_range():
     run_tilelang_if_range(M=128, N=128, block_M=32, block_N=32)
 

@@ -3,9 +3,10 @@ import pytest
 import tilelang
 import tilelang.testing
 import tilelang.language as T
+from tilelang.utils.device import get_current_device
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_issue_2393_serial_reduce_gemm_fragment_is_rejected():
     """#2393: a serial reduce of a GEMM-output (MMA-layout) fragment used to fail
     with an unhelpful internal error ("contains inner var j"). Now rejected with
@@ -33,8 +34,8 @@ def test_issue_2393_serial_reduce_gemm_fragment_is_rejected():
 
     import torch
 
-    Q = torch.randn(M, KD, dtype=torch.float16, device="cuda")
-    Kk = torch.randn(N, KD, dtype=torch.float16, device="cuda")
+    Q = torch.randn(M, KD, dtype=torch.float16, device=get_current_device())
+    Kk = torch.randn(N, KD, dtype=torch.float16, device=get_current_device())
     with pytest.raises(Exception) as excinfo:
         k(Q, Kk)
     msg = str(excinfo.value)

@@ -16,6 +16,7 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 
 N = 256
 
@@ -30,7 +31,7 @@ def _make_not_kernel(threads):
     return main
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize(
     "threads",
     [
@@ -42,7 +43,7 @@ def _make_not_kernel(threads):
 def test_vectorized_bool_not(threads):
     kernel = tilelang.compile(_make_not_kernel(threads), out_idx=[1])
 
-    a = torch.rand(N, device="cuda") > 0.5
+    a = torch.rand(N, device=get_current_device()) > 0.5
     c = kernel(a)
     torch.testing.assert_close(c, ~a, rtol=0, atol=0)
 

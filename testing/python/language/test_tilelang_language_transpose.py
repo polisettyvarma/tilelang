@@ -3,6 +3,7 @@
 import tilelang
 import tilelang.testing
 import tilelang.language as T
+from tilelang.utils.device import get_current_device
 import torch
 
 
@@ -49,7 +50,7 @@ def run_tilelang_transpose(M=128, N=128, block_M=128, block_N=128, dtype=T.float
         out_idx=[1],
         pass_configs={tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True},
     )
-    a = torch.randn(M, N, device="cuda", dtype=getattr(torch, dtype))
+    a = torch.randn(M, N, device=get_current_device(), dtype=getattr(torch, dtype))
     b = kernel(a)
     expected = a.T
     torch.testing.assert_close(b, expected, rtol=1e-2, atol=1e-2)
@@ -88,7 +89,7 @@ def run_tilelang_transpose_square(M=256, block_M=128, dtype=T.float16):
         out_idx=[1],
         pass_configs={tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True},
     )
-    a = torch.randn(M, M, device="cuda", dtype=getattr(torch, dtype))
+    a = torch.randn(M, M, device=get_current_device(), dtype=getattr(torch, dtype))
     b = kernel(a)
     expected = a.T
     torch.testing.assert_close(b, expected, rtol=1e-2, atol=1e-2)
@@ -161,7 +162,7 @@ def test_tilelang_transpose():
         pytest.skip(f"No transpose tier fits this device (optin={optin} B, smallest tier needs {smallest_required} B)")  # codespell:ignore
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_tilelang_transpose_square():
     run_tilelang_transpose_square(M=128, block_M=128)
     run_tilelang_transpose_square(M=256, block_M=128)

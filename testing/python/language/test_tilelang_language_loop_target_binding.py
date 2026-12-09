@@ -7,6 +7,7 @@ import tilelang
 import tilelang.language as T
 import tilelang.testing
 from tilelang import tvm
+from tilelang.utils.device import get_current_device
 
 
 def make_kernel(kind, live=False):
@@ -77,9 +78,9 @@ def test_assignment_to_expired_var_is_fresh_binding():
     assert count_local_var_stores(expired_var_kernel()) == 1
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_assignment_to_expired_var_execution():
-    result = torch.full((4,), -1, dtype=torch.int32, device="cuda")
+    result = torch.full((4,), -1, dtype=torch.int32, device=get_current_device())
     tilelang.compile(expired_var_kernel())(result)
     torch.testing.assert_close(result.cpu(), torch.tensor([0, 1, 10, 11], dtype=torch.int32), rtol=0, atol=0)
 
@@ -99,7 +100,7 @@ def test_assignment_to_live_var_in_nested_regions_is_store():
     assert count_local_var_stores(kernel) == 2
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_tuple_loop_target_ignores_underscore_var():
     @T.prim_func
     def kernel(A: T.Tensor((4,), "int32")):
@@ -108,17 +109,17 @@ def test_tuple_loop_target_ignores_underscore_var():
             for i, j in T.grid(2, 2):
                 A[i * 2 + j] = i * 2 + j
 
-    result = torch.full((4,), -1, dtype=torch.int32, device="cuda")
+    result = torch.full((4,), -1, dtype=torch.int32, device=get_current_device())
     tilelang.compile(kernel)(result)
     torch.testing.assert_close(result.cpu(), torch.tensor([0, 1, 2, 3], dtype=torch.int32), rtol=0, atol=0)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("kind", ["serial", "parallel", "unroll", "stepped", "grid"])
 @pytest.mark.parametrize("live", [False, True])
 def test_loop_target_execution(kind, live):
     kernel = tilelang.compile(make_kernel(kind, live))
-    result = torch.full((5,), -1, dtype=torch.int32, device="cuda")
+    result = torch.full((5,), -1, dtype=torch.int32, device=get_current_device())
     kernel(result)
     expected = [0, 1, 2, 3, 19 if live else -1]
     if kind == "stepped":
@@ -149,7 +150,7 @@ def test_expired_local_read_still_rejected():
                 A[0] = value
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_regular_mutable_assignment_and_tuple_swap():
     @T.prim_func
     def kernel(A: T.Tensor((2,), "int32")):
@@ -162,7 +163,7 @@ def test_regular_mutable_assignment_and_tuple_swap():
             A[0] = a
             A[1] = b
 
-    result = torch.empty((2,), device="cuda", dtype=torch.int32)
+    result = torch.empty((2,), device=get_current_device(), dtype=torch.int32)
     tilelang.compile(kernel)(result)
     torch.testing.assert_close(result.cpu(), torch.tensor([2, 4], dtype=torch.int32), rtol=0, atol=0)
 

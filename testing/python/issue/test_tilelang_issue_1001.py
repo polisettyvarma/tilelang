@@ -2,6 +2,7 @@ import torch
 import tilelang
 import tilelang.testing
 from tilelang import language as T
+from tilelang.utils.device import get_current_device
 
 
 @tilelang.jit(
@@ -20,10 +21,10 @@ def _cumsum_view_infer_layout(hidden):
     return buggy_kernel
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_cumsum_view_infer_layout():
     hidden = 128
-    x = torch.randn(1, hidden, device="cuda", dtype=torch.float)
+    x = torch.randn(1, hidden, device=get_current_device(), dtype=torch.float)
     kernel = _cumsum_view_infer_layout(hidden)
     kernel(x)
 

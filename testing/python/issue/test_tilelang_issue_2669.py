@@ -3,6 +3,7 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 
 
 @tilelang.jit
@@ -15,16 +16,16 @@ def _nonzero_min_vectorized(
             B[value] = A[value] + 1
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_vectorized_nonzero_min():
-    a = torch.arange(8, device="cuda", dtype=torch.int32)
-    b = torch.full((8,), -1, device="cuda", dtype=torch.int32)
+    a = torch.arange(8, device=get_current_device(), dtype=torch.int32)
+    b = torch.full((8,), -1, device=get_current_device(), dtype=torch.int32)
 
     _nonzero_min_vectorized(a, b)
 
     expected = torch.tensor(
         [-1, -1, 3, 4, 5, 6, -1, -1],
-        device="cuda",
+        device=get_current_device(),
         dtype=torch.int32,
     )
     torch.testing.assert_close(b, expected, rtol=0, atol=0)
@@ -42,10 +43,10 @@ def test_nonzero_min_crosses_broadcast_and_condition_boundary():
                     B[i - 2] = A[i // 4] - 1
 
     kernel = tilelang.compile(main, target="cuda")
-    a = torch.tensor([10, 20], device="cuda", dtype=torch.int32)
-    b = torch.full((4,), -1, device="cuda", dtype=torch.int32)
+    a = torch.tensor([10, 20], device=get_current_device(), dtype=torch.int32)
+    b = torch.full((4,), -1, device=get_current_device(), dtype=torch.int32)
     kernel(a, b)
-    torch.testing.assert_close(b, torch.tensor([11, 11, 19, 19], device="cuda", dtype=torch.int32), rtol=0, atol=0)
+    torch.testing.assert_close(b, torch.tensor([11, 11, 19, 19], device=get_current_device(), dtype=torch.int32), rtol=0, atol=0)
 
 
 @tilelang.testing.requires_cuda
@@ -58,7 +59,7 @@ def test_nested_vectorized_inner_min_runtime():
                     B[j * 8 + i] = A[j * 8 + i] + 1
 
     kernel = tilelang.compile(main, target="cuda")
-    a = torch.arange(16, device="cuda", dtype=torch.int32)
+    a = torch.arange(16, device=get_current_device(), dtype=torch.int32)
     b = torch.full_like(a, -1)
     kernel(a, b)
     expected = torch.full_like(a, -1)

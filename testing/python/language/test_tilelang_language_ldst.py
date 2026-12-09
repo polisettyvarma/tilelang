@@ -3,10 +3,11 @@
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 import torch
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_stg32_codegen():
     """Test that stg32 generates tl::store_global_32 in CUDA source."""
 
@@ -20,8 +21,8 @@ def test_stg32_codegen():
             val = T.reinterpret(X[pid], T.uint32)
             T.stg32(Y[pid], val)
 
-    X = torch.randn(128, dtype=torch.float32, device="cuda")
-    Y = torch.empty(128, dtype=torch.float32, device="cuda")
+    X = torch.randn(128, dtype=torch.float32, device=get_current_device())
+    Y = torch.empty(128, dtype=torch.float32, device=get_current_device())
 
     stg32_kernel(X, Y)
     src = stg32_kernel.get_kernel_source(N=128)
@@ -34,7 +35,7 @@ def test_stg32_codegen():
     torch.testing.assert_close(Y, X, atol=1e-5, rtol=1e-5)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_stg64_codegen():
     """Test that stg64 generates tl::store_global_64 in CUDA source."""
 
@@ -48,8 +49,8 @@ def test_stg64_codegen():
             val = T.ldg64(X[pid * 2 : pid * 2 + 2])
             T.stg64(Y[pid * 2 : pid * 2 + 2], val)
 
-    X = torch.randn(128, dtype=torch.float32, device="cuda")
-    Y = torch.empty(128, dtype=torch.float32, device="cuda")
+    X = torch.randn(128, dtype=torch.float32, device=get_current_device())
+    Y = torch.empty(128, dtype=torch.float32, device=get_current_device())
 
     stg64_kernel(X, Y)
 
@@ -63,7 +64,7 @@ def test_stg64_codegen():
     torch.testing.assert_close(Y, X, atol=1e-5, rtol=1e-5)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_stg128_codegen():
     """Test that stg128 generates tl::store_global_128 in CUDA source."""
 
@@ -77,8 +78,8 @@ def test_stg128_codegen():
             val = T.ldg128(X[pid * 4 : pid * 4 + 4])
             T.stg128(Y[pid * 4 : pid * 4 + 4], val)
 
-    X = torch.randn(128, dtype=torch.float32, device="cuda")
-    Y = torch.empty(128, dtype=torch.float32, device="cuda")
+    X = torch.randn(128, dtype=torch.float32, device=get_current_device())
+    Y = torch.empty(128, dtype=torch.float32, device=get_current_device())
 
     stg128_kernel(X, Y)
 
@@ -92,7 +93,7 @@ def test_stg128_codegen():
     torch.testing.assert_close(Y, X, atol=1e-5, rtol=1e-5)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_lds_sts32_codegen():
     """Test that lds32/sts32 generate shared memory helper calls."""
 
@@ -109,8 +110,8 @@ def test_lds_sts32_codegen():
             val = T.lds32(S[pid])
             T.stg32(Y[pid], val)
 
-    X = torch.randn(128, dtype=torch.float32, device="cuda")
-    Y = torch.empty(128, dtype=torch.float32, device="cuda")
+    X = torch.randn(128, dtype=torch.float32, device=get_current_device())
+    Y = torch.empty(128, dtype=torch.float32, device=get_current_device())
 
     lds_sts32_kernel(X, Y)
     src = lds_sts32_kernel.get_kernel_source(N=128)
@@ -121,7 +122,7 @@ def test_lds_sts32_codegen():
     torch.testing.assert_close(Y, X, atol=1e-5, rtol=1e-5)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_lds_sts64_codegen():
     """Test that lds64/sts64 generate shared memory helper calls."""
 
@@ -139,8 +140,8 @@ def test_lds_sts64_codegen():
             val = T.lds64(S[pid * 2 : pid * 2 + 2])
             T.stg64(Y[pid * 2 : pid * 2 + 2], val)
 
-    X = torch.randn(128, dtype=torch.float32, device="cuda")
-    Y = torch.empty(128, dtype=torch.float32, device="cuda")
+    X = torch.randn(128, dtype=torch.float32, device=get_current_device())
+    Y = torch.empty(128, dtype=torch.float32, device=get_current_device())
 
     lds_sts64_kernel(X, Y)
     src = lds_sts64_kernel.get_kernel_source(N=128)
@@ -151,7 +152,7 @@ def test_lds_sts64_codegen():
     torch.testing.assert_close(Y, X, atol=1e-5, rtol=1e-5)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_lds_sts128_codegen():
     """Test that lds128/sts128 generate shared memory helper calls."""
 
@@ -169,8 +170,8 @@ def test_lds_sts128_codegen():
             val = T.lds128(S[pid * 4 : pid * 4 + 4])
             T.stg128(Y[pid * 4 : pid * 4 + 4], val)
 
-    X = torch.randn(128, dtype=torch.float32, device="cuda")
-    Y = torch.empty(128, dtype=torch.float32, device="cuda")
+    X = torch.randn(128, dtype=torch.float32, device=get_current_device())
+    Y = torch.empty(128, dtype=torch.float32, device=get_current_device())
 
     lds_sts128_kernel(X, Y)
     src = lds_sts128_kernel.get_kernel_source(N=128)
@@ -196,8 +197,8 @@ def test_stg256_codegen():
             val = T.ldg256(X[pid * 8 : pid * 8 + 8])
             T.stg256(Y[pid * 8 : pid * 8 + 8], val)
 
-    X = torch.randn(256, dtype=torch.float32, device="cuda")
-    Y = torch.empty(256, dtype=torch.float32, device="cuda")
+    X = torch.randn(256, dtype=torch.float32, device=get_current_device())
+    Y = torch.empty(256, dtype=torch.float32, device=get_current_device())
 
     stg256_kernel(X, Y)
 
@@ -211,7 +212,7 @@ def test_stg256_codegen():
     torch.testing.assert_close(Y, X, atol=1e-5, rtol=1e-5)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @tilelang.testing.requires_cuda_compute_version_lt(10, 0)
 def test_implicit_256_bit_vector_store_fallback_on_pre_sm100():
     """Test that an explicit 256-bit vector value falls back on pre-SM100."""
@@ -228,15 +229,15 @@ def test_implicit_256_bit_vector_store_fallback_on_pre_sm100():
             value = T.Broadcast(X[0], N)
             Y[0:N] = value
 
-    X = torch.tensor([3.5], dtype=torch.float32, device="cuda")
-    Y = torch.zeros(8, dtype=torch.float32, device="cuda")
+    X = torch.tensor([3.5], dtype=torch.float32, device=get_current_device())
+    Y = torch.zeros(8, dtype=torch.float32, device=get_current_device())
 
     implicit_stg256_fallback_kernel(X, Y)
 
     torch.testing.assert_close(Y, torch.full_like(Y, 3.5), atol=1e-5, rtol=1e-5)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_stg32_predicated_codegen():
     """Test that stg32 with predicate generates tl::store_global_32_conditional(ptr, val, pred) in CUDA source."""
 
@@ -251,8 +252,8 @@ def test_stg32_predicated_codegen():
             # Only store for the first half of elements
             T.stg32(Y[pid], val, pred=pid < N // 2)
 
-    X = torch.randn(128, dtype=torch.float32, device="cuda")
-    Y = torch.zeros(128, dtype=torch.float32, device="cuda")
+    X = torch.randn(128, dtype=torch.float32, device=get_current_device())
+    Y = torch.zeros(128, dtype=torch.float32, device=get_current_device())
 
     stg32_pred_kernel(X, Y)
     src = stg32_pred_kernel.get_kernel_source(N=128)
@@ -262,7 +263,7 @@ def test_stg32_predicated_codegen():
     assert "store_global_32" in src, "Expected store_global_32 call in generated CUDA source"
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_stg64_predicated_codegen():
     """Test that stg64 with predicate generates tl::store_global_64_conditional(ptr, val, pred) in CUDA source."""
 
@@ -277,8 +278,8 @@ def test_stg64_predicated_codegen():
             # Only store for the first half of elements
             T.stg64(Y[pid * 2 : pid * 2 + 2], val, pred=pid < N // 4)
 
-    X = torch.randn(128, dtype=torch.float32, device="cuda")
-    Y = torch.zeros(128, dtype=torch.float32, device="cuda")
+    X = torch.randn(128, dtype=torch.float32, device=get_current_device())
+    Y = torch.zeros(128, dtype=torch.float32, device=get_current_device())
 
     stg64_pred_kernel(X, Y)
 
@@ -289,7 +290,7 @@ def test_stg64_predicated_codegen():
     assert "store_global_64" in src, "Expected store_global_64 call in generated CUDA source"
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_stg128_predicated_codegen():
     """Test that stg128 with predicate generates tl::store_global_128_conditional(ptr, val, pred) in CUDA source."""
 
@@ -304,8 +305,8 @@ def test_stg128_predicated_codegen():
             # Only store for the first half of elements
             T.stg128(Y[pid * 4 : pid * 4 + 4], val, pred=pid < N // 8)
 
-    X = torch.randn(128, dtype=torch.float32, device="cuda")
-    Y = torch.zeros(128, dtype=torch.float32, device="cuda")
+    X = torch.randn(128, dtype=torch.float32, device=get_current_device())
+    Y = torch.zeros(128, dtype=torch.float32, device=get_current_device())
 
     stg128_pred_kernel(X, Y)
 
@@ -332,8 +333,8 @@ def test_stg256_predicated_codegen():
             # Only store for the first half of elements
             T.stg256(Y[pid * 8 : pid * 8 + 8], val, pred=pid < N // 16)
 
-    X = torch.randn(256, dtype=torch.float32, device="cuda")
-    Y = torch.zeros(256, dtype=torch.float32, device="cuda")
+    X = torch.randn(256, dtype=torch.float32, device=get_current_device())
+    Y = torch.zeros(256, dtype=torch.float32, device=get_current_device())
 
     stg256_pred_kernel(X, Y)
 

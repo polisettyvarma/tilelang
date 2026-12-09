@@ -4,6 +4,7 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 
 
 def test_assume_remove_boundary_check():
@@ -108,7 +109,7 @@ def test_assume_on_alloc_var():
     assert "if (" not in source
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_host_evaluable_assume_is_checked_at_runtime():
     @tilelang.jit
     def kernel_with_runtime_check():
@@ -125,10 +126,10 @@ def test_host_evaluable_assume_is_checked_at_runtime():
         return main
 
     jit_kernel = kernel_with_runtime_check()
-    jit_kernel(torch.empty(4, device="cuda"))
+    jit_kernel(torch.empty(4, device=get_current_device()))
 
     with pytest.raises(RuntimeError, match="Assume: N % 4 == 0"):
-        jit_kernel(torch.empty(2, device="cuda"))
+        jit_kernel(torch.empty(2, device=get_current_device()))
 
 
 if __name__ == "__main__":
