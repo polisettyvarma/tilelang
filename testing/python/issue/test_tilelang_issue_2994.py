@@ -18,6 +18,27 @@ def _generated_call_lines(source, function):
     return [line for line in source.splitlines() if f"{function}(" in line and not line.lstrip().startswith("TL_DEVICE")]
 
 
+def _cuda_spelling(source, dtype):
+    """Kernel source with XPU spellings of the packed int4 helpers replaced by
+    the CUDA ones, so one set of source checks covers both.
+
+    XPU loads one nibble with tl::int4_load<signed> and packs and stores lane
+    pairs with tl::int4_store_vec, where CUDA calls tl_<dtype>_packed_load and
+    tl_pack_<dtype>x2.
+    """
+    if "tl_templates/xpu" not in source:
+        return source
+    signed = "true" if dtype == "int4" else "false"
+    for xpu, cuda in (
+        (f"tl::int4_load<{signed}>(", f"tl_{dtype}_packed_load("),
+        ("tl::int4_store_vec<2>(", f"tl_pack_{dtype}x2("),
+        ("signed char", "int8_t"),
+        ("uchar", "uint8_t"),
+    ):
+        source = source.replace(xpu, cuda)
+    return source
+
+
 def _generated_call_count(source, function):
     return sum(line.count(f"{function}(") for line in _generated_call_lines(source, function))
 
@@ -237,14 +258,14 @@ def _packed_int4_scalar_load_kernel():
     return kernel
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize(("dtype", "storage_type"), [("int4", "int8_t"), ("uint4", "uint8_t")])
 def test_packed_int4x2_copy_round_trip(dtype, storage_type):
     n = 256
     kernel = _copy_kernel(dtype, n, threads=128)
     compiled = tilelang.compile(kernel, out_idx=[1])
 
-    assert storage_type in compiled.get_kernel_source()
+    assert storage_type in _cuda_spelling(compiled.get_kernel_source(), dtype)
     source = _packed_input(dtype, n)
     result = compiled(source)
     assert torch.equal(result.view(torch.uint8), source.view(torch.uint8))
@@ -530,7 +551,7 @@ def test_packed_int4_wide_unaligned_load_uses_logical_indices(
     assert _generated_call_count(source, f"tl_{dtype}_packed_load") == lanes
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("dtype", ["int4", "uint4"])
 @pytest.mark.parametrize("lanes", [4, 8])
 def test_packed_int4_wide_strided_gather_runtime(dtype, lanes):
@@ -555,10 +576,10 @@ def test_packed_int4_wide_strided_gather_runtime(dtype, lanes):
     )
 
     assert torch.equal(result.view(torch.uint8), expected)
-    assert _generated_call_count(compiled.get_kernel_source(), f"tl_{dtype}_packed_load") == lanes
+    assert _generated_call_count(_cuda_spelling(compiled.get_kernel_source(), dtype), f"tl_{dtype}_packed_load") == lanes
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize(
     ("dtype", "values", "expected"),
     [
@@ -573,7 +594,7 @@ def test_packed_int4x2_strided_gather_runtime(dtype, values, expected):
         source = source.view(torch.int8)
 
     result = compiled(source)
-    kernel_source = compiled.get_kernel_source()
+    kernel_source = _cuda_spelling(compiled.get_kernel_source(), dtype)
 
     assert _generated_call_count(kernel_source, f"tl_{dtype}_packed_load") == 2
     assert len(_generated_call_lines(kernel_source, f"tl_pack_{dtype}x2")) == 1
@@ -624,7 +645,7 @@ def test_packed_int4_scalar_load_sign_extension():
     assert torch.equal(result, expected)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize(("dtype", "value"), [("int4", -3), ("uint4", 13)])
 def test_packed_int4x2_broadcast_runtime(dtype, value):
     compiled = tilelang.compile(_packed_x2_broadcast_kernel(dtype, value))
@@ -634,10 +655,10 @@ def test_packed_int4x2_broadcast_runtime(dtype, value):
     compiled(output)
 
     assert output.view(torch.uint8).item() == 0xDD
-    assert f"tl_pack_{dtype}x2(" in compiled.get_kernel_source()
+    assert f"tl_pack_{dtype}x2(" in _cuda_spelling(compiled.get_kernel_source(), dtype)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize(("dtype", "offset", "expected"), [("int4", -3, 0xED), ("uint4", 2, 0x32)])
 def test_packed_int4x2_distinct_lane_runtime(dtype, offset, expected):
     compiled = tilelang.compile(_packed_x2_ramp_kernel(dtype, offset))
@@ -647,7 +668,7 @@ def test_packed_int4x2_distinct_lane_runtime(dtype, offset, expected):
     compiled(output)
 
     assert output.view(torch.uint8).item() == expected
-    assert f"tl_pack_{dtype}x2(" in compiled.get_kernel_source()
+    assert f"tl_pack_{dtype}x2(" in _cuda_spelling(compiled.get_kernel_source(), dtype)
 
 
 if __name__ == "__main__":
