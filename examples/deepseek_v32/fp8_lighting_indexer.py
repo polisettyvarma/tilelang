@@ -4,6 +4,7 @@ import tilelang
 from tilelang import language as T
 import torch
 from utils import generate_random_cu_seqlens, per_custom_dims_cast_to_fp8
+from tilelang.utils.device import get_current_device
 
 
 def display_error_message(msg):
@@ -72,7 +73,7 @@ class SupplyProg:
         for shape, dtype in zip(shapes, dtypes):
             key = self.get_key(shape, dtype)
             if key not in self.tensors_dict:
-                self.tensors_dict[key] = torch.randn(shape, dtype=dtype, device="cuda")
+                self.tensors_dict[key] = torch.randn(shape, dtype=dtype, device=get_current_device())
                 tensor_list.append(self.tensors_dict[key])
             else:
                 tensor_list.append(self.tensors_dict[key])
@@ -225,8 +226,8 @@ def ref_fp8_mqa_logits(q: torch.Tensor, kv: torch.Tensor, weights: torch.Tensor,
     k = k.float()
 
     seq_len_kv = kv.shape[0]
-    mask_lo = torch.arange(0, seq_len_kv, device="cuda")[None, :] >= cu_seqlen_ks[:, None]
-    mask_hi = torch.arange(0, seq_len_kv, device="cuda")[None, :] < cu_seqlen_ke[:, None]
+    mask_lo = torch.arange(0, seq_len_kv, device=get_current_device())[None, :] >= cu_seqlen_ks[:, None]
+    mask_hi = torch.arange(0, seq_len_kv, device=get_current_device())[None, :] < cu_seqlen_ke[:, None]
     mask = mask_lo & mask_hi
 
     score = torch.einsum("mhd,nd->hmn", q, k)
@@ -240,10 +241,10 @@ def ref_fp8_mqa_logits(q: torch.Tensor, kv: torch.Tensor, weights: torch.Tensor,
 def test_fp8_lighting_indexer(S=4096, SKV=8192, H=32, HKV=1, D=64, kv_stride=1):
     # initial random seed to make the performance reproducible
     torch.manual_seed(0)
-    q = torch.randn(S, H, D, device="cuda", dtype=torch.bfloat16).to(torch.bfloat16)
-    kv = torch.randn(SKV, D, device="cuda", dtype=torch.bfloat16).to(torch.bfloat16)
-    weights = torch.randn(S, H, device="cuda", dtype=torch.float32)
-    p = (torch.randn(S, SKV, device="cuda", dtype=torch.float32) * 4).softmax(dim=-1)
+    q = torch.randn(S, H, D, device=get_current_device(), dtype=torch.bfloat16).to(torch.bfloat16)
+    kv = torch.randn(SKV, D, device=get_current_device(), dtype=torch.bfloat16).to(torch.bfloat16)
+    weights = torch.randn(S, H, device=get_current_device(), dtype=torch.float32)
+    p = (torch.randn(S, SKV, device=get_current_device(), dtype=torch.float32) * 4).softmax(dim=-1)
 
     ks, ke = generate_random_cu_seqlens(per_cp_seqlen=S, cp_size=4, cp_rank=3, kv_stride=kv_stride, average_q_len=2048)
 
@@ -262,10 +263,11 @@ def test_fp8_lighting_indexer(S=4096, SKV=8192, H=32, HKV=1, D=64, kv_stride=1):
     def logits_fn():
         return mqa_attn_return_logits_interface(q=q_fp8, kv=kv_fp8, kv_scales=kv_scales, weights=weights, cu_seqlen_ks=ks, cu_seqlen_ke=ke)
 
-    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+    activity = torch.profiler.ProfilerActivity.XPU if q.device.type == "xpu" else torch.profiler.ProfilerActivity.CUDA
+    with torch.profiler.profile(activities=[activity]) as prof:
         logits_fn()
 
-    print(prof.key_averages().table(sort_by="cuda_time_total", max_name_column_width=50))
+    print(prof.key_averages().table(sort_by="device_time_total", max_name_column_width=50))
 
     logits_ms = do_bench(logits_fn, warmup=100, rep=100)
     logits_flops = 2 * cost_ref * H * D
@@ -276,9 +278,9 @@ def test_fp8_lighting_indexer(S=4096, SKV=8192, H=32, HKV=1, D=64, kv_stride=1):
 
 def run_regression_perf(S=4096, SKV=8192, H=32, HKV=1, D=64, kv_stride=1):
     torch.manual_seed(0)
-    q = torch.randn(S, H, D, device="cuda", dtype=torch.bfloat16).to(torch.bfloat16)
-    kv = torch.randn(SKV, D, device="cuda", dtype=torch.bfloat16).to(torch.bfloat16)
-    weights = torch.randn(S, H, device="cuda", dtype=torch.float32)
+    q = torch.randn(S, H, D, device=get_current_device(), dtype=torch.bfloat16).to(torch.bfloat16)
+    kv = torch.randn(SKV, D, device=get_current_device(), dtype=torch.bfloat16).to(torch.bfloat16)
+    weights = torch.randn(S, H, device=get_current_device(), dtype=torch.float32)
     ks, ke = generate_random_cu_seqlens(per_cp_seqlen=S, cp_size=4, cp_rank=3, kv_stride=kv_stride, average_q_len=2048)
 
     q_fp8 = q.to(torch.float8_e4m3fn)

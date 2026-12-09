@@ -3,6 +3,7 @@ import torch
 import tilelang
 from tilelang import language as T
 import argparse
+from tilelang.utils.device import get_current_device
 
 
 @tilelang.jit(
@@ -252,7 +253,7 @@ def sparse_mla_fwd_interface(
                 q,
                 kv,
                 indices,
-                torch.tensor([q_start_index_s], dtype=torch.int32, device="cuda"),
+                torch.tensor([q_start_index_s], dtype=torch.int32, device=get_current_device()),
                 heads,
                 dim,
                 tail_dim,
@@ -268,7 +269,7 @@ def sparse_mla_fwd_interface(
         q,
         kv,
         indices,
-        torch.tensor([q_start_index_s], dtype=torch.int32, device="cuda"),
+        torch.tensor([q_start_index_s], dtype=torch.int32, device=get_current_device()),
         heads,
         dim,
         tail_dim,
@@ -284,7 +285,7 @@ def sparse_mla_fwd_interface(
             q,
             kv,
             indices,
-            torch.tensor([q_start_index_s], dtype=torch.int32, device="cuda"),
+            torch.tensor([q_start_index_s], dtype=torch.int32, device=get_current_device()),
             heads,
             dim,
             tail_dim,
@@ -317,9 +318,9 @@ def ref_sparse_mla_fwd_interface(q, kv, indices, q_start_index_s, kv_stride=4, s
     b, _, _, dim_v = v.shape
     g_index = g
     h_index = h // g
-    compressed_casual_mask = torch.arange(q_start_index_s, sq + q_start_index_s, dtype=torch.int32, device="cuda").view(
+    compressed_casual_mask = torch.arange(q_start_index_s, sq + q_start_index_s, dtype=torch.int32, device=get_current_device()).view(
         -1, 1
-    ) >= torch.arange(kv_stride - 1, sk * kv_stride, kv_stride, dtype=torch.int32, device="cuda").view(1, -1)
+    ) >= torch.arange(kv_stride - 1, sk * kv_stride, kv_stride, dtype=torch.int32, device=get_current_device()).view(1, -1)
 
     mask = q.new_zeros(b, g_index, sq, sk + 1, dtype=torch.bool).scatter(3, indices.long(), 1)
     mask = mask[..., :-1]
@@ -345,14 +346,14 @@ def test_sparse_mla_fwd_pipelined(
     KV_stride = 1
 
     torch.random.manual_seed(0)
-    q = torch.randn((B, S, H, DQK), dtype=dtype, device="cuda").requires_grad_(True) / 10
-    kv = torch.randn((B, SKV, HKV, DQK), dtype=dtype, device="cuda").requires_grad_(True) / 10
-    q_start_s_index_t = torch.tensor([q_start_s_index], dtype=torch.int32, device="cuda")
+    q = torch.randn((B, S, H, DQK), dtype=dtype, device=get_current_device()).requires_grad_(True) / 10
+    kv = torch.randn((B, SKV, HKV, DQK), dtype=dtype, device=get_current_device()).requires_grad_(True) / 10
+    q_start_s_index_t = torch.tensor([q_start_s_index], dtype=torch.int32, device=get_current_device())
 
     q.clamp_(-10, 10)
     kv.clamp_(-10, 10)
 
-    indices = torch.full((B, S, HKV, topk), SKV, dtype=torch.int32, device="cuda")
+    indices = torch.full((B, S, HKV, topk), SKV, dtype=torch.int32, device=get_current_device())
     for b in range(B):
         for t in range(S):
             for h in range(HKV):
@@ -389,12 +390,12 @@ def run_regression_perf(B=1, S=4096, SKV=8192, H=128, HKV=1, DQK=576, DV=512, to
     KV_stride = 1
 
     torch.random.manual_seed(0)
-    q = torch.randn((B, S, H, DQK), dtype=dtype, device="cuda").requires_grad_(True) / 10
-    kv = torch.randn((B, SKV, HKV, DQK), dtype=dtype, device="cuda").requires_grad_(True) / 10
+    q = torch.randn((B, S, H, DQK), dtype=dtype, device=get_current_device()).requires_grad_(True) / 10
+    kv = torch.randn((B, SKV, HKV, DQK), dtype=dtype, device=get_current_device()).requires_grad_(True) / 10
     q.clamp_(-10, 10)
     kv.clamp_(-10, 10)
 
-    indices = torch.full((B, S, HKV, topk), SKV, dtype=torch.int32, device="cuda")
+    indices = torch.full((B, S, HKV, topk), SKV, dtype=torch.int32, device=get_current_device())
     for b in range(B):
         for t in range(S):
             for h in range(HKV):
@@ -412,7 +413,7 @@ def run_regression_perf(B=1, S=4096, SKV=8192, H=128, HKV=1, DQK=576, DV=512, to
             q,
             kv,
             indices,
-            torch.tensor([q_start_s_index], dtype=torch.int32, device="cuda"),
+            torch.tensor([q_start_s_index], dtype=torch.int32, device=get_current_device()),
             heads,
             dim,
             tail_dim,

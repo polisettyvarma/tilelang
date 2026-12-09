@@ -19,8 +19,7 @@ def test_example_fp8_fp4_gemm_1d1d():
     fp8_fp4_gemm_1d1d_sm100.check_correctness(M=256, N=8192, K=512)
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_eq(9, 0)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(9, 0, mode="eq")
 def test_example_sparse_attn_fwd_sm90():
     sparse_attn_fwd_sm90.test_correctness()
 

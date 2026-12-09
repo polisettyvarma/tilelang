@@ -31,6 +31,7 @@ __all__ = [
     "requires_xpu",
     "requires_cutedsl",
     "requires_cuda_compute_version",
+    "requires_cuda_compute_version_or_xpu",
     "without_kernel_cache",
     "default_target_is_cutedsl",
     "process_func",
@@ -329,6 +330,21 @@ def requires_cuda_compute_version(major_version, minor_version=0, mode="ge"):
 
     def inner(func):
         return _compose([func], requires)
+
+    return inner
+
+
+def requires_cuda_compute_version_or_xpu(major_version, minor_version=0, mode="ge"):
+    """Skip the test unless an XPU is available, or CUDA meets the compute
+    version (see :func:`requires_cuda_compute_version`).
+
+    For examples written for a CUDA architecture that also run on Intel XPUs.
+    """
+
+    def inner(func):
+        if not _feature_skip_reasons(requires_xpu):
+            return requires_xpu(func)
+        return requires_cuda_compute_version(major_version, minor_version, mode)(func)
 
     return inner
 

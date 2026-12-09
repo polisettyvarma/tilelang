@@ -16,6 +16,7 @@ import tilelang
 from tilelang.profiler import do_bench
 import tilelang.language as T
 import argparse
+from tilelang.utils.device import get_current_device
 
 
 @tilelang.jit(
@@ -200,10 +201,10 @@ def test_correctness(
     torch_dtype = T_dtype.as_torch()
 
     torch.manual_seed(42)
-    Q = torch.randn(BATCH, N_CTX, H, D_HEAD, dtype=torch_dtype, device="cuda")
-    KV = torch.randn(BATCH, N_KV, D_HEAD, dtype=torch_dtype, device="cuda")
-    attn_sink = torch.randn(H, dtype=torch_dtype, device="cuda")
-    topk_idxs = torch.randint(0, N_KV, (BATCH, N_CTX, TOPK), dtype=torch.int32, device="cuda")
+    Q = torch.randn(BATCH, N_CTX, H, D_HEAD, dtype=torch_dtype, device=get_current_device())
+    KV = torch.randn(BATCH, N_KV, D_HEAD, dtype=torch_dtype, device=get_current_device())
+    attn_sink = torch.randn(H, dtype=torch_dtype, device=get_current_device())
+    topk_idxs = torch.randint(0, N_KV, (BATCH, N_CTX, TOPK), dtype=torch.int32, device=get_current_device())
 
     scale = 1.0 / math.sqrt(D_HEAD)
 
@@ -235,10 +236,10 @@ def benchmark_fwd(
 
     with torch.no_grad():
         torch.manual_seed(42)
-        Q = torch.randn(BATCH, N_CTX, H, D_HEAD, dtype=torch_dtype, device="cuda")
-        KV = torch.randn(BATCH, N_KV, D_HEAD, dtype=torch_dtype, device="cuda")
-        attn_sink = torch.randn(H, dtype=torch_dtype, device="cuda")
-        topk_idxs = torch.randint(0, N_KV, (BATCH, N_CTX, TOPK), dtype=torch.int32, device="cuda")
+        Q = torch.randn(BATCH, N_CTX, H, D_HEAD, dtype=torch_dtype, device=get_current_device())
+        KV = torch.randn(BATCH, N_KV, D_HEAD, dtype=torch_dtype, device=get_current_device())
+        attn_sink = torch.randn(H, dtype=torch_dtype, device=get_current_device())
+        topk_idxs = torch.randint(0, N_KV, (BATCH, N_CTX, TOPK), dtype=torch.int32, device=get_current_device())
 
         kernel = sparse_attn_fwd(BATCH, H, N_CTX, N_KV, D_HEAD, TOPK, dtype=dtype_str)
         latency_tl = do_bench(lambda: kernel(Q, KV, topk_idxs, attn_sink))

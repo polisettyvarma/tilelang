@@ -4,6 +4,7 @@ import torch
 import tilelang.testing
 import tilelang
 import tilelang.language as T
+from tilelang.utils.device import get_current_device
 
 tilelang.testing.set_random_seed(42)
 
@@ -113,8 +114,8 @@ def ref_deepgemm_fp8(A_fp8, B_fp8, A_scale, B_scale, out_dtype):
     M, N, K = A_fp8.shape[0], B_fp8.shape[0], A_fp8.shape[1]
     A_scales = A_scale.view(M // 128, 128, K // 128).permute(0, 2, 1)
     B_scales = B_scale.repeat_interleave(128, dim=1).view(N // 128, K // 128, 128)
-    C = torch.zeros(M, N, device="cuda", dtype=out_dtype)
-    c_acc = torch.zeros(128, 128, device="cuda", dtype=torch.float32)
+    C = torch.zeros(M, N, device=get_current_device(), dtype=out_dtype)
+    c_acc = torch.zeros(128, 128, device=get_current_device(), dtype=torch.float32)
     for i in range(ceildiv(M, 128)):
         for j in range(ceildiv(N, 128)):
             c_acc.zero_()
@@ -144,8 +145,8 @@ def assert_tl_gemm_correctness(M, N, K, block_N, in_dtype, out_dtype, accum_dtyp
     # src_code is the generated cuda source
     assert src_code is not None
 
-    A = torch.randn(M, K).to(torch.bfloat16).cuda()
-    B = torch.randn(N, K).to(torch.bfloat16).cuda()
+    A = torch.randn(M, K).to(torch.bfloat16).to(get_current_device())
+    B = torch.randn(N, K).to(torch.bfloat16).to(get_current_device())
     A_fp8, A_scale = per_token_cast_to_fp8(A.clone())
     B_fp8, B_scale = per_block_cast_to_fp8(B.clone())
 

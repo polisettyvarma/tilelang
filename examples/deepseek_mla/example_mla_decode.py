@@ -5,7 +5,7 @@ from tilelang.autotuner import *
 import tilelang.language as T
 from einops import rearrange, einsum
 import argparse
-from tilelang.utils.device import get_max_dynamic_shared_memory
+from tilelang.utils.device import IS_XPU, get_max_dynamic_shared_memory
 
 
 @tilelang.jit(
@@ -221,7 +221,12 @@ def get_decode_configs(heads, kv_heads):
     # per-block dynamic shared memory at about 99 KiB. The smaller tile also
     # needs fewer warps for T.gemm to partition it.
     optin_smem = get_max_dynamic_shared_memory()
-    if optin_smem < 160 * 1024:
+    if IS_XPU:
+        # XPU sub-groups take 8x16 GEMM tiles, so a 16-row GEMM can be split
+        # by rows. With 4 sub-groups, both GEMMs of a 64-wide tile split by
+        # columns only and agree on which threads hold each row.
+        block_n, cap, threads = 64, 16, 64
+    elif optin_smem < 160 * 1024:
         block_n, cap, threads = 32, 16, 128
     else:
         block_n, cap, threads = 64, 64, 256

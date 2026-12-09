@@ -5,6 +5,7 @@ from tvm import tirx
 import itertools
 import torch
 import argparse
+from tilelang.utils.device import get_current_device
 
 
 def _tir_u8_to_f4_to_f16(nbit: int, val: tirx.PrimExpr, pos: tirx.PrimExpr, dtype: str):
@@ -85,7 +86,7 @@ def test_fp4_fp16_convert_close():
         T.float16,
     )
 
-    B = torch.randint(0, 16, (N, K // 2), dtype=torch.uint8, device="cuda").to(torch.uint8)
+    B = torch.randint(0, 16, (N, K // 2), dtype=torch.uint8, device=get_current_device()).to(torch.uint8)
     tl_out = kernel(B)
     ref_out = torch_convert(B)
     assert torch.allclose(tl_out, ref_out, rtol=0.01, atol=0.01), (tl_out, ref_out)

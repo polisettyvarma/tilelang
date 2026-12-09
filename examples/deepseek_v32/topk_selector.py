@@ -1,6 +1,7 @@
 import torch
 import tilelang
 import tilelang.language as T
+from tilelang.utils.device import Event, get_current_device, device_synchronize
 
 pass_configs = {
     tilelang.PassConfigKey.TL_DISABLE_THREAD_STORAGE_SYNC: True,
@@ -204,9 +205,9 @@ def tl_topk(input, starts, ends, topk):
 
 def test_topk_selector(batch=64, seq_len=32 * 1024, topk=2048):
     torch.manual_seed(1)
-    input = torch.randn(batch, seq_len, dtype=torch.float32).cuda()
-    starts = torch.zeros(batch, dtype=torch.int32).cuda()
-    ends = torch.ones(batch, dtype=torch.int32).cuda() * seq_len
+    input = torch.randn(batch, seq_len, dtype=torch.float32).to(get_current_device())
+    starts = torch.zeros(batch, dtype=torch.int32).to(get_current_device())
+    ends = torch.ones(batch, dtype=torch.int32).to(get_current_device()) * seq_len
 
     indexes = tl_topk(input, starts, ends, topk)
     print(indexes)
@@ -227,23 +228,23 @@ def test_topk_selector(batch=64, seq_len=32 * 1024, topk=2048):
         intersection = set_ref & set_trt
         print("selected/all:", len(intersection), "/", len(set_ref), "=", len(intersection) / len(set_ref))
 
-    # Performance test with CUDA events
+    # Performance test with device events
 
-    torch.cuda.synchronize()
-    start_event = torch.cuda.Event(enable_timing=True)
-    end_event = torch.cuda.Event(enable_timing=True)
+    device_synchronize()
+    start_event = Event(enable_timing=True)
+    end_event = Event(enable_timing=True)
 
     # Warmup
     for _ in range(5):
         _ = tl_topk(input, starts, ends, topk)
-    torch.cuda.synchronize()
+    device_synchronize()
 
     n_iters = 20
     start_event.record()
     for _ in range(n_iters):
         _ = tl_topk(input, starts, ends, topk)
     end_event.record()
-    torch.cuda.synchronize()
+    device_synchronize()
     elapsed_time_ms = start_event.elapsed_time(end_event)
     print(f"Average tl_topk time: {elapsed_time_ms / n_iters:.3f} ms")
 
@@ -252,16 +253,16 @@ def test_topk_selector(batch=64, seq_len=32 * 1024, topk=2048):
     for _ in range(n_iters):
         _ = torch.topk(input, topk, dim=-1)[1]
     end_event.record()
-    torch.cuda.synchronize()
+    device_synchronize()
     elapsed_time_ms = start_event.elapsed_time(end_event)
     print(f"Average torch.topk time: {elapsed_time_ms / n_iters:.3f} ms")
 
 
 def run_regression_perf(batch=64, seq_len=32 * 1024, topk=2048):
     torch.manual_seed(1)
-    input = torch.randn(batch, seq_len, dtype=torch.float32).cuda()
-    starts = torch.zeros(batch, dtype=torch.int32).cuda()
-    ends = torch.ones(batch, dtype=torch.int32).cuda() * seq_len
+    input = torch.randn(batch, seq_len, dtype=torch.float32).to(get_current_device())
+    starts = torch.zeros(batch, dtype=torch.int32).to(get_current_device())
+    ends = torch.ones(batch, dtype=torch.int32).to(get_current_device()) * seq_len
 
     from tilelang.profiler import do_bench
 

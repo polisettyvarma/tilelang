@@ -167,7 +167,9 @@ def sparse_mla_fwd(
     return Output, Lse
 
 
-def sparse_mla_fwd_interface(q, kv, indices, sm_scale=None, return_p_sum: bool = False, d_v=512, block_I=64, num_stages=2, threads=256):
+def sparse_mla_fwd_interface(
+    q, kv, indices, sm_scale=None, return_p_sum: bool = False, d_v=512, block_I=None, num_stages=None, threads=256
+):
     is_casual = True
     assert return_p_sum == False, "This kernel file is for fwd only"
     assert q.is_contiguous() and kv.is_contiguous() and indices.is_contiguous()
@@ -183,6 +185,12 @@ def sparse_mla_fwd_interface(q, kv, indices, sm_scale=None, return_p_sum: bool =
     _, _, _, topk = indices.shape
     assert indices.shape == (batch, seq_len, kv_group, topk)
 
+    # 64 KV rows in 2 stages need about 230 KiB of shared memory with 64
+    # heads; Intel XPUs have 128 KiB per work-group, which 32 rows in one
+    # stage fit.
+    on_xpu = q.device.type == "xpu"
+    block_I = block_I if block_I is not None else (32 if on_xpu else 64)
+    num_stages = num_stages if num_stages is not None else (1 if on_xpu else 2)
     out, lse = sparse_mla_fwd(
         q, kv, indices, heads, dim, tail_dim, topk, kv_group, sm_scale, is_casual, block_I=block_I, num_stages=num_stages, threads=threads
     )
@@ -237,8 +245,8 @@ def test_sparse_mla_fwd(
     topk=2048,
     dtype=torch.bfloat16,
     check_correctness=True,
-    block_I=64,
-    num_stages=2,
+    block_I=None,
+    num_stages=None,
     threads=256,
     profile=True,
     indices=None,

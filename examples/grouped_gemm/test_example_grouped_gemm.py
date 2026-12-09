@@ -37,14 +37,12 @@ def _run_grouped_gemm_bwd_small():
     )
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version(9, 0)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(9, 0)
 def test_example_grouped_gemm_fwd_small():
     _run_grouped_gemm_fwd_small()
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version(9, 0)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(9, 0)
 def test_example_grouped_gemm_fwd_ptr_small():
     example_grouped_gemm_fwd_ptr.run_tilelang_grouped_gemm_ptr(
         [5, 9, 13],
@@ -59,8 +57,7 @@ def test_example_grouped_gemm_fwd_ptr_small():
     )
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version(9, 0)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(9, 0)
 def test_example_grouped_gemm_bwd_small():
     _run_grouped_gemm_bwd_small()
 

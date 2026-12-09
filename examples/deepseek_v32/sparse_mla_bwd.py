@@ -3,6 +3,7 @@ import tilelang
 from tilelang import language as T
 import torch
 from utils import assert_tensors_similar
+from tilelang.utils.device import get_current_device
 
 
 @tilelang.jit
@@ -92,6 +93,7 @@ def bwd(
     block_size=32,
     num_stages=0,
     threads=None,
+    block_H=64,
     indices_dtype=T.int32,
     dtype=T.bfloat16,
     accum_dtype=T.float32,
@@ -121,7 +123,7 @@ def bwd(
 
     H = H_kv
     padded_H = max(tilelang.math.next_power_of_2(H_kv), 16)
-    block_H = min(64, padded_H)
+    block_H = min(block_H, padded_H)
     # adaptive: this kernel is memory-pipe bound. When the head count is not split across
     # blocks (block_H>=64), 256 threads (8 warps) issue many more cp.async copies at once
     # than 128 (4 warps), greatly raising in-flight bytes -- the main perf lever here.
@@ -268,7 +270,10 @@ def sparse_mla_bwd(q, kv, o, do, indices, lse, sm_scale=None, is_casual=True, re
     if delta is None:
         delta = preprocess(o, do)
     dkv = torch.zeros_like(kv, dtype=torch.float32)
-    dq = bwd(q, kv, do, indices, lse, delta, dkv, H, D, D_tail, topk, kv_group, sm_scale, is_casual)
+    # 64 heads per block need about 150 KiB of shared memory; Intel XPUs have
+    # 128 KiB per work-group.
+    block_H = 32 if q.device.type == "xpu" else 64
+    dq = bwd(q, kv, do, indices, lse, delta, dkv, H, D, D_tail, topk, kv_group, sm_scale, is_casual, block_H=block_H)
     dkv = postprocess(dkv, D, D_tail, kv_group)
 
     return dq, dkv
@@ -288,11 +293,11 @@ def ref_sparse_mla_bwd_interface(q, kv, o, do, indices, lse, sm_scale=None, is_c
 
 def test_sparse_mla_bwd(B=1, S=4096, SKV=8192, H=64, HKV=1, DQKV=576, DV=512, topk=2048, dtype=torch.bfloat16, check_correctness=True):
     # Prepare data
-    q = torch.randn((B, S, H, DQKV), dtype=dtype, device="cuda").requires_grad_(True)
-    kv = torch.randn((B, SKV, HKV, DQKV), dtype=dtype, device="cuda").requires_grad_(True)
-    do = torch.randn((B, S, H, DV), dtype=dtype, device="cuda")
+    q = torch.randn((B, S, H, DQKV), dtype=dtype, device=get_current_device()).requires_grad_(True)
+    kv = torch.randn((B, SKV, HKV, DQKV), dtype=dtype, device=get_current_device()).requires_grad_(True)
+    do = torch.randn((B, S, H, DV), dtype=dtype, device=get_current_device())
 
-    indices = torch.full((B, S, HKV, topk), SKV, dtype=torch.int32, device="cuda")
+    indices = torch.full((B, S, HKV, topk), SKV, dtype=torch.int32, device=get_current_device())
     for b in range(B):
         for t in range(S):
             for h in range(HKV):
@@ -334,12 +339,11 @@ def test_sparse_mla_bwd(B=1, S=4096, SKV=8192, H=64, HKV=1, DQKV=576, DV=512, to
 
 def run_regression_perf(B=1, S=4096, SKV=8192, H=64, HKV=1, DQKV=576, DV=512, topk=2048, dtype=torch.bfloat16):
     torch.manual_seed(42)
-    torch.cuda.manual_seed_all(42)
-    q = torch.randn((B, S, H, DQKV), dtype=dtype, device="cuda").requires_grad_(True)
-    kv = torch.randn((B, SKV, HKV, DQKV), dtype=dtype, device="cuda").requires_grad_(True)
-    do = torch.randn((B, S, H, DV), dtype=dtype, device="cuda")
+    q = torch.randn((B, S, H, DQKV), dtype=dtype, device=get_current_device()).requires_grad_(True)
+    kv = torch.randn((B, SKV, HKV, DQKV), dtype=dtype, device=get_current_device()).requires_grad_(True)
+    do = torch.randn((B, S, H, DV), dtype=dtype, device=get_current_device())
 
-    indices = torch.full((B, S, HKV, topk), SKV, dtype=torch.int32, device="cuda")
+    indices = torch.full((B, S, HKV, topk), SKV, dtype=torch.int32, device=get_current_device())
     for b in range(B):
         for t in range(S):
             for h in range(HKV):

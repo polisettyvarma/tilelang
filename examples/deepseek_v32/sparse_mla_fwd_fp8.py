@@ -3,6 +3,7 @@ import torch
 import tilelang
 from tilelang import language as T
 from utils import assert_tensors_similar
+from tilelang.utils.device import get_current_device
 
 
 @tilelang.jit(
@@ -228,7 +229,9 @@ def sparse_mla_fwd_fp8(
     return Output, Lse
 
 
-def sparse_mla_fwd_fp8_interface(q, kv, indices, sm_scale=None, return_p_sum: bool = False, d_v=512, block_I=64, num_stages=2, threads=256):
+def sparse_mla_fwd_fp8_interface(
+    q, kv, indices, sm_scale=None, return_p_sum: bool = False, d_v=512, block_I=64, num_stages=None, threads=256
+):
     """Run the FP8 kernel on fp8 e4m3 tensors, returning a bf16 output and fp32 lse."""
     is_casual = True
     assert return_p_sum == False, "This kernel file is for fwd only"
@@ -246,6 +249,10 @@ def sparse_mla_fwd_fp8_interface(q, kv, indices, sm_scale=None, return_p_sum: bo
     _, _, _, topk = indices.shape
     assert indices.shape == (batch, seq_len, kv_group, topk)
 
+    if num_stages is None:
+        # Two stages need about 146 KiB of shared memory; Intel XPUs have
+        # 128 KiB per work-group.
+        num_stages = 1 if q.device.type == "xpu" else 2
     out, lse = sparse_mla_fwd_fp8(
         q, kv, indices, heads, dim, tail_dim, topk, kv_group, sm_scale, is_casual, block_I=block_I, num_stages=num_stages, threads=threads
     )
@@ -268,8 +275,8 @@ def ref_sparse_mla_fwd_interface(q, kv, indices, sm_scale=None, is_casual=True):
     b, _, _, dim_v = v.shape
     g_index = g
     h_index = h // g
-    compressed_casual_mask = torch.arange(0, sq, dtype=torch.int32, device="cuda").view(-1, 1) >= torch.arange(
-        1 - 1, sk * 1, 1, dtype=torch.int32, device="cuda"
+    compressed_casual_mask = torch.arange(0, sq, dtype=torch.int32, device=get_current_device()).view(-1, 1) >= torch.arange(
+        1 - 1, sk * 1, 1, dtype=torch.int32, device=get_current_device()
     ).view(1, -1)
 
     mask = q.new_zeros(b, g_index, sq, sk + 1, dtype=torch.bool).scatter(3, indices.long(), 1)
@@ -293,12 +300,12 @@ def ref_sparse_mla_fwd_interface(q, kv, indices, sm_scale=None, is_casual=True):
 def _make_inputs(B, S, SKV, H, HKV, DQK, topk):
     """Build fp8 inputs plus their dequantized bf16 twins, and a causal top-k index set."""
     torch.random.manual_seed(0)
-    q_bf16 = torch.randn((B, S, H, DQK), dtype=torch.bfloat16, device="cuda")
-    kv_bf16 = torch.randn((B, SKV, HKV, DQK), dtype=torch.bfloat16, device="cuda")
+    q_bf16 = torch.randn((B, S, H, DQK), dtype=torch.bfloat16, device=get_current_device())
+    kv_bf16 = torch.randn((B, SKV, HKV, DQK), dtype=torch.bfloat16, device=get_current_device())
     q = q_bf16.to(torch.float8_e4m3fn)
     kv = kv_bf16.to(torch.float8_e4m3fn)
 
-    indices = torch.full((B, S, HKV, topk), SKV, dtype=torch.int32, device="cuda")
+    indices = torch.full((B, S, HKV, topk), SKV, dtype=torch.int32, device=get_current_device())
     for b in range(B):
         for t in range(S):
             for h in range(HKV):
@@ -318,7 +325,7 @@ def test_sparse_mla_fwd_fp8(
     topk=2048,
     check_correctness=True,
     block_I=64,
-    num_stages=2,
+    num_stages=None,
     threads=256,
 ):
     """Check the FP8 kernel against the float32 reference and report throughput."""

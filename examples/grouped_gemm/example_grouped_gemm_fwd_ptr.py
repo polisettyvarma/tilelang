@@ -6,12 +6,16 @@ import torch
 
 import tilelang as tl
 import tilelang.language as T
+from tilelang.utils.device import Event, device_synchronize, get_current_device
 
 
 def make_ptr_table(tensors):
     assert tensors, "pointer table requires at least one tensor"
     device = tensors[0].device
-    return torch.tensor([tensor.data_ptr() for tensor in tensors], device=device, dtype=torch.int64)
+    # Store the address bits as int64: Intel XPU device addresses have the top
+    # bit set, which a Python int over 2**63 cannot be converted with.
+    ptrs = [tensor.data_ptr() for tensor in tensors]
+    return torch.tensor([p - (1 << 64) if p >= 1 << 63 else p for p in ptrs], device=device, dtype=torch.int64)
 
 
 def torch_grouped_gemm_ptr(a_list, b_list):
@@ -104,15 +108,15 @@ def verify_outputs(outputs, refs, batch_sizes_list, atol=1e-2, rtol=1e-2):
 def benchmark(kernel, inputs, warmup=50, rep=100):
     for _ in range(warmup):
         kernel(*inputs)
-    torch.cuda.synchronize()
+    device_synchronize()
 
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
+    start = Event(enable_timing=True)
+    end = Event(enable_timing=True)
     start.record()
     for _ in range(rep):
         kernel(*inputs)
     end.record()
-    torch.cuda.synchronize()
+    device_synchronize()
     return start.elapsed_time(end) / rep
 
 
@@ -127,14 +131,14 @@ def run_tilelang_grouped_gemm_ptr(
     threads=128,
     profile=False,
 ):
-    device = torch.device("cuda")
+    device = torch.device(get_current_device())
     dtype = torch.float16
     program = grouped_gemm_ptr(batch_sizes_list, K, N, block_M, block_N, block_K, num_stages, threads)
     # The ptr-backed grouped GEMM example is intended to exercise the regular CUDA
     # execution path; CuTeDSL does not support these handle tensors.
     kernel = tl.compile(
         program,
-        target="cuda",
+        target="xpu" if device.type == "xpu" else "cuda",
         execution_backend="auto",
         pass_configs={"tl.disable_warp_specialized": True},
     )
