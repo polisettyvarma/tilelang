@@ -415,5 +415,37 @@ def test_compile_only_cli_optional_cuda_target(tmp_path: Path):
     assert "add_kernel" in text
 
 
+def _xpu_codegen_available():
+    from tilelang import tvm
+
+    return tvm.get_global_func("target.build.tilelang_xpu_without_compile", allow_missing=True) is not None
+
+
+@pytest.mark.skipif(not _xpu_codegen_available(), reason="XPU codegen FFI missing")
+def test_compile_kernel_source_optional_xpu():
+    source = compile_kernel_source(_add.get_tir(), "xpu")
+
+    assert source.strip()
+    assert _looks_like_generated_source(source)
+    assert "TL_XPU_KERNEL" in source
+    assert "add_kernel" in source
+
+
+@pytest.mark.skipif(not _xpu_codegen_available(), reason="XPU codegen FFI missing")
+def test_compile_only_cli_optional_xpu_target(tmp_path: Path):
+    example = tmp_path / "example.py"
+    output = tmp_path / "out.s"
+    example.write_text(_COMPILE_ONLY_EXAMPLE)
+
+    result = _run_cli("--target", "xpu", "--output_file", str(output), str(example))
+
+    assert result.returncode == 0, result.stderr
+    text = output.read_text()
+    assert text.strip()
+    assert _looks_like_generated_source(text)
+    assert "TL_XPU_KERNEL" in text
+    assert "add_kernel" in text
+
+
 if __name__ == "__main__":
     tilelang.testing.main()
