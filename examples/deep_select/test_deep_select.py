@@ -137,7 +137,7 @@ def test_short_k1024_dispatch(batch):
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("return_values", [False, True])
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_copy_all_and_replay(dtype, index_dtype, return_values):
     for n in (33, 1024, 4096):
         # Contiguous storage views need not have a vector-aligned base pointer.
@@ -149,14 +149,15 @@ def test_copy_all_and_replay(dtype, index_dtype, return_values):
         assert (values is None) == (not return_values)
         if values is not None:
             assert values.data_ptr() != x.data_ptr()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
+        device = torch.get_device_module(x.device)
+        graph = device.XPUGraph() if x.device.type == "xpu" else device.CUDAGraph()
+        with device.graph(graph):
             run()
         x.normal_()
         x[:, ::2] = -0.0
         indices.fill_(-1)
         graph.replay()
-        torch.cuda.synchronize()
+        device.synchronize()
         assert indices.dtype == index_dtype
         assert torch.equal(indices, torch.arange(n, device=x.device).expand(3, n))
         check_result(x, n, (values, indices))
@@ -189,13 +190,14 @@ def test_tma_ring_and_replay(dtype, blocks, k):
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_tma_default_and_unaligned_fallback(dtype):
     # Contiguous does not imply a 16-byte aligned base (e.g. a storage view).
     storage = torch.randn(32 * 131072 + 1, device=get_current_device(), dtype=dtype)
     aligned = storage[:-1].view(32, 131072)
     run = prepare_deep_select(aligned, 512)
-    assert bool(run.configuration["tma_stages"]) == (torch.cuda.get_device_capability()[0] >= 9)
+    has_tma = aligned.device.type == "cuda" and torch.cuda.get_device_capability()[0] >= 9
+    assert bool(run.configuration["tma_stages"]) == has_tma
     check_result(aligned, 512, run())
     for x, use_tma in [(storage[1:].view(32, 131072), True), (aligned, False)]:
         run = prepare_deep_select(x, 512, use_tma=use_tma)
