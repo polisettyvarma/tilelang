@@ -219,6 +219,59 @@ template <bool kSat> TL_DEVICE float cvt_f32_to_tf32_rn(float src) {
   }
   return __builtin_bit_cast(float, bits);
 }
+
+// T.cast(float32 -> bfloat16 / float16, round="rs"), as PTX
+// cvt.rs.satfinite: the random bits are added to the mantissa bits the
+// conversion drops, and a carry out of them rounds away from zero.
+// Infinities and overflowing values become the largest finite value, NaN the
+// canonical NaN 0x7fff. rbits holds one lane's random bits in its low 16.
+
+// bfloat16 drops the 16 low bits of every float, subnormals included, and
+// takes 16 random bits.
+TL_DEVICE bfloat16_t cvt_f32_to_bf16_rs(float src, uint rbits) {
+  const uint bits = __builtin_bit_cast(uint, src);
+  const uint sign = (bits >> 16) & 0x8000u;
+  const uint magnitude = bits & 0x7fffffffu;
+  if (magnitude > 0x7f800000u) {
+    return bfloat16_t::from_bits(0x7fffu);
+  }
+  uint result = (magnitude + (rbits & 0xffffu)) >> 16;
+  if (result >= 0x7f80u) {
+    result = 0x7f7fu;
+  }
+  return bfloat16_t::from_bits(sign | result);
+}
+
+// float16 takes 13 random bits, for the 13 mantissa bits a float loses in
+// float16's normal range. A float16 subnormal loses more: the random bits
+// are added to the 13 highest of them, and the rest are dropped.
+TL_DEVICE half_t cvt_f32_to_f16_rs(float src, uint rbits) {
+  const uint bits = __builtin_bit_cast(uint, src);
+  const uint sign = (bits >> 16) & 0x8000u;
+  const uint magnitude = bits & 0x7fffffffu;
+  if (magnitude > 0x7f800000u) {
+    return __builtin_bit_cast(half_t, (ushort)0x7fffu);
+  }
+  rbits &= 0x1fffu;
+  const uint exponent = magnitude >> 23;
+  uint result;
+  if (exponent >= 113u) {
+    // float16 normal range (2^-14 and up): rebias the exponent from 127 to
+    // 15 and drop the 13 low mantissa bits.
+    result = (magnitude - (112u << 23) + rbits) >> 13;
+    if (result >= 0x7c00u) {
+      result = 0x7bffu;
+    }
+  } else {
+    // In units of 2^-37: float16's smallest subnormal, 2^-24, with 13 bits
+    // below it. A carry into 0x400 gives the smallest normal, 2^-14.
+    const uint shift = 113u - exponent;
+    const uint mantissa = (magnitude & 0x7fffffu) | 0x800000u;
+    const uint scaled = shift < 32u ? mantissa >> shift : 0u;
+    result = (scaled + rbits) >> 13;
+  }
+  return __builtin_bit_cast(half_t, (ushort)(sign | result));
+}
 } // namespace tl
 
 namespace tl {

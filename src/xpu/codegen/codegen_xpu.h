@@ -80,6 +80,8 @@ private:
   static bool IsNativeVector(DataType t);
   void PrintMinMax(const PrimExpr &a, const PrimExpr &b, DataType t,
                    const char *name, std::ostream &os);
+  /*! \brief A float32 to float16 / bfloat16 cast with round="rs". */
+  void PrintStochasticRoundCast(const CastNode *op, std::ostream &os);
   /*! \brief Whether \p buffer holds int4 / uint4 / float4_e2m1fn packed
    *  two per byte: global and shared buffers do, registers and local arrays
    *  hold one value per byte (tl_templates/xpu/common.h, fp8.h). */

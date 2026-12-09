@@ -8,6 +8,7 @@ import subprocess
 import sys
 import textwrap
 
+import numpy as np
 import pytest
 import torch
 
@@ -965,8 +966,111 @@ def test_xpu_fp8_codegen():
             for i in T.Parallel(128):
                 B[i] = T.cast(A[i], "float8_e4m3fn", round="rs", rbits=T.uint32(7))
 
-    with pytest.raises(Exception, match="does not support the rounding mode 'rs'"):
+    with pytest.raises(Exception, match="round 'rs' is not supported for a cast from float32 to float8_e4m3fn"):
         _lower_source(rs)
+
+
+def _rs_per_element(M, dtype, src_dtype="float32", round="rs", sat=True):
+    """B = A cast to dtype with stochastic rounding, one rbits word per element."""
+
+    @T.prim_func
+    def main(A: T.Tensor((M,), src_dtype), R: T.Tensor((M,), "uint32"), B: T.Tensor((M,), dtype)):
+        with T.Kernel(T.ceildiv(M, 128), threads=128) as bx:
+            for i in T.Parallel(128):
+                rbits = R[bx * 128 + i] if round == "rs" else None
+                B[bx * 128 + i] = T.cast(A[bx * 128 + i], dtype, round=round, sat=sat, rbits=rbits)
+
+    return main
+
+
+def _rs_shared_word(M, dtype, word):
+    """A vectorized stochastically rounded cast whose lanes share one rbits word."""
+
+    @T.prim_func
+    def main(A: T.Tensor((M,), "float32"), B: T.Tensor((M,), dtype)):
+        with T.Kernel(1, threads=32):
+            A_local = T.alloc_fragment((M,), "float32")
+            B_local = T.alloc_fragment((M,), dtype)
+            T.copy(A, A_local)
+            for i in T.Parallel(M):
+                B_local[i] = T.cast(A_local[i], dtype, round="rs", rbits=T.uint32(word))
+            T.copy(B_local, B)
+
+    return main
+
+
+def _rs_reference(a, rbits, dtype):
+    """PTX cvt.rs.satfinite.{f16,bf16}.f32 on float32 array a and per-lane random
+    bits: rbits is added to the dropped mantissa bits (13 for float16, at the
+    top of what a subnormal drops; 16 for bfloat16), a carry rounds away from
+    zero, overflow saturates and NaN becomes 0x7fff. Returns the uint16 codes."""
+    bits = a.view(np.uint32).astype(np.uint64)
+    rbits = rbits.astype(np.uint64)
+    sign = (bits >> 16) & 0x8000
+    magnitude = bits & 0x7FFFFFFF
+    if dtype == "bfloat16":
+        code = np.minimum((magnitude + (rbits & 0xFFFF)) >> 16, 0x7F7F)
+    else:
+        rbits = rbits & 0x1FFF
+        exponent = (magnitude >> 23).astype(np.int64)
+        normal = np.minimum((magnitude - (112 << 23) + rbits) >> 13, 0x7BFF)
+        shift = np.clip(113 - exponent, 0, 63).astype(np.uint64)
+        scaled = np.where(shift < 32, ((magnitude & 0x7FFFFF) | 0x800000) >> shift, 0)
+        code = np.where(exponent >= 113, normal, (scaled + rbits) >> 13)
+    return np.where(magnitude > 0x7F800000, 0x7FFF, sign | code).astype(np.uint16)
+
+
+def test_xpu_stochastic_round_source():
+    """round="rs" from float32 to float16 / bfloat16 lowers to the tl helpers;
+    vector lanes take alternate halves of a shared rbits word, as CUDA's
+    packed cvt.rs; sat=False and other rounded casts are rejected."""
+    for dtype, helper in (("float16", "tl::cvt_f32_to_f16_rs("), ("bfloat16", "tl::cvt_f32_to_bf16_rs(")):
+        assert helper in _lower_source(_rs_per_element(1024, dtype))
+        src = _lower_source(_rs_shared_word(256, dtype, 0x12345678))
+        assert re.search(re.escape(helper) + r"[^;]*>> 16\)", src) and "__builtin_convertvector" not in src
+        with pytest.raises(Exception, match="sat=false is not supported for stochastic rounding"):
+            _lower_source(_rs_per_element(1024, dtype, sat=False))
+        with pytest.raises(Exception, match=f"round 'rs' is not supported for a cast from float64 to {dtype}"):
+            _lower_source(_rs_per_element(1024, dtype, src_dtype="float64"))
+        with pytest.raises(Exception, match=f"round 'rz' is not supported for a cast from float32 to {dtype}"):
+            _lower_source(_rs_per_element(1024, dtype, round="rz"))
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+def test_xpu_stochastic_round(dtype):
+    """Stochastic rounding gives PTX cvt.rs.satfinite's codes for every class of
+    float (random bit patterns, values around float16's subnormals, inf, NaN,
+    signed zero, the overflow boundary), and averages to the rounded value."""
+    rng = np.random.default_rng(0)
+    M = 1 << 20
+    a = rng.integers(0, 2**32, M, dtype=np.uint64).astype(np.uint32).view(np.float32).copy()
+    a[:8] = [np.nan, np.inf, -np.inf, 0.0, -0.0, 65504.0, 65520.0, 3e38]
+    a[8 : 8 + 65536] = rng.standard_normal(65536) * np.exp2(rng.integers(-30, 20, 65536))
+    rbits = rng.integers(0, 2**32, M, dtype=np.uint64).astype(np.uint32)
+    kernel = tilelang.compile(_rs_per_element(M, dtype), target="xpu", out_idx=[2])
+
+    def run(a, rbits):
+        r = torch.from_numpy(rbits.view(np.int32)).xpu().view(torch.uint32)
+        return kernel(torch.from_numpy(a).xpu(), r).cpu().view(torch.uint16).numpy()
+
+    np.testing.assert_array_equal(run(a, rbits), _rs_reference(a, rbits, dtype))
+
+    # Lanes of a vectorized cast alternate between the word's two halves.
+    word = 0xFEDC1234
+    a = rng.standard_normal(256).astype(np.float32)
+    shared = tilelang.compile(_rs_shared_word(256, dtype, word), target="xpu", out_idx=[1])
+    halves = np.where(np.arange(256) % 2 == 0, word & 0xFFFF, word >> 16)
+    out = shared(torch.from_numpy(a).xpu()).cpu().view(torch.uint16).numpy()
+    np.testing.assert_array_equal(out, _rs_reference(a, halves, dtype))
+
+    # Unbiased: x lies a quarter + a sixteenth of an ulp above 1.
+    ulp = 2.0**-10 if dtype == "float16" else 2.0**-7
+    x = np.float32(1 + ulp * (0.25 + 0.0625))
+    a = np.full(M, x, np.float32)
+    mean = run(a, rbits).view(np.float16 if dtype == "float16" else np.uint16)
+    values = mean.astype(np.float32) if dtype == "float16" else (mean.astype(np.uint32) << 16).view(np.float32)
+    assert abs(values.mean() - x) < ulp * 0.01
 
 
 def test_xpu_default_swizzle_for_large_gemms():

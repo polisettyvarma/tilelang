@@ -1345,6 +1345,57 @@ void CodeGenTileLangXPU::VisitExpr_(const FloatImmNode *op,
   }
 }
 
+// T.cast(float32 -> float16 / bfloat16, round="rs", rbits=r), as CUDA's
+// cvt.rs.satfinite.{f16x2,bf16x2}.f32: one rbits word feeds a pair of
+// lanes, its low half the even lane and its high half the odd one, and a
+// wider vector reuses it for every pair (the vectorizer only widens a cast
+// whose rbits is the same for all its lanes).
+void CodeGenTileLangXPU::PrintStochasticRoundCast(const CastNode *op,
+                                                  std::ostream &os) {
+  const DataType from = op->value.dtype();
+  const DataType to = op->dtype;
+  const char *name = to.is_float16() ? "fp16" : "bf16";
+  bool sat = true;
+  if (auto it = op->annotations.find("sat"); it != op->annotations.end()) {
+    sat = Downcast<IntImm>((*it).second)->value != 0;
+  }
+  TVM_FFI_CHECK(sat, ValueError)
+      << "sat=false is not supported for stochastic rounding f32 -> " << name
+      << ": the conversion saturates, as CUDA's cvt.rs.satfinite does";
+  auto it = op->annotations.find("rbits");
+  TVM_FFI_CHECK(it != op->annotations.end(), ValueError)
+      << "round='rs' requires an rbits operand";
+  const PrimExpr rbits = Downcast<PrimExpr>((*it).second);
+  TVM_FFI_CHECK(rbits.dtype().is_scalar() &&
+                    (rbits.dtype().is_int() || rbits.dtype().is_uint()) &&
+                    rbits.dtype().bits() == 32,
+                ValueError)
+      << "rbits for a stochastically rounded cast must be a 32-bit integer "
+         "scalar, got "
+      << rbits.dtype();
+  const std::string cvt = std::string("tl::cvt_f32_to_") +
+                          (to.is_float16() ? "f16" : "bf16") + "_rs";
+  const std::string bits = "((uint)(" + PrintExpr(rbits) + "))";
+  if (to.lanes() == 1) {
+    os << cvt << "(" << PrintExpr(op->value) << ", " << bits << ")";
+    return;
+  }
+  std::string src = SSAGetID(PrintExpr(op->value), from);
+  std::string word = SSAGetID(bits, DataType::UInt(32));
+  std::string ret = name_supply_->FreshName("_");
+  PrintIndent();
+  PrintType(to, stream);
+  stream << ' ' << ret << ";\n";
+  for (int i = 0; i < to.lanes(); ++i) {
+    std::ostringstream elem;
+    elem << cvt << "(";
+    PrintVecElemLoad(src, from, i, elem);
+    elem << ", " << word << (i % 2 ? " >> 16" : "") << ")";
+    PrintVecElemStore(ret, to, i, elem.str());
+  }
+  os << ret;
+}
+
 void CodeGenTileLangXPU::VisitExpr_(const CastNode *op, std::ostream &os) {
   DataType from = op->value.dtype();
   DataType to = op->dtype;
@@ -1354,12 +1405,20 @@ void CodeGenTileLangXPU::VisitExpr_(const CastNode *op, std::ostream &os) {
   }
   const bool small_float =
       !SmallFloatTypeName(from).empty() || !SmallFloatTypeName(to).empty();
-  if (small_float && op->annotations.count("round")) {
-    TVM_FFI_THROW(ValueError)
-        << "XPU backend does not support the rounding mode '"
-        << Downcast<StringImm>(op->annotations.at("round"))->value
-        << "' for a cast from " << from << " to " << to
-        << "; casts to fp8 and fp4 round to nearest even and saturate";
+  if (auto it = op->annotations.find("round"); it != op->annotations.end()) {
+    const std::string round = Downcast<StringImm>((*it).second)->value;
+    const bool from_f32 = from.is_float() && from.bits() == 32;
+    if (round == "rs" && from_f32 && (to.is_float16() || to.is_bfloat16())) {
+      PrintStochasticRoundCast(op, os);
+      return;
+    }
+    TVM_FFI_CHECK(to.is_tfloat32(), ValueError)
+        << "round '" << round << "' is not supported for a cast from " << from
+        << " to " << to
+        << " by the XPU backend. Supported combinations: round='rn' from "
+           "float32 to tfloat32, and round='rs' with an rbits operand from "
+           "float32 to float16 or bfloat16. Casts to fp8 and fp4 round to "
+           "nearest even and saturate.";
   }
   // tfloat32 lives in a float, so a cast to it is a float copy unless it
   // asks for rounding: round="rn" keeps tf32's 10 mantissa bits.
