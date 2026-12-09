@@ -538,8 +538,16 @@ def test_xpu_debug_print(capfd, dtype, name):
 
 @tilelang.testing.requires_xpu
 def test_xpu_drops_nvcc_only_compile_flags():
-    with pytest.warns(UserWarning, match="--use_fast_math"):
-        kernel = tilelang.compile(_vadd(1024), target="xpu", out_idx=[2], compile_flags=["--use_fast_math"])
+    # The warning comes from the build, so a kernel cached by an earlier run
+    # would not emit it.
+    cache_was_enabled = tilelang.is_cache_enabled()
+    tilelang.disable_cache()
+    try:
+        with pytest.warns(UserWarning, match="--use_fast_math"):
+            kernel = tilelang.compile(_vadd(1024), target="xpu", out_idx=[2], compile_flags=["--use_fast_math"])
+    finally:
+        if cache_was_enabled:
+            tilelang.enable_cache()
     a = torch.randn(1024, device="xpu")
     b = torch.randn(1024, device="xpu")
     torch.testing.assert_close(kernel(a, b), a + b)
