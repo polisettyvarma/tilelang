@@ -2902,7 +2902,7 @@ def test_xpu_tensor_memory_becomes_fragment():
     # Tensor memory is a work-group-wide GEMM accumulator, which on XPU lives
     # in registers: LegalizeCUDAScopes makes it a fragment, so the kernel
     # compiles as if written with T.alloc_fragment.
-    func = _rescaled_accumulator(tilelang.language.alloc_tmem)
+    func = _rescaled_accumulator(T.alloc_tmem)
     assert "shared.tmem" in _alloc_scopes(func)
     mod = tilelang.xpu.transform.LegalizeCUDAScopes()(tvm.IRModule({"main": func}))
     scopes = _alloc_scopes(mod["main"])
@@ -2913,7 +2913,7 @@ def test_xpu_tensor_memory_becomes_fragment():
 @tilelang.testing.requires_xpu
 @pytest.mark.parametrize("dtype", [T.float16, T.bfloat16])
 def test_xpu_tensor_memory_accumulator(dtype):
-    kernel = tilelang.compile(_rescaled_accumulator(tilelang.language.alloc_tmem, dtype), target="xpu", out_idx=[3])
+    kernel = tilelang.compile(_rescaled_accumulator(T.alloc_tmem, dtype), target="xpu", out_idx=[3])
     a = torch.randn((4, 128, 64), device="xpu", dtype=dtype.as_torch())
     b = torch.randn((4, 64, 64), device="xpu", dtype=dtype.as_torch())
     scale = torch.rand((4,), device="xpu") + 0.5

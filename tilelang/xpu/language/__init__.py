@@ -12,6 +12,9 @@ from .reduce_op import __all__ as _REDUCE_ALL
 from .random import *  # noqa: F401,F403
 from .random import __all__ as _RANDOM_ALL
 
+# Tensor memory: LegalizeCUDAScopes turns these buffers into fragments.
+from tilelang.language.allocate import alloc_tmem  # noqa: F401
+
 # XPU owns its debug surface: device_assert lowers to the SYCL device assert.
 from ..debug import device_assert  # noqa: F401
 
@@ -72,6 +75,6 @@ _BUILTIN_ALL = (
 )
 
 __tilelang_dialect__ = "xpu"
-__all__ = tuple(dict.fromkeys((*_COMMON_ALL, *_KERNEL_ALL, *_REDUCE_ALL, *_RANDOM_ALL, *_BUILTIN_ALL, "device_assert")))
+__all__ = tuple(dict.fromkeys((*_COMMON_ALL, *_KERNEL_ALL, *_REDUCE_ALL, *_RANDOM_ALL, *_BUILTIN_ALL, "alloc_tmem", "device_assert")))
 
 del _COMMON_ALL, _KERNEL_ALL, _REDUCE_ALL, _RANDOM_ALL, _BUILTIN_ALL
