@@ -204,6 +204,11 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
   Subnormal results are kept, although BMG's float32 arithmetic flushes
   them; the rounding is done in software. `T.fma` and `T.fmul` round to
   nearest, and `T.fast_rcp` takes float32 only.
+- **Math on half and bfloat16.** Math functions compute in float32 and round
+  once. A float32 or constant second operand (`T.atan2(x, 1.5)`) is used at
+  float32 precision, as on CUDA. `T.copysign` and `T.clamp_symmetric` work
+  on the bits, keeping NaN payloads and subnormals, and `T.nextafter` steps
+  one half or bfloat16 encoding.
 - **Random numbers.** `T.rng_init`, `T.rng_rand` and `T.rng_rand_float`
   run curand's Philox4x32-10 generator (the default), so a kernel draws the
   same sequence as on CUDA: integers and uniform floats bit for bit,
@@ -238,12 +243,16 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
 - **Tensor memory.** `T.alloc_tmem` buffers become fragments: a kernel that
   accumulates `T.gemm` into tensor memory and moves it with `T.copy` runs as
   if written with `T.alloc_fragment`.
-- **Not supported:** Hopper and Blackwell features (TMA, WGMMA,
-  TCGEN05, `gemm_sp`, block-scaled GEMMs), mbarriers (`T.alloc_barrier`,
-  `T.alloc_cluster_barrier`; use `T.sync_threads`), host-mapped tensors, and the
-  `cupti` and `cudagraph` profiler backends. Use `backend="event"` or
-  `backend="wall"` with `do_bench`. nvcc-only compile flags passed in
-  `compile_flags` are dropped with a warning.
+- **Programmatic dependent launch.** `T.pdl_trigger` and `T.pdl_sync` emit
+  nothing: kernels on an XPU queue run one after another, so the wait always
+  holds.
+- **Not supported:** Hopper and Blackwell features (TMA, TCGEN05,
+  `gemm_sp`, block-scaled GEMMs; `T.wgmma_gemm` runs as a `T.gemm`), mbarriers
+  (`T.alloc_barrier`, `T.alloc_cluster_barrier`; use `T.sync_threads`),
+  host-mapped tensors, `T.CUDASourceCodeKernel` (its CUDA source cannot be
+  compiled for XPU), and the `cupti` and `cudagraph` profiler backends. Use
+  `backend="event"` or `backend="wall"` with `do_bench`. nvcc-only compile
+  flags passed in `compile_flags` are dropped with a warning.
 
 ### Pass configurations
 

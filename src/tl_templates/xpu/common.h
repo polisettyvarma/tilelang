@@ -313,8 +313,11 @@ template <> struct math_compute_type<bfloat16_t> {
     using C = typename math_compute_type<T>::type;                             \
     return static_cast<T>(IMPL(static_cast<C>(x)));                            \
   }
+// y may be wider than x (T.atan2(half, float32), or a float constant): as on
+// CUDA, both are computed in x's compute type (float for half and bfloat16),
+// so y is not rounded to x's type first.
 #define TL_BINARY_MATH(NAME, IMPL)                                             \
-  template <typename T> TL_DEVICE T NAME(T x, T y) {                           \
+  template <typename T, typename U> TL_DEVICE T NAME(T x, U y) {               \
     using C = typename math_compute_type<T>::type;                             \
     return static_cast<T>(IMPL(static_cast<C>(x), static_cast<C>(y)));         \
   }
@@ -350,10 +353,30 @@ TL_UNARY_MATH(nearbyint, sycl::rint)
 TL_UNARY_MATH(fabs, sycl::fabs)
 TL_BINARY_MATH(atan2, sycl::atan2)
 TL_BINARY_MATH(hypot, sycl::hypot)
-TL_BINARY_MATH(nextafter, sycl::nextafter)
-TL_BINARY_MATH(copysign, sycl::copysign)
 TL_BINARY_MATH(pow, sycl::pow)
 TL_BINARY_MATH(fmod, sycl::fmod)
+
+// copysign on the bits, as CUDA's hcopysign: x keeps its magnitude and NaN
+// payload (a float round trip would quiet a signaling NaN) and takes y's sign
+// bit, read in y's own type.
+template <int Bytes> struct uint_of_size;
+template <> struct uint_of_size<2> {
+  using type = ushort;
+};
+template <> struct uint_of_size<4> {
+  using type = uint;
+};
+template <> struct uint_of_size<8> {
+  using type = uint64_t;
+};
+template <typename T, typename U> TL_DEVICE T copysign(T x, U y) {
+  using XB = typename uint_of_size<sizeof(T)>::type;
+  using YB = typename uint_of_size<sizeof(U)>::type;
+  constexpr XB kSign = static_cast<XB>(XB(1) << (8 * sizeof(T) - 1));
+  const bool negative = (__builtin_bit_cast(YB, y) >> (8 * sizeof(U) - 1)) & 1;
+  const XB bits = __builtin_bit_cast(XB, x) & static_cast<XB>(~kSign);
+  return __builtin_bit_cast(T, static_cast<XB>(negative ? bits | kSign : bits));
+}
 
 TL_UNARY_MATH(fast_exp, sycl::native::exp)
 TL_UNARY_MATH(fast_exp10, sycl::native::exp10)
@@ -918,6 +941,78 @@ template <Round M, typename T> TL_DEVICE T ieee_fsqrt(T x) {
 template <Round M, typename T> TL_DEVICE T ieee_frsqrt(T x) {
   static_assert(M == Round::rn && !std::is_same_v<T, double>);
   return ieee_detail::rsqrt<T>(static_cast<float>(x));
+}
+
+namespace math_detail {
+// Exact value of a float, a double, or a half or bfloat16 encoding, as a
+// double; float32 subnormals (bfloat16's are) keep their value though BMG
+// flushes them in conversions.
+template <typename T> TL_DEVICE double exact(T v) {
+  if constexpr (std::is_same_v<T, double>) {
+    return v;
+  } else {
+    return ieee_detail::widen(static_cast<float>(v));
+  }
+}
+template <typename T> TL_DEVICE bool nan_bits(T v) {
+  using B = typename uint_of_size<sizeof(T)>::type;
+  constexpr int kBits = 8 * sizeof(T);
+  constexpr int kMantissa = std::is_same_v<T, half_t>       ? 10
+                            : std::is_same_v<T, bfloat16_t> ? 7
+                            : kBits == 32                   ? 23
+                                                            : 52;
+  constexpr B kMagnitude = static_cast<B>(~(B(1) << (kBits - 1)));
+  constexpr B kInf = static_cast<B>(kMagnitude >> kMantissa << kMantissa);
+  return (__builtin_bit_cast(B, v) & kMagnitude) > kInf;
+}
+} // namespace math_detail
+
+// nextafter steps x's own encoding toward y, as CUDA's hnextafter: computing
+// half or bfloat16 in float would step by a float ulp and round back to x.
+// y may be wider; x == y (compared exactly) gives y converted to x's type.
+template <typename T, typename U> TL_DEVICE T nextafter(T x, U y) {
+  if constexpr (sizeof(T) == 2) {
+    constexpr ushort kQuietNaN =
+        std::is_same_v<T, half_t> ? ushort(0x7E00) : ushort(0x7FC0);
+    if (math_detail::nan_bits(x) || math_detail::nan_bits(y)) {
+      return __builtin_bit_cast(T, kQuietNaN);
+    }
+    const double wx = math_detail::exact(x), wy = math_detail::exact(y);
+    if (wx == wy) {
+      return static_cast<T>(y);
+    }
+    const bool up = wx < wy;
+    const ushort bits = __builtin_bit_cast(ushort, x);
+    ushort r;
+    if ((bits & 0x7FFF) == 0) {
+      r = up ? ushort(0x0001) : ushort(0x8001);
+    } else {
+      r = ((bits >> 15) == 0) == up ? ushort(bits + 1) : ushort(bits - 1);
+    }
+    return __builtin_bit_cast(T, r);
+  } else {
+    using C = typename math_compute_type<T>::type;
+    return static_cast<T>(
+        sycl::nextafter(static_cast<C>(x), static_cast<C>(y)));
+  }
+}
+
+// T.clamp_symmetric: PTX min.NaN.xorsign.abs on the bits. The result is
+// min(|x|, |limit|) with the sign of x XOR the sign of limit, so a positive
+// limit clips x to [-limit, limit] keeping the sign of zero; either operand
+// NaN gives the canonical NaN. Comparing magnitudes as integers keeps
+// subnormals, which BMG's float32 compare would flush.
+template <typename T> TL_DEVICE T clamp_symmetric(T x, T limit) {
+  static_assert(sizeof(T) == 2 || sizeof(T) == 4);
+  using B = typename uint_of_size<sizeof(T)>::type;
+  constexpr B kSign = static_cast<B>(B(1) << (8 * sizeof(T) - 1));
+  if (math_detail::nan_bits(x) || math_detail::nan_bits(limit)) {
+    return __builtin_bit_cast(T, static_cast<B>(~kSign));
+  }
+  const B xb = __builtin_bit_cast(B, x), lb = __builtin_bit_cast(B, limit);
+  const B xm = xb & static_cast<B>(~kSign), lm = lb & static_cast<B>(~kSign);
+  const B sign = (xb ^ lb) & kSign;
+  return __builtin_bit_cast(T, static_cast<B>((xm < lm ? xm : lm) | sign));
 }
 
 template <typename T> TL_DEVICE T ldexp(T x, int e) {

@@ -289,6 +289,33 @@ def test_pdl_sync():
     assert "__restrict__" not in code
 
 
+def test_pdl_xpu_source_drops_trigger_and_sync():
+    """XPU kernels on one queue run one after another, so T.pdl_trigger and
+    T.pdl_sync emit nothing."""
+    from tilelang.engine.lower import lower
+    from tvm.target import Target
+
+    target = Target({"kind": "xpu", "arch": "bmg"})
+    with target:
+        source = lower(kernels_with_pdl_pipeline(1024), target=target, enable_device_compile=False).kernel_source
+    assert source.count("TL_XPU_KERNEL") == 2
+    assert "pdl" not in source.lower() and "Programmatic" not in source
+
+
+@tilelang.testing.requires_xpu
+def test_pdl_pipeline_xpu():
+    import torch
+
+    N = 1000
+    kernel = tilelang.compile(kernels_with_pdl_pipeline(N), target="xpu")
+    a = torch.randn(N, device="xpu")
+    b = torch.empty_like(a)
+    c = torch.empty_like(a)
+    kernel(a, b, c)
+    torch.testing.assert_close(b, a + 1.0)
+    torch.testing.assert_close(c, (a + 1.0) * 2.0)
+
+
 def _lower_cutedsl_for_pdl(program):
     """Lower a PDL program through CuTeDSL and build its host wrapper."""
 

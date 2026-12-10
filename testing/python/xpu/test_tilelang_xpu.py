@@ -1353,6 +1353,180 @@ def test_xpu_round_ties_away_pow_fast_rcp(dtype):
         assert torch.equal(out[2][~nonzero], 1 / a[~nonzero])  # +-inf
 
 
+def _binary_math_kernel(op, dtype, rhs_dtype, N=128, rhs=None):
+    fn = getattr(T, op)
+
+    @T.prim_func
+    def main(A: T.Tensor((N,), dtype), C: T.Tensor((N,), rhs_dtype), B: T.Tensor((N,), dtype)):
+        with T.Kernel(1, threads=N):
+            i = T.get_thread_binding()
+            B[i] = fn(A[i], C[i] if rhs is None else rhs)
+
+    return main
+
+
+def test_xpu_binary_math_mixed_operands_source():
+    """A float32 (or constant) second operand of a half or bfloat16 atan2,
+    hypot, copysign or nextafter is passed as float32, not rounded to the
+    first operand's type; CUDA source kernels and non-float clamp_symmetric
+    are rejected."""
+    for op in ("atan2", "hypot", "copysign", "nextafter"):
+        src = _lower_source(_binary_math_kernel(op, "float16", "float32"))
+        assert re.search(rf"tl::{op}\(A\[[^\]]*\], C\[", src), (op, src)
+
+    with pytest.raises(Exception, match="T.clamp_symmetric requires float16, bfloat16, or float32"):
+
+        @T.prim_func
+        def clamp_int(A: T.Tensor((128,), "int32"), B: T.Tensor((128,), "int32")):
+            with T.Kernel(1, threads=128):
+                for i in T.Parallel(128):
+                    B[i] = T.clamp_symmetric(A[i], 3)
+
+        _lower_source(clamp_int)
+
+    import tilelang.language as TL
+
+    n = TL.dynamic("n")
+
+    @TL.prim_func
+    def cuda_source(A: TL.Tensor((n,), "float32"), B: TL.Tensor((n,), "float32")):
+        TL.CUDASourceCodeKernel(
+            TL.ceildiv(n, 128),
+            threads=128,
+            source_code_or_path='extern "C" __global__ void external_copy(float* A, float* B, int n) {}',
+            entry_name="external_copy",
+        )
+
+    with pytest.raises(Exception, match="T.CUDASourceCodeKernel launches a CUDA source kernel"):
+        _lower_source(cuda_source)
+
+
+def test_xpu_bfloat16_vector_broadcast_initializer_source():
+    """A bfloat16 vector's constant initializer repeats the constant: a
+    temporary declared for it would split the declaration."""
+
+    @T.prim_func
+    def main(A: T.Tensor((2,), "bfloat16"), B: T.Tensor((2,), "bfloat16")):
+        with T.Kernel(1, threads=1):
+            packed = T.alloc_var(T.bfloat16x2)
+            packed = T.bfloat16x2(A[0], A[1])
+            B[0] = T.extract_lane(packed, 0)
+            B[1] = T.extract_lane(packed, 1)
+
+    src = _lower_source(main)
+    decl = next(line for line in src.splitlines() if "bfloat16x2 packed =" in line)
+    assert decl.rstrip().endswith(";") and "v_" not in decl, decl
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+def test_xpu_binary_math_mixed_operands(dtype):
+    """atan2, hypot and copysign with a float32 or constant second operand
+    match float32 math rounded once; copysign keeps NaN payloads; extract_lane
+    on a bfloat16 vector runs."""
+    torch_dtype = getattr(torch, dtype)
+    idx = torch.arange(128, dtype=torch.float32)
+    a = ((idx - 64) * 0.25).to(torch_dtype)
+    c = ((idx % 9) - 4) * 2.0 + 0.0001
+    for op, ref in (("atan2", torch.atan2), ("hypot", torch.hypot), ("copysign", torch.copysign)):
+        for rhs in (None, -1.0001):
+            kernel = tilelang.compile(_binary_math_kernel(op, dtype, "float32", rhs=rhs), target="xpu", out_idx=[2])
+            cc = c if rhs is None else torch.full_like(c, rhs)
+            out = kernel(a.xpu(), cc.xpu()).cpu()
+            want = ref(a.float(), cc).to(torch_dtype)
+            torch.testing.assert_close(out.float(), want.float(), atol=2e-2, rtol=2e-2, msg=f"{op} rhs={rhs}")
+
+    # copysign on the bits: magnitudes and NaN payloads (signaling ones
+    # included) are kept, the sign comes from C.
+    inf, quiet = (0x7C00, 0x0200) if dtype == "float16" else (0x7F80, 0x0040)
+    mags = [0, 1, inf - 1, inf, inf | 1, inf | quiet, inf | quiet | 1, quiet]
+    bits = torch.tensor([m + s for m in mags for s in (0, -(1 << 15))] * 8, dtype=torch.int16)
+    a = bits.view(torch_dtype)
+    for rhs_dtype in (dtype, "float32"):
+        c = bits.view(torch_dtype).roll(3).to(getattr(torch, rhs_dtype)) if rhs_dtype == dtype else torch.randn(128)
+        kernel = tilelang.compile(_binary_math_kernel("copysign", dtype, rhs_dtype), target="xpu", out_idx=[2])
+        out = kernel(a.xpu(), c.xpu()).cpu().view(torch.int16)
+        assert torch.equal(out & 0x7FFF, bits & 0x7FFF), rhs_dtype
+        assert torch.equal(out < 0, torch.signbit(c.float()) if rhs_dtype != dtype else c.view(torch.int16) < 0), rhs_dtype
+
+    @T.prim_func
+    def lanes(A: T.Tensor((2,), dtype), B: T.Tensor((2,), dtype)):
+        with T.Kernel(1, threads=1):
+            vec = T.bfloat16x2 if dtype == "bfloat16" else T.float16x2
+            packed = T.alloc_var(vec)
+            packed = vec(A[0], A[1])
+            B[0] = T.extract_lane(packed, 0)
+            B[1] = T.extract_lane(packed, 1)
+
+    x = torch.tensor([1.25, -2.5], dtype=torch_dtype)
+    torch.testing.assert_close(tilelang.compile(lanes, target="xpu", out_idx=[1])(x.xpu()).cpu(), x)
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+@pytest.mark.parametrize("rhs_dtype", [None, "float32", "float64"])
+def test_xpu_nextafter_steps_16bit_encoding(dtype, rhs_dtype):
+    """nextafter on half and bfloat16 steps one 16-bit encoding toward the
+    target (computing it in float32 would round back to x), through signed
+    zeros, subnormals, the largest finite value and infinities; x == y gives
+    y."""
+    torch_dtype = getattr(torch, dtype)
+    N = 128
+    idx = torch.arange(N, dtype=torch.float32)
+    a = ((idx - 64) * 0.25).to(torch_dtype)
+    c = (((idx % 9) - 4) * 2.0).to(torch_dtype)
+    inf, nan = float("inf"), float("nan")
+    big = torch.finfo(torch_dtype).max
+    tiny = torch.tensor([1], dtype=torch.int16).view(torch_dtype).item()
+    edge_a = [0.0, -0.0, 0.0, -0.0, tiny, -tiny, big, -big, inf, -inf, nan, 1.0, tiny, 2.0]
+    edge_c = [1.0, -1.0, -0.0, 0.0, -1.0, 1.0, inf, -inf, 0.0, 0.0, 1.0, nan, tiny, 2.0]
+    a[: len(edge_a)] = torch.tensor(edge_a, dtype=torch_dtype)
+    c[: len(edge_c)] = torch.tensor(edge_c, dtype=torch_dtype)
+    if rhs_dtype is not None:
+        # One step of the wider type away from A: the result must still move.
+        wide = getattr(torch, rhs_dtype)
+        direction = torch.where(idx % 2 == 0, inf, -inf).to(wide)
+        c = torch.nextafter(a.to(wide), direction)
+        c[2], c[3], c[10], c[11] = -0.0, 0.0, 1.0, nan
+    kernel = tilelang.compile(_binary_math_kernel("nextafter", dtype, rhs_dtype or dtype), target="xpu", out_idx=[2])
+    out = kernel(a.xpu(), c.xpu()).cpu()
+
+    wa, wc = a.double(), c.double()
+    ref = torch.nextafter(a, torch.where(wa < wc, inf, -inf).to(torch_dtype))
+    ref = torch.where(wa == wc, c.to(torch_dtype), ref)
+    nans = torch.isnan(wa) | torch.isnan(wc)
+    assert torch.equal(torch.isnan(out), nans)
+    assert torch.equal(out.view(torch.int16)[~nans], ref.view(torch.int16)[~nans])
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16", "float32"])
+def test_xpu_clamp_symmetric(dtype):
+    """T.clamp_symmetric(x, limit) clips x to [-limit, limit] keeping signed
+    zeros and subnormals (limit included), and gives NaN for a NaN operand,
+    as CUDA's min.NaN.xorsign.abs."""
+
+    @T.prim_func
+    def main(A: T.Tensor((128,), dtype), B: T.Tensor((128,), dtype), C: T.Tensor((128,), dtype)):
+        with T.Kernel(1, threads=128):
+            for i in T.Parallel(128):
+                C[i] = T.clamp_symmetric(A[i], B[i])
+
+    kernel = tilelang.compile(main, target="xpu", out_idx=[2])
+    torch_dtype = getattr(torch, dtype)
+    sub = torch.finfo(torch_dtype).tiny / 2
+    values = [0.0, -0.0, 0.5, -0.5, 4.0, -4.0, float("inf"), -float("inf"), float("nan"), sub, -sub, 3 * sub]
+    a = torch.tensor(values, dtype=torch_dtype).repeat(11)[:128].contiguous()
+    for limit in (2.0, sub, float("inf")):
+        b = torch.full_like(a, limit)
+        b[2::12] = float("nan")
+        out = kernel(a.xpu(), b.xpu()).cpu()
+        ref = torch.clamp(a.float(), -b.float(), b.float())
+        torch.testing.assert_close(out.float(), ref, equal_nan=True, atol=0, rtol=0)
+        numeric = ~torch.isnan(ref)
+        assert torch.equal(torch.signbit(out[numeric]), torch.signbit(ref[numeric]))
+
+
 def test_xpu_default_swizzle_for_large_gemms():
     """GEMMs without T.use_swizzle whose B (streamed by blockIdx.x) is over
     16 MB rasterize their work-groups in row panels of 4; smaller ones, fp8

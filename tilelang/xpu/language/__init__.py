@@ -12,8 +12,9 @@ from .reduce_op import __all__ as _REDUCE_ALL
 from .random import *  # noqa: F401,F403
 from .random import __all__ as _RANDOM_ALL
 
-# Fast math, IEEE arithmetic with a rounding mode, and T.fma / T.fmul, shared
-# with the CUDA dialect; tl_templates/xpu/common.h implements them.
+# Fast math, IEEE arithmetic with a rounding mode, T.fma / T.fmul and
+# T.clamp_symmetric, shared with the CUDA dialect; tl_templates/xpu/common.h
+# implements them.
 from tilelang.language.math_intrinsics import (  # noqa: F401
     __cos,
     __exp,
@@ -33,7 +34,11 @@ from tilelang.language.math_intrinsics import (  # noqa: F401
     ieee_mul,
     ieee_sub,
 )
-from tilelang.cuda.language.math import fma, fmul  # noqa: F401
+from tilelang.cuda.language.math import clamp_symmetric, fma, fmul  # noqa: F401
+
+# Programmatic dependent launch: no-ops on XPU, whose queue runs kernels one
+# after another (see the XPU codegen).
+from tilelang.cuda.language.pdl import pdl_sync, pdl_trigger  # noqa: F401
 
 _MATH_ALL = (
     "__cos",
@@ -44,6 +49,7 @@ _MATH_ALL = (
     "__log10",
     "__sin",
     "__tan",
+    "clamp_symmetric",
     "fast_rcp",
     "fma",
     "fmul",
@@ -55,6 +61,8 @@ _MATH_ALL = (
     "ieee_fsqrt",
     "ieee_mul",
     "ieee_sub",
+    "pdl_sync",
+    "pdl_trigger",
 )
 
 # Tensor memory: LegalizeCUDAScopes turns these buffers into fragments.

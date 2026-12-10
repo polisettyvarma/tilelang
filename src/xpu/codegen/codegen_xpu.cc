@@ -28,6 +28,7 @@
 #include "cuda/op/builtin.h"
 #include "op/builtin.h"
 #include "support/check.h"
+#include "transform/common/attr.h"
 #include "xpu/op/builtin.h"
 #include "xpu/target_utils.h"
 
@@ -652,6 +653,13 @@ void CodeGenTileLangXPU::PrintFuncPrefix(std::ostream &os) {
 }
 
 void CodeGenTileLangXPU::AddFunction(const GlobalVar &gvar, const PrimFunc &f) {
+  // T.CUDASourceCodeKernel attaches a CUDA kernel's source to the launch;
+  // icpx compiles SYCL, so the call into it would not resolve.
+  TVM_FFI_CHECK(!f->GetAttr<ffi::String>(tl::attr::kCodeBlockSource),
+                ValueError)
+      << "T.CUDASourceCodeKernel launches a CUDA source kernel, which the "
+         "XPU backend cannot compile: it builds SYCL. Write the kernel in "
+         "TileLang instead.";
   InitFuncState(f);
   ReserveKeywordsAsUnique();
 
@@ -1299,7 +1307,12 @@ void CodeGenTileLangXPU::VisitExpr_(const BroadcastNode *op,
     os << ")(" << value << "))";
     return;
   }
-  std::string v = SSAGetID(value, op->value.dtype());
+  // A constant or variable is repeated as is. Anything else is evaluated once
+  // into a temporary, which SSAGetID declares on the current line: inside an
+  // initializer (bfloat16x2 packed = ...) that would split the declaration.
+  const bool repeat = op->value.as<IntImmNode>() ||
+                      op->value.as<FloatImmNode>() || op->value.as<VarNode>();
+  std::string v = repeat ? value : SSAGetID(value, op->value.dtype());
   for (int i = 0; i < lanes; ++i) {
     PrintVecElemLoadExpr(op->dtype, i, v, os);
   }
@@ -1778,6 +1791,13 @@ void CodeGenTileLangXPU::VisitExpr_(const CallNode *op, std::ostream &os) {
   } else if (op->op.same_as(tl::no_set_max_nreg()) ||
              op->op.same_as(tl::annotate_producer_reg_dealloc()) ||
              op->op.same_as(tl::annotate_consumer_reg_alloc())) {
+    return;
+  } else if (op->op.same_as(tl::pdl_trigger()) ||
+             op->op.same_as(tl::pdl_sync())) {
+    // Programmatic dependent launch lets the next kernel start before this
+    // one finishes (trigger) and makes it wait for this one's results (sync).
+    // Kernels on an XPU queue run one after another, so the wait always holds
+    // and there is nothing to trigger.
     return;
   } else if (op->op.same_as(tl::sync_warp())) {
     PrintIndent();

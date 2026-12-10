@@ -342,6 +342,18 @@ TVM_REGISTER_OP("tl.fast_rcp")
       return MakeExternCall(e.as<CallNode>(), "tl::fast_rcp");
     });
 
+TVM_REGISTER_OP("tl.clamp_symmetric")
+    .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", [](const PrimExpr &e) {
+      const DataType t = e.dtype().element_of();
+      TVM_FFI_CHECK(t == DataType::Float(32) || t.is_float16() ||
+                        t.is_bfloat16(),
+                    ValueError)
+          << "T.clamp_symmetric requires float16, bfloat16, or float32 "
+             "operands, not "
+          << e.dtype();
+      return MakeExternCall(e.as<CallNode>(), "tl::clamp_symmetric");
+    });
+
 TVM_REGISTER_OP("tl.round_ties_away_from_zero")
     .set_attr<FLowerIntrinsic>("xpu.FLowerIntrinsic", DispatchXPURoundTiesAway);
 
