@@ -231,6 +231,11 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
   its identity (-inf for max, +inf for min). `T.reduce_max`, `T.reduce_min`
   and `T.reduce_absmax` take `nan_propagate=True` to make any NaN the result.
   It requires float16 or bfloat16 output.
+- **`T.isnan`, `T.isinf` and `T.isfinite`** classify float16, float32 and
+  float64 values, subnormals included. They reject bfloat16 and the fp8
+  types on every target, CUDA too: TVM's builders accept only IEEE float
+  types, and fail as the kernel is written. Widen first,
+  `T.isnan(T.cast(x, T.float32))`; the cast is exact and keeps NaN and inf.
 - **Warp builtins.** `T.get_lane_idx`, `T.get_warp_idx`,
   `T.get_warp_group_idx`, `T.shuffle_elect`, `T.match_any_sync` and
   `T.match_all_sync` count in sub-groups: the default warp size is the
