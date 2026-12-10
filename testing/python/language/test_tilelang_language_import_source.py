@@ -11,6 +11,7 @@ import torch
 
 import tilelang
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 import tilelang.language as T
 
 # Deliberately lacks a trailing newline.
@@ -47,7 +48,7 @@ def _make_prelude_kernel(prelude):
 
 
 def _check(kernel):
-    a = torch.arange(128, dtype=torch.int32, device="cuda")
+    a = torch.arange(128, dtype=torch.int32, device=get_current_device())
     b = torch.empty_like(a)
     kernel(a, b)
     assert torch.equal(b, a + 1)
@@ -86,7 +87,7 @@ def test_import_uses_tl_templates(make_kernel):
     _check(tilelang.compile(make_kernel(TL_PRELUDE), target="cuda"))
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_empty_import_source():
     @T.prim_func
     def main(A: T.Tensor((128,), "int32"), B: T.Tensor((128,), "int32")):
@@ -95,7 +96,7 @@ def test_empty_import_source():
             tid = T.get_thread_binding(0)
             B[tid] = A[tid] + 1
 
-    _check(tilelang.compile(main, target="cuda"))
+    _check(tilelang.compile(main, target="auto"))
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 from tilelang import tvm
 from tilelang.jit.adapter.nvrtc import is_nvrtc_available
 
@@ -108,9 +109,9 @@ def test_named_kernels_execute(requested, expected, execution_backend):
     torch.testing.assert_close(b, (a + 1.0) * 2.0)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_eager_named_kernels_with_shared_memory():
-    @tilelang.jit(target="cuda", execution_backend="tvm_ffi")
+    @tilelang.jit(target="auto", execution_backend="tvm_ffi")
     def pipeline(A):
         A: T.Tensor[[256], T.float32]
         Tmp = T.empty([256], T.float32)
@@ -125,7 +126,7 @@ def test_eager_named_kernels_with_shared_memory():
                 B[i] = Tmp[i] * 2.0
         return Tmp, B
 
-    a = torch.randn(256, device="cuda", dtype=torch.float32)
+    a = torch.randn(256, device=get_current_device(), dtype=torch.float32)
     tmp, b = pipeline(a)
     torch.testing.assert_close(tmp, a + 1.0)
     torch.testing.assert_close(b, (a + 1.0) * 2.0)

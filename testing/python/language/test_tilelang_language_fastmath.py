@@ -6,6 +6,7 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 from tvm import tirx
 
 
@@ -145,11 +146,11 @@ def _mixed_kernel(dtype, N):
 
 def _run(kernel_fn, rows, dtype):
     N = 128
-    kernel = tilelang.compile(kernel_fn(dtype, N), target="cuda")
+    kernel = tilelang.compile(kernel_fn(dtype, N), target="auto")
     torch_dtype = getattr(torch, dtype)
-    p = (torch.arange(N, device="cuda") * 0.03125 + 0.3).to(torch_dtype)
-    s = ((torch.arange(N, device="cuda") - 63.5) * 0.02).to(torch_dtype)
-    b = torch.empty(len(rows), N, device="cuda", dtype=torch_dtype)
+    p = (torch.arange(N, device=get_current_device()) * 0.03125 + 0.3).to(torch_dtype)
+    s = ((torch.arange(N, device=get_current_device()) - 63.5) * 0.02).to(torch_dtype)
+    b = torch.empty(len(rows), N, device=get_current_device(), dtype=torch_dtype)
     kernel(p, s, b)
 
     inputs = {"pos": p, "sym": s}
@@ -164,13 +165,13 @@ def _run(kernel_fn, rows, dtype):
         )
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
 def test_fastmath_16bit_intrinsics(dtype):
     _run(_fastmath_kernel, FASTMATH_ROWS, dtype)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
 def test_plain_math_alongside_fastmath(dtype):
     _run(_mixed_kernel, MIXED_ROWS, dtype)

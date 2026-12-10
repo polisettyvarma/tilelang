@@ -57,7 +57,7 @@ def test_float4_e2m1_unpacked_dtype_helpers():
     assert not is_float4(T.float16)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_float4_simt_copy_bans_packed_to_unpacked():
     @T.prim_func
     def main(
@@ -68,7 +68,7 @@ def test_float4_simt_copy_bans_packed_to_unpacked():
             T.copy(A[by * 32, bx * 64], A_shared)
 
     with pytest.raises(tvm.TVMError, match="SIMT copy from packed global float4_e2m1fn"):
-        tilelang.compile(main, target="cuda")
+        tilelang.compile(main, target="auto")
 
 
 def _decode_tcgen05_formats(desc: int) -> tuple[int, int]:

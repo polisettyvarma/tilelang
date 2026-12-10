@@ -5,7 +5,7 @@ import pytest
 import torch
 from tilelang import tvm
 from tilelang.contrib import nvcc
-from tilelang.utils.device import get_current_device
+from tilelang.utils.device import IS_CUDA, get_current_device
 
 
 # add decorator @tilelang.jit if you want to return a torch function
@@ -105,7 +105,7 @@ def test_fill_int8_negative():
         torch.testing.assert_close(out, ref)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("op", ["fill", "clear"])
 @pytest.mark.parametrize(
     ("lo", "hi", "fits"),
@@ -138,7 +138,7 @@ def test_sliced_region_past_the_end_of_the_buffer_is_rejected(op, lo, hi, fits):
 
     # Lowering is where the Fill node validates the region, and it needs no device,
     # so these cases run with or without a GPU.
-    target = {"kind": "cuda"}
+    target = {"kind": "cuda"} if IS_CUDA else "xpu"
     if fits:
         with tvm.target.Target(target):
             tilelang.lower(program(), target=target)

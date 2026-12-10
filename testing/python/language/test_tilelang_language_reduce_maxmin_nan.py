@@ -9,13 +9,14 @@ import torch
 
 import tilelang
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 import tilelang.language as T
 
 _DTYPES = [("float16", T.float16, torch.float16), ("bfloat16", T.bfloat16, torch.bfloat16)]
 
 
 def _compile(prim_func):
-    return tilelang.compile(prim_func, out_idx=-1, target="cuda")
+    return tilelang.compile(prim_func, out_idx=-1, target="auto")
 
 
 def _make_reduce_kernel(reduce_fn, length, dtype, *, nan_propagate):
@@ -74,11 +75,11 @@ def test_reduce_absmax_nan_propagate_uses_nan_op():
 # ---------------------------------------------------------------------------
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_reduce_max_runtime_nan_behavior():
     for _, tl_dtype, torch_dtype in _DTYPES:
         length = 64
-        a = torch.arange(length, dtype=torch.float32).to(torch_dtype).cuda()
+        a = torch.arange(length, dtype=torch.float32).to(torch_dtype).to(get_current_device())
         a[7] = float("nan")
 
         k_default = _compile(_make_reduce_kernel(T.reduce_max, length, tl_dtype, nan_propagate=False))
@@ -91,11 +92,11 @@ def test_reduce_max_runtime_nan_behavior():
         assert math.isnan(out_nan.float().item()), f"{tl_dtype}: nan_propagate reduce_max should return NaN, got {out_nan}"
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_reduce_min_runtime_nan_behavior():
     for _, tl_dtype, torch_dtype in _DTYPES:
         length = 64
-        a = torch.arange(length, dtype=torch.float32).to(torch_dtype).cuda()
+        a = torch.arange(length, dtype=torch.float32).to(torch_dtype).to(get_current_device())
         a[13] = float("nan")
 
         k_default = _compile(_make_reduce_kernel(T.reduce_min, length, tl_dtype, nan_propagate=False))
@@ -127,12 +128,12 @@ def _make_reduce_clear_false_kernel(reduce_fn, length, dtype, *, nan_propagate):
     return kernel
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_reduce_max_clear_false_nan_propagate():
     """clear=False + nan_propagate=True must yield NaN (GH-2697)."""
     for _, tl_dtype, torch_dtype in _DTYPES:
         length = 64
-        a = torch.arange(length, dtype=torch.float32).to(torch_dtype).cuda()
+        a = torch.arange(length, dtype=torch.float32).to(torch_dtype).to(get_current_device())
         a[7] = float("nan")
 
         k_nan = _compile(_make_reduce_clear_false_kernel(T.reduce_max, length, tl_dtype, nan_propagate=True))
@@ -144,11 +145,11 @@ def test_reduce_max_clear_false_nan_propagate():
         assert not math.isnan(out.float().item()), f"{tl_dtype}: reduce_max clear=False nan_propagate=False should not return NaN"
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_reduce_min_clear_false_nan_propagate():
     for _, tl_dtype, torch_dtype in _DTYPES:
         length = 64
-        a = torch.arange(length, dtype=torch.float32).to(torch_dtype).cuda()
+        a = torch.arange(length, dtype=torch.float32).to(torch_dtype).to(get_current_device())
         a[13] = float("nan")
 
         k_nan = _compile(_make_reduce_clear_false_kernel(T.reduce_min, length, tl_dtype, nan_propagate=True))
@@ -160,11 +161,11 @@ def test_reduce_min_clear_false_nan_propagate():
         assert not math.isnan(out.float().item())
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_reduce_absmax_clear_false_nan_propagate():
     for _, tl_dtype, torch_dtype in _DTYPES:
         length = 64
-        a = torch.arange(length, dtype=torch.float32).to(torch_dtype).cuda()
+        a = torch.arange(length, dtype=torch.float32).to(torch_dtype).to(get_current_device())
         a[13] = float("nan")
 
         k_nan = _compile(_make_reduce_clear_false_kernel(T.reduce_absmax, length, tl_dtype, nan_propagate=True))

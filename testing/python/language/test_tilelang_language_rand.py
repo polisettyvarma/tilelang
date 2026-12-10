@@ -3,6 +3,15 @@ import tilelang.language as T
 import torch
 import pytest
 import tilelang.testing
+from tilelang.utils.device import get_current_device
+
+# The XPU backend implements T.rng_* with Philox only; the other generators are CUDA-only.
+_requires_gpu = tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
+_GENERATORS = [
+    pytest.param("curandStateMRG32k3a_t", marks=tilelang.testing.requires_cuda.marks()),
+    pytest.param("curandStatePhilox4_32_10_t", marks=_requires_gpu.marks()),
+    pytest.param("curandStateXORWOW_t", marks=tilelang.testing.requires_cuda.marks()),
+]
 
 
 @tilelang.jit
@@ -51,17 +60,21 @@ def tilelang_rand_1d(M=1024, seed=42, generator="curandStatePhilox4_32_10_t"):
     return rand_kernel
 
 
-@tilelang.testing.requires_cuda
 @pytest.mark.parametrize(
-    "M, seed, generator", [(1024, 42, "curandStateMRG32k3a_t"), (512, 123, "curandStatePhilox4_32_10_t"), (128, 0, "curandStateXORWOW_t")]
+    "M, seed, generator",
+    [
+        pytest.param(1024, 42, "curandStateMRG32k3a_t", marks=tilelang.testing.requires_cuda.marks()),
+        pytest.param(512, 123, "curandStatePhilox4_32_10_t", marks=_requires_gpu.marks()),
+        pytest.param(128, 0, "curandStateXORWOW_t", marks=tilelang.testing.requires_cuda.marks()),
+    ],
 )
 def test_rand_1d(M, seed, generator):
     kernel = tilelang_rand_1d(M, seed, generator)
-    A = torch.empty(M, dtype=torch.uint32, device="cuda")
-    B = torch.empty(M, dtype=torch.float32, device="cuda")
-    C = torch.empty(M, dtype=torch.float64, device="cuda")
-    D = torch.empty(M, dtype=torch.float32, device="cuda")
-    E = torch.empty(M, dtype=torch.float64, device="cuda")
+    A = torch.empty(M, dtype=torch.uint32, device=get_current_device())
+    B = torch.empty(M, dtype=torch.float32, device=get_current_device())
+    C = torch.empty(M, dtype=torch.float64, device=get_current_device())
+    D = torch.empty(M, dtype=torch.float32, device=get_current_device())
+    E = torch.empty(M, dtype=torch.float64, device=get_current_device())
     kernel(A, B, C, D, E)
 
 
@@ -106,17 +119,16 @@ def tilelang_rand_guarded_cumsum(M=64, seed=42, generator="curandStatePhilox4_32
     return rand_kernel
 
 
-@tilelang.testing.requires_cuda
-@pytest.mark.parametrize("generator", ["curandStateMRG32k3a_t", "curandStatePhilox4_32_10_t", "curandStateXORWOW_t"])
+@pytest.mark.parametrize("generator", _GENERATORS)
 def test_rand_init_in_split_guard(generator):
     M, seed, n = 64, 42, 37
     guarded = tilelang_rand_guarded_cumsum(M, seed, generator)
     baseline = tilelang_rand_blockwise(M, seed, generator)
 
     sentinel = 0xDEADBEEF
-    A = torch.full((M,), sentinel, dtype=torch.uint32, device="cuda")
+    A = torch.full((M,), sentinel, dtype=torch.uint32, device=get_current_device())
     guarded(A, n)
-    A_ref = torch.empty(M, dtype=torch.uint32, device="cuda")
+    A_ref = torch.empty(M, dtype=torch.uint32, device=get_current_device())
     baseline(A_ref)
 
     assert torch.equal(A[:n], A_ref[:n]), "guarded rng output differs from unguarded baseline"

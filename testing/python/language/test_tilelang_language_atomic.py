@@ -1114,14 +1114,14 @@ def test_atomic_store_rejects_unsupported_memory_orders(memory_order):
         _build_atomic_store_with_memory_order(memory_order)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_atomic_or_codegen():
     @T.prim_func
     def atomic_or_kernel(A: T.Tensor((1,), T.int32), mask: T.int32):
         with T.Kernel(1, threads=32):
             T.atomic_or(A[0], mask, memory_order="release")
 
-    kernel = tilelang.compile(atomic_or_kernel, out_idx=[0], target="cuda")
+    kernel = tilelang.compile(atomic_or_kernel, out_idx=[0], target="auto")
     source = kernel.get_kernel_source()
     assert "AtomicOr" in source
 
@@ -1134,7 +1134,7 @@ def test_atomic_min():
     run_atomic_min(4, 64, 64, 16, 16)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("op", ["add", "max", "min"])
 @pytest.mark.parametrize("return_prev", [False, True])
 def test_atomic_int64(op, return_prev):
@@ -1149,7 +1149,7 @@ def test_atomic_int64(op, return_prev):
             else:
                 atomic(B[i], A[i])
 
-    kernel = tilelang.compile(main, target="cuda")
+    kernel = tilelang.compile(main, target="auto")
     a = torch.tensor([1 << 40, -(1 << 40), -7, 7, -9, 9, 0, 0] * 4, dtype=torch.int64, device=get_current_device())
     initial = torch.tensor([-(1 << 40), 1 << 40, -3, 3, -9, 9, -1, 1] * 4, dtype=torch.int64, device=get_current_device())
     b, prev = initial.clone(), torch.empty_like(initial)
@@ -1221,7 +1221,7 @@ def test_atomic_load_store():
     run_atomic_load_store(64, 64, 16, 16)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("dtype", ["int32", "int64", "float32", "float16", "bfloat16"])
 @pytest.mark.parametrize("memory_order", ["relaxed", "release", "seq_cst"])
 def test_atomic_store_dtype(dtype, memory_order):
@@ -1231,7 +1231,7 @@ def test_atomic_store_dtype(dtype, memory_order):
             i = T.get_thread_binding()
             T.atomic_store(B[i], A[i], memory_order=memory_order)
 
-    kernel = tilelang.compile(main, target="cuda")
+    kernel = tilelang.compile(main, target="auto")
     values = [-7, 0, 3, 9]
     if dtype == "int64":
         values = [-(1 << 40), -7, 3, 1 << 40]

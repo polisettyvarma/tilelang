@@ -8,6 +8,7 @@ from tilelang.utils.device import get_current_device
 import pytest
 import torch
 from tilelang import tvm
+from tilelang.backend.target import determine_target
 from tilelang.utils.language import to_tile_region
 
 tilelang.testing.set_random_seed()
@@ -711,7 +712,7 @@ def test_reduce_keepdim(op, dtype, shape, dim, clear):
     torch.testing.assert_close(B, ref, rtol=0, atol=0)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("out_shape", [(32, 1), (32, 2), (4, 4, 4)])
 def test_reduce_rejects_invalid_destination_shape(out_shape):
     @T.prim_func
@@ -729,7 +730,7 @@ def test_reduce_rejects_invalid_destination_shape(out_shape):
             )
             T.copy(dst, B)
 
-    target = tvm.target.Target({"kind": "cuda", "arch": "sm_80"})
+    target = determine_target("auto", return_object=True)
     with target, pytest.raises(tvm.error.InternalError, match="ReduceOp: invalid destination shape"):
         tilelang.lower(kernel, target=target)
 
@@ -1055,7 +1056,7 @@ def test_finalize_reducer_invalid_batch(batch, exc_type, match):
         tl.compile(k, out_idx=-1, pass_configs=_COMPILE_FLAGS)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_reduce_absmax_bf16_noncontiguous_packed_layout_regression():
     num_tokens = 64
     hidden = 2560
@@ -1087,7 +1088,7 @@ def test_reduce_absmax_bf16_noncontiguous_packed_layout_regression():
     torch.testing.assert_close(B, ref, atol=0, rtol=0)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_reduce_sum_reshape_straddle_layout_regression():
     tile_m = 2
     hidden = 192
@@ -1125,7 +1126,7 @@ def test_reduce_sum_reshape_straddle_layout_regression():
 
 
 def _compile(prim_func):
-    return tilelang.compile(prim_func, out_idx=-1, target="cuda")
+    return tilelang.compile(prim_func, out_idx=-1, target="auto")
 
 
 def _make_allreduce_width_kernel(reduce_fn, M, width, threads):
@@ -1160,7 +1161,7 @@ def _make_allreduce_dim0_scale_kernel(reduce_fn, logical_width, scale, threads=N
     return kernel
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("reduce_fn", [T.reduce_sum, T.reduce_max], ids=["sum", "max"])
 @pytest.mark.parametrize("width", [48, 96])
 def test_allreduce_rejects_non_power_of_two_logical_width(reduce_fn, width):
@@ -1168,7 +1169,7 @@ def test_allreduce_rejects_non_power_of_two_logical_width(reduce_fn, width):
         _compile(_make_allreduce_width_kernel(reduce_fn, 1, width, width))
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("reduce_fn", [T.reduce_sum, T.reduce_max], ids=["sum", "max"])
 @pytest.mark.parametrize("width", [32, 64, 128])
 def test_allreduce_power_of_two_width_runtime(reduce_fn, width):
@@ -1180,7 +1181,7 @@ def test_allreduce_power_of_two_width_runtime(reduce_fn, width):
     torch.testing.assert_close(B, ref, atol=1e-2, rtol=1e-2)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize(("logical_width", "scale"), [(32, 2), (64, 2)])
 def test_allreduce_scale_greater_than_one_valid_runtime(logical_width, scale):
     k = _compile(_make_allreduce_dim0_scale_kernel(T.reduce_sum, logical_width, scale))
@@ -1189,14 +1190,14 @@ def test_allreduce_scale_greater_than_one_valid_runtime(logical_width, scale):
     torch.testing.assert_close(B, A.sum(dim=0), atol=1e-2, rtol=1e-2)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("reduce_fn", [T.reduce_sum, T.reduce_max], ids=["sum", "max"])
 def test_allreduce_scale_greater_than_one_rejects_non_power_of_two(reduce_fn):
     with pytest.raises(Exception, match=r"logical_width.*positive power of two"):
         _compile(_make_allreduce_dim0_scale_kernel(reduce_fn, 48, 2))
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("reduce_fn", [T.reduce_sum, T.reduce_max], ids=["sum", "max"])
 @pytest.mark.parametrize(
     ("logical_width", "scale", "threads"),
@@ -1293,7 +1294,7 @@ def test_reduce_fp8_e4m3_dst_runtime(reduce_fn, torch_op):
     assert torch.allclose(out.float(), ref, atol=1e-1)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize(("dtype", "op"), [(T.float4_e2m1fn, "sum"), (T.float4_e2m1fn, "max"), (T.int4, "min"), ("uint4", "bitand")])
 @pytest.mark.parametrize("scope", ["local", "local.fragment"])
 def test_reduce_rejects_subbyte_accumulator(dtype, op, scope):
@@ -1310,10 +1311,10 @@ def test_reduce_rejects_subbyte_accumulator(dtype, op, scope):
             T.copy(dst, B)
 
     with pytest.raises(ValueError, match=f"sub-byte accumulator dtype {dtype}"):
-        tilelang.lower(kernel, target="cuda")
+        tilelang.lower(kernel, target="auto")
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("dtype", [T.float4_e2m1fn, T.int4])
 @pytest.mark.parametrize("legacy", [False, True], ids=["v2", "legacy"])
 def test_finalize_reducer_rejects_subbyte_accumulator(dtype, legacy):
@@ -1336,7 +1337,7 @@ def test_finalize_reducer_rejects_subbyte_accumulator(dtype, legacy):
                 T.copy(dst, B)
 
     with pytest.raises(ValueError, match=f"sub-byte accumulator dtype {dtype}"):
-        tilelang.lower(kernel, target="cuda")
+        tilelang.lower(kernel, target="auto")
 
 
 def _make_fp4_reduce_kernel(reduce_fn, M, N, dtype):
@@ -1452,7 +1453,7 @@ def test_reduce_packed_absmax_nan_propagate_uses_nan_intrinsics():
     assert "tl::MaxOpNan" in src
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_reduce_packed_max_nan_propagate_runtime():
     import math
 
@@ -1465,7 +1466,7 @@ def test_reduce_packed_max_nan_propagate_runtime():
         assert math.isnan(B[0].float().item()), f"{tl_dtype}: NaN row must produce NaN"
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_reduce_packed_min_nan_propagate_runtime():
     import math
 
@@ -1478,7 +1479,7 @@ def test_reduce_packed_min_nan_propagate_runtime():
         assert math.isnan(B[1].float().item()), f"{tl_dtype}: NaN row must produce NaN"
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_reduce_packed_max_nan_batch_runtime():
     import math
 
@@ -1511,7 +1512,7 @@ def _make_bitwise_reduce_kernel(op, src_dtype, dst_dtype, M=4, N=4):
 
 def _compile_bitwise_reduce(program):
     with tilelang.testing.without_kernel_cache():
-        return tilelang.compile(program, out_idx=-1, target="cuda")
+        return tilelang.compile(program, out_idx=-1, target="auto")
 
 
 @tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
@@ -1542,7 +1543,7 @@ def test_bitwise_reduce_rejects_float_destination():
     assert "float32" in message
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_bitwise_reduce_accepts_integer_faces():
     """Control: an integer source and destination still lower."""
     _compile_bitwise_reduce(_make_bitwise_reduce_kernel(T.reduce_bitor, "int32", "int32"))

@@ -2,7 +2,7 @@ import pytest
 
 import tilelang.testing
 from tilelang import language as T
-from tilelang.utils.device import get_current_device
+from tilelang.utils.device import IS_CUDA, get_current_device
 
 
 def clamp_within_bounds(
@@ -116,13 +116,13 @@ def test_clamp():
     run_clamp_value_range(1024, 128, T.float32)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("threads", [32, 64, 128])
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16", "float32"])
 def test_clamp_symmetric(threads, dtype):
     import torch
 
-    if torch.cuda.get_device_capability() < (8, 6):
+    if IS_CUDA and torch.cuda.get_device_capability() < (8, 6):
         pytest.skip("clamp_symmetric requires SM86+")
 
     @T.prim_func
@@ -225,19 +225,19 @@ def test_fp8_min_max_clamp(dtype, op):
     run_fp8_min_max_clamp(1024, 128, dtype, op)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("op", list(FP8_OPS))
 def test_fp8_vectorized_min_max(op):
     # Vectorizing reaches the per-lane fallback, a separate overload-resolution
     # context from the scalar expression.
-    tilelang.compile(fp8_operand_vectorized_kernel(1024, 128, T.float8_e4m3, op), out_idx=[2], target="cuda")
+    tilelang.compile(fp8_operand_vectorized_kernel(1024, 128, T.float8_e4m3, op), out_idx=[2], target="auto")
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_fp8_e4m3fn_min_max():
     # float8_e4m3fn shares the emitted CUDA type with float8_e4m3; clamp covers
     # both min and max.
-    tilelang.compile(fp8_operand_kernel(1024, 128, T.float8_e4m3fn, "clamp"), out_idx=[2], target="cuda")
+    tilelang.compile(fp8_operand_kernel(1024, 128, T.float8_e4m3fn, "clamp"), out_idx=[2], target="auto")
 
 
 if __name__ == "__main__":
