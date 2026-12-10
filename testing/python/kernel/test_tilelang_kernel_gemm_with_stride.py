@@ -2,6 +2,9 @@ import tilelang.testing
 import tilelang
 import tilelang.language as T
 import torch
+from tilelang.utils.device import IS_CUDA
+
+DEV = "cuda" if IS_CUDA else "xpu"
 
 
 def matmul(M, N, K, block_M, block_N, block_K, dtype=T.float16, accum_dtype=T.float32):
@@ -50,16 +53,15 @@ def run_gemm_with_stride_ss(M: int, N: int, K: int, block_M: int, block_N: int, 
     # 2. Compile the kernel into a torch function
     # out_idx specifies the index of the output buffer in the argument list
     # if out_idx is specified, the tensor will be created during runtime
-    # target currently can be "cuda" or "hip" or "cpu".
     jit_kernel = tilelang.compile(
         func,
         out_idx=[2],
-        target="cuda",
+        target=DEV,
         pass_configs={tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True},
     )
     # Create random input tensors on the GPU
-    a = torch.randn(M, K, device="cuda", dtype=torch.float16)
-    b = torch.randn(K, N, device="cuda", dtype=torch.float16)
+    a = torch.randn(M, K, device=DEV, dtype=torch.float16)
+    b = torch.randn(K, N, device=DEV, dtype=torch.float16)
 
     # Run the kernel through the Profiler
     c = jit_kernel(a, b)
@@ -73,8 +75,7 @@ def run_gemm_with_stride_ss(M: int, N: int, K: int, block_M: int, block_N: int, 
     print("Kernel output matches PyTorch reference.")
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_ge(7, 5)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(7, 5)
 def test_tilelang_kernel_gemm_with_stride():
     run_gemm_with_stride_ss(128, 128, 64, 32, 32, 32)
 

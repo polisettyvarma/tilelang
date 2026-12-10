@@ -535,8 +535,7 @@ def test_tvm_ffi_l2_persistent_map():
     print("L2 persistent map test passed!")
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version(9, 0)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(9, 0)
 def test_tvm_ffi_pdl():
     """Test pdl."""
 

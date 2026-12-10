@@ -123,8 +123,7 @@ def test_ldg256_codegen():
     torch.testing.assert_close(Y, Y_ref, atol=1e-5, rtol=1e-5)
 
 
-@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
-@tilelang.testing.requires_cuda_compute_version_lt(10, 0)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(10, 0, mode="lt")
 def test_ldg256_stg256_fallback_on_pre_sm100():
     """Test that explicit 256-bit load/store falls back on pre-SM100."""
 

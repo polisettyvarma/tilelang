@@ -212,8 +212,7 @@ def test_stg256_codegen():
     torch.testing.assert_close(Y, X, atol=1e-5, rtol=1e-5)
 
 
-@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
-@tilelang.testing.requires_cuda_compute_version_lt(10, 0)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(10, 0, mode="lt")
 def test_implicit_256_bit_vector_store_fallback_on_pre_sm100():
     """Test that an explicit 256-bit vector value falls back on pre-SM100."""
 

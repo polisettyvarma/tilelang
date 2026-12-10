@@ -7,6 +7,9 @@ import tilelang.language as T
 from tilelang import JITKernel
 from tilelang.transform.simplify import apply_simplify
 from typing import Optional
+from tilelang.utils.device import IS_CUDA
+
+DEV = "cuda" if IS_CUDA else "xpu"
 
 tilelang.testing.set_random_seed(0)
 
@@ -125,26 +128,26 @@ def evaluate_gemv_simt(
 ):
     program = gemv_simt(M, N, K, in_dtype, out_dtype, accum_dtype, trans_A, trans_B, with_bias)
 
-    kernel = JITKernel(program, target="cuda")
+    kernel = JITKernel(program, target=DEV)
 
     in_dtype = T.dtype(in_dtype).as_torch()
     out_dtype = T.dtype(out_dtype).as_torch()
     accum_dtype = T.dtype(accum_dtype).as_torch()
 
     if in_dtype in {torch.int8, torch.int32}:
-        A = torch.randint(-128, 128, (M, K), dtype=torch.int8).to(in_dtype).cuda()
-        B = torch.randint(-128, 128, (N, K), dtype=torch.int8).to(in_dtype).cuda()
-        Bias = torch.randint(-128, 128, (N,), dtype=torch.int32).to(accum_dtype).cuda()
+        A = torch.randint(-128, 128, (M, K), dtype=torch.int8).to(in_dtype).to(DEV)
+        B = torch.randint(-128, 128, (N, K), dtype=torch.int8).to(in_dtype).to(DEV)
+        Bias = torch.randint(-128, 128, (N,), dtype=torch.int32).to(accum_dtype).to(DEV)
     elif in_dtype in {torch.float8_e4m3fn, torch.float8_e5m2}:
-        A = torch.randn(M, K).to(in_dtype).cuda()
-        B = torch.randn(N, K).to(in_dtype).cuda()
-        Bias = torch.randn(N).to(accum_dtype).cuda()
+        A = torch.randn(M, K).to(in_dtype).to(DEV)
+        B = torch.randn(N, K).to(in_dtype).to(DEV)
+        Bias = torch.randn(N).to(accum_dtype).to(DEV)
     else:
-        A = torch.randn(M, K).to(in_dtype).cuda() - 0.5
-        B = torch.randn(N, K).to(in_dtype).cuda() - 0.5
-        Bias = torch.randn(N).to(accum_dtype).cuda() - 0.5
+        A = torch.randn(M, K).to(in_dtype).to(DEV) - 0.5
+        B = torch.randn(N, K).to(in_dtype).to(DEV) - 0.5
+        Bias = torch.randn(N).to(accum_dtype).to(DEV) - 0.5
 
-    C = torch.zeros(M, N).to(out_dtype).cuda()
+    C = torch.zeros(M, N).to(out_dtype).to(DEV)
 
     if with_bias:
         kernel(A, B, Bias, C)
@@ -160,15 +163,13 @@ def evaluate_gemv_simt(
     tilelang.testing.torch_assert_close(C, ref_c, rtol=1e-2, atol=1e-2)
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version(8, 0)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(8, 0)
 def test_gemv_simt():
     evaluate_gemv_simt(1, 1024, 1024, T.float16, T.float16, T.float16, with_bias=False)
     evaluate_gemv_simt(1, 1024, 1024, T.int8, T.int32, T.int32, with_bias=False)
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version(8, 9)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(8, 9)
 def test_gemv_simt_fp8():
     evaluate_gemv_simt(1, 1024, 1024, T.float8_e4m3fn, T.float32, T.float32, with_bias=False)
     evaluate_gemv_simt(1, 1024, 1024, T.float8_e5m2, T.float32, T.float32, with_bias=False)
