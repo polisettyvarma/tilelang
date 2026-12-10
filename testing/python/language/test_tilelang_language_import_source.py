@@ -14,13 +14,13 @@ import tilelang.testing
 from tilelang.utils.device import get_current_device
 import tilelang.language as T
 
-# Deliberately lacks a trailing newline.
-PRELUDE = "__device__ int my_helper(int x) { return x + 1; }"
-# `TL_DEVICE` comes from tl_templates, so this only compiles after the headers.
-TL_PRELUDE = "TL_DEVICE int my_helper(int x) { return x + 1; }"
+# Deliberately lacks a trailing newline. `TL_DEVICE` comes from tl_templates, so
+# this only compiles after the headers, and it lets the helpers compile on every
+# backend (SYCL device functions take no `__device__` qualifier).
+PRELUDE = "TL_DEVICE int my_helper(int x) { return x + 1; }"
 # A trailing backslash must not comment out the next imported helper.
 BACKSLASH = " // comment \\"
-WRAPPER = "__device__ int call_helper(int x) { return my_helper(x); }"
+WRAPPER = "TL_DEVICE int call_helper(int x) { return my_helper(x); }"
 
 
 def _make_import_source_kernel(prelude):
@@ -58,19 +58,19 @@ PRELUDES = [PRELUDE, PRELUDE + "\n", PRELUDE + BACKSLASH, PRELUDE + BACKSLASH + 
 
 
 @pytest.mark.parametrize("prelude", PRELUDES)
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_import_source_ends_with_newline(prelude):
-    _check(tilelang.compile(_make_import_source_kernel(prelude), target="cuda"))
+    _check(tilelang.compile(_make_import_source_kernel(prelude), target="auto"))
 
 
 @pytest.mark.parametrize("prelude", PRELUDES)
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_kernel_prelude_ends_with_newline(prelude):
-    _check(tilelang.compile(_make_prelude_kernel(prelude), target="cuda"))
+    _check(tilelang.compile(_make_prelude_kernel(prelude), target="auto"))
 
 
 @pytest.mark.parametrize("prelude", PRELUDES)
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_import_attr_ends_with_newline(prelude):
     @T.prim_func
     def main(A: T.Tensor((128,), "int32"), B: T.Tensor((128,), "int32")):
@@ -78,13 +78,13 @@ def test_import_attr_ends_with_newline(prelude):
             tid = T.get_thread_binding(0)
             B[tid] = T.call_extern("int32", "call_helper", A[tid])
 
-    _check(tilelang.compile(main, target="cuda"))
+    _check(tilelang.compile(main, target="auto"))
 
 
 @pytest.mark.parametrize("make_kernel", [_make_import_source_kernel, _make_prelude_kernel])
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_import_uses_tl_templates(make_kernel):
-    _check(tilelang.compile(make_kernel(TL_PRELUDE), target="cuda"))
+    _check(tilelang.compile(make_kernel(PRELUDE), target="auto"))
 
 
 @tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
