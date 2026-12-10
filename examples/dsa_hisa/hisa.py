@@ -6,6 +6,7 @@ from pool_mqa_fp8 import pool_mqa_attn_return_logits_fp8_interface
 from block_sparse_mqa_fp8 import fp8_native_block_sparse_mqa_attn_return_logits_interface
 from clean_and_maintain_logits import clean_and_maintain_logits_interface
 from tilelang_utils import prepare_ks_ke_from_cu_seqlens
+from tilelang.utils.device import get_current_device
 
 
 def hisa_indexer(
@@ -154,17 +155,17 @@ def test_hisa(
     per_seq = M // num_seqs
     N = M  # causal self-attention, packed
 
-    cu_seqlens = torch.arange(num_seqs + 1, device="cuda", dtype=torch.long) * per_seq
+    cu_seqlens = torch.arange(num_seqs + 1, device=get_current_device(), dtype=torch.long) * per_seq
     ks_long, ke_long = prepare_ks_ke_from_cu_seqlens(cu_seqlens)
     cu_ks = ks_long.to(torch.int32).contiguous()
     cu_ke = ke_long.to(torch.int32).contiguous()
 
-    q_bf16 = torch.randn(M, H, D, device="cuda", dtype=torch.bfloat16)
+    q_bf16 = torch.randn(M, H, D, device=get_current_device(), dtype=torch.bfloat16)
     q = q_bf16.to(torch.float8_e4m3fn)
-    k_bf16 = torch.randn(N, D, device="cuda", dtype=torch.bfloat16)
+    k_bf16 = torch.randn(N, D, device=get_current_device(), dtype=torch.bfloat16)
     k = k_bf16.to(torch.float8_e4m3fn)
-    k_scale = (0.1 + 0.01 * torch.rand(N, device="cuda", dtype=torch.float32)).contiguous()
-    weights = torch.randn(M, H, device="cuda", dtype=torch.float32)
+    k_scale = (0.1 + 0.01 * torch.rand(N, device=get_current_device(), dtype=torch.float32)).contiguous()
+    weights = torch.randn(M, H, device=get_current_device(), dtype=torch.float32)
 
     topk_indices = hisa_indexer(
         q,
@@ -237,4 +238,4 @@ if __name__ == "__main__":
         dict(M=8192, H=64, D=128, k_block_size=128, block_topk=64, topk_tokens=2048, num_seqs=8),
     ]:
         test_hisa(**cfg)
-        torch.cuda.empty_cache()
+        torch.accelerator.empty_cache()

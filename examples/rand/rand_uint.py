@@ -3,6 +3,7 @@ import tilelang.language as T
 import torch
 import triton
 import triton.language as tl
+from tilelang.utils.device import get_current_device
 
 
 @tilelang.jit
@@ -42,7 +43,7 @@ def triton_rand_1d(X, M, elements_per_thread, seed):
 def test_rand_1d(M, seed):
     tilelang_result = tilelang_rand_1d(M, seed)
 
-    triton_result = torch.empty(M, dtype=torch.uint32, device="cuda")
+    triton_result = torch.empty(M, dtype=torch.uint32, device=get_current_device())
     grid = (triton.cdiv(M, 128),)
     triton_rand_1d[grid](triton_result, tl.constexpr(M), tl.constexpr(128 // 4), seed)
 

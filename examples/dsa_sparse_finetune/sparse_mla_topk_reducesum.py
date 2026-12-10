@@ -7,6 +7,7 @@ from tilelang import language as T
 from einops import repeat, rearrange, einsum
 from index import prepare_token_indices
 from utils import get_abs_err, get_err_ratio
+from tilelang.utils.device import get_current_device
 
 BF16 = T.bfloat16
 FP32 = T.float32
@@ -182,7 +183,7 @@ def ref_mla_topk_softmax(Q: torch.Tensor, K: torch.Tensor, TopkIndices: torch.Te
         k = K[offsets[i] : offsets[i + 1]]
         topk_indices = TopkIndices[offsets[i] : offsets[i + 1]]
         seq_len = q.shape[0]
-        mask = (torch.arange(seq_len)[:, None] >= torch.arange(seq_len)[None, :]).unsqueeze(-2).cuda()
+        mask = (torch.arange(seq_len)[:, None] >= torch.arange(seq_len)[None, :]).unsqueeze(-2).to(get_current_device())
         logits = einsum(q, k, "s1 h d, s2 d -> s1 h s2") * sm_scale
         logits = torch.where(mask, logits, float("-inf"))
         score = F.softmax(logits, dim=-1, dtype=torch.float32)
@@ -208,11 +209,11 @@ def test_kernel(
 ):
     torch.manual_seed(42)
 
-    q = torch.randn((S, H, D + tail_D)).cuda().bfloat16()
-    kv = torch.randn((S, D + tail_D)).cuda().bfloat16()
-    offsets = torch.tensor([0, 1023, S], dtype=torch.int32).cuda()
+    q = torch.randn((S, H, D + tail_D)).to(get_current_device()).bfloat16()
+    kv = torch.randn((S, D + tail_D)).to(get_current_device()).bfloat16()
+    offsets = torch.tensor([0, 1023, S], dtype=torch.int32).to(get_current_device())
 
-    topk_indices = repeat(torch.arange(topk, dtype=torch.int32).cuda(), "k -> s k", s=S).contiguous()
+    topk_indices = repeat(torch.arange(topk, dtype=torch.int32).to(get_current_device()), "k -> s k", s=S).contiguous()
 
     lse, ref_attn_score = ref_mla_topk_softmax(q, kv, topk_indices, offsets)
 

@@ -2,6 +2,7 @@ import torch
 import tilelang
 import tilelang.language as T
 from tilelang.profiler import do_bench
+from tilelang.utils.device import get_current_device
 
 
 @tilelang.jit
@@ -48,7 +49,7 @@ def softmax_kernel(X, BLOCK_M=1, BLOCK_N=8192, dtype: T.dtype = T.float16):
 M = 8192
 N = 8192
 dtype = torch.float16
-X = torch.randn(M, N, dtype=dtype, device="cuda")
+X = torch.randn(M, N, dtype=dtype, device=get_current_device())
 Y = softmax_kernel(X)
 Y_ref = X.softmax(dim=1)
 

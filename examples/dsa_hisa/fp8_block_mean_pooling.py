@@ -2,6 +2,7 @@ import tilelang
 from tilelang import language as T
 from tilelang.profiler import do_bench
 import torch
+from tilelang.utils.device import get_current_device
 
 
 @tilelang.jit(
@@ -110,9 +111,9 @@ def test_fp8_block_mean_pooling(N: int = 16384, D: int = 128, k_block_size: int 
     assert N % num_seqs == 0, f"N ({N}) must be divisible by num_seqs ({num_seqs})"
     per_seq = N // num_seqs
 
-    k_bf16 = torch.randn(N, D, device="cuda", dtype=torch.bfloat16)
+    k_bf16 = torch.randn(N, D, device=get_current_device(), dtype=torch.bfloat16)
     k = k_bf16.to(torch.float8_e4m3fn)
-    k_scale = (0.1 + 0.01 * torch.rand(N, device="cuda", dtype=torch.float32)).contiguous()
+    k_scale = (0.1 + 0.01 * torch.rand(N, device=get_current_device(), dtype=torch.float32)).contiguous()
 
     # Correctness.
     blocked_k_fp8, blocked_k_scale = fp8_native_block_mean_pooling_interface(k, k_scale, k_block_size)

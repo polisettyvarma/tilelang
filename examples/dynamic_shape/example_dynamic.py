@@ -1,5 +1,6 @@
 import tilelang
 import tilelang.language as T
+from tilelang.utils.device import get_current_device
 
 
 @tilelang.jit
@@ -59,13 +60,13 @@ def matmul_dynamic(M, N, K, block_M, block_N, block_K, trans_A, trans_B, in_dtyp
     import torch
 
     if trans_A:
-        A = torch.rand(K, M, device="cuda", dtype=getattr(torch, in_dtype))
+        A = torch.rand(K, M, device=get_current_device(), dtype=getattr(torch, in_dtype))
     else:
-        A = torch.rand(M, K, device="cuda", dtype=getattr(torch, in_dtype))
+        A = torch.rand(M, K, device=get_current_device(), dtype=getattr(torch, in_dtype))
     if trans_B:
-        B = torch.rand(N, K, device="cuda", dtype=getattr(torch, in_dtype))
+        B = torch.rand(N, K, device=get_current_device(), dtype=getattr(torch, in_dtype))
     else:
-        B = torch.rand(K, N, device="cuda", dtype=getattr(torch, in_dtype))
+        B = torch.rand(K, N, device=get_current_device(), dtype=getattr(torch, in_dtype))
 
     C = matmul_dynamic_mnk(A, B, block_M, block_N, block_K, trans_A, trans_B, in_dtype, out_dtype, accum_dtype, num_stages, threads)
 
@@ -115,13 +116,13 @@ def run_regression_perf(M=4096, N=4096, K=4096):
     import torch
 
     if trans_A:
-        A = torch.rand(K, M, device="cuda", dtype=getattr(torch, in_dtype))
+        A = torch.rand(K, M, device=get_current_device(), dtype=getattr(torch, in_dtype))
     else:
-        A = torch.rand(M, K, device="cuda", dtype=getattr(torch, in_dtype))
+        A = torch.rand(M, K, device=get_current_device(), dtype=getattr(torch, in_dtype))
     if trans_B:
-        B = torch.rand(N, K, device="cuda", dtype=getattr(torch, in_dtype))
+        B = torch.rand(N, K, device=get_current_device(), dtype=getattr(torch, in_dtype))
     else:
-        B = torch.rand(K, N, device="cuda", dtype=getattr(torch, in_dtype))
+        B = torch.rand(K, N, device=get_current_device(), dtype=getattr(torch, in_dtype))
 
     from tilelang.profiler import do_bench
 
@@ -129,7 +130,7 @@ def run_regression_perf(M=4096, N=4096, K=4096):
         lambda: matmul_dynamic_mnk(
             A, B, block_M, block_N, block_K, trans_A, trans_B, in_dtype, out_dtype, accum_dtype, num_stages, threads
         ),
-        backend="cupti",
+        backend="cupti" if torch.cuda.is_available() else "event",
     )
 
 

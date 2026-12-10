@@ -4,6 +4,7 @@ from tilelang.profiler import do_bench
 import torch
 
 from tilelang_utils import prepare_ks_ke_from_cu_seqlens
+from tilelang.utils.device import get_current_device
 
 
 @tilelang.jit(
@@ -185,23 +186,25 @@ def test_fp8_block_sparse_mqa(
     N = M  # causal self-attention prefill, packed
 
     per_seq = M // num_seqs
-    cu_seqlens = torch.arange(num_seqs + 1, device="cuda", dtype=torch.long) * per_seq
+    cu_seqlens = torch.arange(num_seqs + 1, device=get_current_device(), dtype=torch.long) * per_seq
     ks_long, ke_long = prepare_ks_ke_from_cu_seqlens(cu_seqlens)
     cu_ks = ks_long.to(torch.int32).contiguous()
     cu_ke = ke_long.to(torch.int32).contiguous()
 
-    q_bf16 = torch.randn(M, H, D, device="cuda", dtype=torch.bfloat16)
+    q_bf16 = torch.randn(M, H, D, device=get_current_device(), dtype=torch.bfloat16)
     q = q_bf16.to(torch.float8_e4m3fn)
-    k_bf16 = torch.randn(N, D, device="cuda", dtype=torch.bfloat16)
+    k_bf16 = torch.randn(N, D, device=get_current_device(), dtype=torch.bfloat16)
     k = k_bf16.to(torch.float8_e4m3fn)
-    k_scale = (0.1 + 0.01 * torch.rand(N, device="cuda", dtype=torch.float32)).contiguous()
-    weights = torch.randn(M, H, device="cuda", dtype=torch.float32)
+    k_scale = (0.1 + 0.01 * torch.rand(N, device=get_current_device(), dtype=torch.float32)).contiguous()
+    weights = torch.randn(M, H, device=get_current_device(), dtype=torch.float32)
 
     # Random per-query top-k blocks (distinct indices drawn from [0, num_blocks)).
     num_k_blocks = (N + kv_block_size - 1) // kv_block_size
     topk = min(topk, num_k_blocks)
-    g = torch.Generator(device="cuda").manual_seed(42)
-    topk_block_index = torch.stack([torch.randperm(num_k_blocks, generator=g, device="cuda")[:topk] for _ in range(M)]).to(torch.int64)
+    g = torch.Generator(device=get_current_device()).manual_seed(42)
+    topk_block_index = torch.stack([torch.randperm(num_k_blocks, generator=g, device=get_current_device())[:topk] for _ in range(M)]).to(
+        torch.int64
+    )
 
     # Correctness.
     got = fp8_native_block_sparse_mqa_attn_return_logits_interface(
@@ -266,4 +269,4 @@ if __name__ == "__main__":
         (8192, 64, 128, 256, 32, 8),
     ]:
         test_fp8_block_sparse_mqa(*cfg)
-        torch.cuda.empty_cache()
+        torch.accelerator.empty_cache()

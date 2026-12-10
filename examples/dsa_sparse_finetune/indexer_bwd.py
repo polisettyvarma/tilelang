@@ -8,6 +8,7 @@ from typing import Optional
 from index import prepare_token_indices
 
 from utils import get_abs_err, get_err_ratio
+from tilelang.utils.device import get_current_device
 
 BF16 = T.bfloat16
 FP32 = T.float32
@@ -26,6 +27,7 @@ def tl_indexer_bwd_impl(
     TopkIndices,
     Offsets,
     TokenIndices,
+    dIndexK,
     heads: int,
     dim: int,
     topk: int,
@@ -56,7 +58,8 @@ def tl_indexer_bwd_impl(
     IndexK: T.Tensor(index_k_shape, dtype)
     dIndexQ = T.empty(index_q_shape, dtype)
     dWeights = T.empty(weights_shape, dtype)
-    dIndexK = T.empty(index_k_shape, dtype)
+    # Accumulated with atomic adds, so the caller passes it in zeroed.
+    dIndexK: T.Tensor(index_k_shape, dtype)
     AttnScore: T.Tensor(shape_p, FP32)
     IndexScore: T.Tensor(shape_p, FP32)
     TopkIndices: T.Tensor(topk_indices_shape, INT32)
@@ -164,7 +167,7 @@ def tl_indexer_bwd_impl(
         T.copy(d_index_q_frag, dIndexQ[bos + i_t, :, :])
         T.copy(d_weights_frag, dWeights[bos + i_t, :])
 
-    return dIndexQ, dWeights, dIndexK
+    return dIndexQ, dWeights
 
 
 def indexer_bwd_interface(
@@ -178,7 +181,8 @@ def indexer_bwd_interface(
 ):
     _, heads, dim, topk = *q.shape, topk_indices.shape[-1]
     token_indices = prepare_token_indices(offsets)
-    dq, dweights, dk = tl_indexer_bwd_impl(q, weights, k, attn_score, index_score, topk_indices, offsets, token_indices, heads, dim, topk)
+    dk = torch.zeros_like(k)
+    dq, dweights = tl_indexer_bwd_impl(q, weights, k, attn_score, index_score, topk_indices, offsets, token_indices, dk, heads, dim, topk)
     return dq, dweights, dk
 
 
@@ -223,22 +227,22 @@ def test_kernel(
     topk=64,
 ):
     torch.manual_seed(42)
-    q = torch.randn((S, H, D)).cuda().bfloat16()
-    w = torch.randn((S, H)).cuda().bfloat16()
-    k = torch.randn((S, D)).cuda().bfloat16()
-    offsets = torch.tensor([0, 1023, S], dtype=torch.int32).cuda()
+    q = torch.randn((S, H, D)).to(get_current_device()).bfloat16()
+    w = torch.randn((S, H)).to(get_current_device()).bfloat16()
+    k = torch.randn((S, D)).to(get_current_device()).bfloat16()
+    offsets = torch.tensor([0, 1023, S], dtype=torch.int32).to(get_current_device())
 
     all_attn_score = []
     for i in range(offsets.shape[0] - 1):
         seq_len = (offsets[i + 1] - offsets[i]).item()
         mask = (torch.arange(seq_len)[:, None] >= torch.arange(topk)[None, :]).to(q.device)
-        logits = torch.ones(seq_len, topk).cuda()
+        logits = torch.ones(seq_len, topk).to(get_current_device())
         logits = torch.where(mask, logits, float("-inf"))
         attn_score = F.softmax(logits, dim=-1, dtype=torch.float32)
         all_attn_score.append(attn_score)
     attn_score = torch.cat(all_attn_score, dim=0)
 
-    topk_indices = repeat(torch.arange(topk, dtype=torch.int32).cuda(), "k -> s k", s=S).contiguous()
+    topk_indices = repeat(torch.arange(topk, dtype=torch.int32).to(get_current_device()), "k -> s k", s=S).contiguous()
     index_score, ref_dq, ref_dw, ref_dk = ref_indexer_bwd(q, w, k, topk_indices, attn_score, offsets)
 
     dq, dw, dk = indexer_bwd_interface(q, w, k, attn_score, index_score, topk_indices, offsets)

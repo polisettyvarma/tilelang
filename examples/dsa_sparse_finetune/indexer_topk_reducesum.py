@@ -9,6 +9,7 @@ from typing import Optional
 from index import prepare_token_indices
 
 from utils import get_abs_err, get_err_ratio
+from tilelang.utils.device import get_current_device
 
 BF16 = T.bfloat16
 FP32 = T.float32
@@ -238,10 +239,10 @@ def test_kernel(
 ):
     torch.manual_seed(42)
 
-    q = torch.randn((S, H, D)).cuda().bfloat16()
-    weights = torch.randn((S, H)).cuda().bfloat16()
-    k = torch.randn((S, D)).cuda().bfloat16()
-    offsets = torch.tensor([0, S], dtype=torch.int32).cuda()
+    q = torch.randn((S, H, D)).to(get_current_device()).bfloat16()
+    weights = torch.randn((S, H)).to(get_current_device()).bfloat16()
+    k = torch.randn((S, D)).to(get_current_device()).bfloat16()
+    offsets = torch.tensor([0, S], dtype=torch.int32).to(get_current_device())
 
     ref_topk_indices, ref_topk_score = ref_index_score(q, weights, k, topk, offsets)
 

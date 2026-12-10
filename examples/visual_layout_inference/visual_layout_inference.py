@@ -1,5 +1,6 @@
 import tilelang
 import tilelang.language as T
+from tilelang.utils.device import get_current_device
 
 
 # use pass_configs to enable layout visualization
@@ -35,8 +36,8 @@ def matmul(A, B, block_M, block_N, block_K, dtype=T.float16, accum_dtype=T.float
 def main():
     import torch
 
-    a = torch.randn(128, 128).cuda().half()
-    b = torch.randn(128, 128).cuda().half()
+    a = torch.randn(128, 128).to(get_current_device()).half()
+    b = torch.randn(128, 128).to(get_current_device()).half()
 
     c = matmul(a, b, 32, 32, 32)
 
