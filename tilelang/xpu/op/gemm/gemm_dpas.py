@@ -136,6 +136,11 @@ class GemmXPUDpas(GemmBase):
 
     def _make_emitter(self, target: Target, thread_nums: int, thread_var=None) -> DpasIntrinEmitter:
         m_warp, n_warp = self._warp_partition(target, thread_nums)
+        # More sub-groups than DPAS tiles along a dimension: one tile each,
+        # repeated (ComputeDpasWarpPartition).
+        tiles_m, tiles_n = self.M // DpasIntrinEmitter.M_DIM, self.N // DpasIntrinEmitter.N_DIM
+        tile_row_warps = m_warp if tiles_m % m_warp == 0 else tiles_m
+        tile_col_warps = n_warp if tiles_n % n_warp == 0 else tiles_n
         return DpasIntrinEmitter(
             a_dtype=self.a_dtype,
             b_dtype=self.b_dtype,
@@ -144,10 +149,12 @@ class GemmXPUDpas(GemmBase):
             b_transposed=self.trans_B,
             block_row_warps=m_warp,
             block_col_warps=n_warp,
-            warp_row_tiles=self.M // m_warp,
-            warp_col_tiles=self.N // n_warp,
+            warp_row_tiles=self.M // tile_row_warps,
+            warp_col_tiles=self.N // tile_col_warps,
             chunk=self.chunk,
             thread_var=thread_var,
+            tile_row_warps=tile_row_warps,
+            tile_col_warps=tile_col_warps,
         )
 
     def _slm_layouts(self, emitter: DpasIntrinEmitter) -> dict:

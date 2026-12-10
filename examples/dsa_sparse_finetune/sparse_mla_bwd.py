@@ -5,6 +5,7 @@ import torch
 from index import prepare_token_indices
 
 from utils import assert_tensors_similar
+from tilelang.utils.device import get_current_device
 
 
 @tilelang.jit
@@ -89,6 +90,7 @@ def bwd(
     Delta,
     Offsets,
     TokenIndices,
+    dKV,
     H,
     D,
     D_tail,
@@ -143,7 +145,8 @@ def bwd(
     Offsets: T.Tensor(offsets_shape, indices_dtype)
     TokenIndices: T.Tensor(token_indices_shape, indices_dtype)
     dQ = T.empty(q_shape, dtype)
-    dKV = T.empty(k_shape, accum_dtype)
+    # Accumulated with atomic adds, so the caller passes it in zeroed.
+    dKV: T.Tensor(k_shape, accum_dtype)
 
     with T.Kernel(S, kv_group, threads=threads) as (b_s_i, bz):
         Q_shared = T.alloc_shared([padded_H, D], dtype)
@@ -248,7 +251,7 @@ def bwd(
         T.copy(dQ_shared, dQ[bos + s_i, bz * padded_H : (bz + 1) * padded_H, :D])
         T.copy(dQ_tail_shared, dQ[bos + s_i, bz * padded_H : (bz + 1) * padded_H, D:])
 
-    return dQ, dKV
+    return dQ
 
 
 def sparse_mla_bwd(q, kv, o, do, indices, lse, offsets, sm_scale=None, is_casual=True, return_kernel=False, delta=None):
@@ -272,7 +275,8 @@ def sparse_mla_bwd(q, kv, o, do, indices, lse, offsets, sm_scale=None, is_casual
 
     if delta is None:
         delta = preprocess(o, do)
-    dq, dkv = bwd(q, kv, do, indices, lse, delta, offsets, token_indices, H, D, D_tail, topk, kv_group, sm_scale, is_casual)
+    dkv = torch.zeros(kv.shape, dtype=torch.float32, device=kv.device)
+    dq = bwd(q, kv, do, indices, lse, delta, offsets, token_indices, dkv, H, D, D_tail, topk, kv_group, sm_scale, is_casual)
     dkv = postprocess(dkv, D, D_tail, kv_group)
 
     return dq, dkv
@@ -292,12 +296,12 @@ def ref_sparse_mla_bwd_interface(q, kv, o, do, indices, lse, offsets, sm_scale=N
 
 def test_sparse_mla_bwd(B=1, S=2048, H=64, HKV=1, DQKV=576, DV=512, topk=512, dtype=torch.bfloat16, check_correctness=True):
     # Prepare data
-    q = torch.randn((S, H, DQKV), dtype=dtype, device="cuda").requires_grad_(True)
-    kv = torch.randn((S, HKV, DQKV), dtype=dtype, device="cuda").requires_grad_(True)
-    do = torch.randn((S, H, DV), dtype=dtype, device="cuda")
-    offsets = torch.tensor([0, S], dtype=torch.int32, device="cuda")
+    q = torch.randn((S, H, DQKV), dtype=dtype, device=get_current_device()).requires_grad_(True)
+    kv = torch.randn((S, HKV, DQKV), dtype=dtype, device=get_current_device()).requires_grad_(True)
+    do = torch.randn((S, H, DV), dtype=dtype, device=get_current_device())
+    offsets = torch.tensor([0, S], dtype=torch.int32, device=get_current_device())
 
-    indices = torch.full((S, HKV, topk), S, dtype=torch.int32, device="cuda")
+    indices = torch.full((S, HKV, topk), S, dtype=torch.int32, device=get_current_device())
     for i in range(offsets.shape[0] - 1):
         seq_len = (offsets[i + 1] - offsets[i]).item()
         assert seq_len >= topk

@@ -8,6 +8,7 @@ from sparse_mla_bwd import sparse_mla_bwd
 from sparse_mla_topk_reducesum import sparse_mla_topk_reducesum_interface
 from einops import einsum, repeat
 from utils import get_abs_err, get_err_ratio
+from tilelang.utils.device import get_current_device
 
 
 class RegsiterLossFunction(torch.autograd.Function):
@@ -59,7 +60,7 @@ def ref_deepseek_sparse_attention_innner(
         sm_scale = kv.shape[-1] ** -0.5
 
     h = q.shape[-2]
-    index_mask = torch.zeros((b, s, s + 1), dtype=torch.bool, device="cuda").scatter_(
+    index_mask = torch.zeros((b, s, s + 1), dtype=torch.bool, device=get_current_device()).scatter_(
         dim=-1, index=topk_indices, src=torch.ones_like(topk_indices, dtype=torch.bool)
     )[:, :, :-1]
     mask = repeat(casual_mask & index_mask, "b s1 s2 -> b s1 h s2", h=h)
@@ -173,13 +174,13 @@ def test_kernel(
     topk=64,
 ):
     torch.manual_seed(42)
-    q = torch.randn((S, H, D + tail_D)).cuda().bfloat16().requires_grad_()
-    kv = torch.randn((S, D + tail_D)).cuda().bfloat16().requires_grad_()
-    index_q = torch.randn((S, H, index_D)).cuda().bfloat16().requires_grad_()
-    weights = torch.randn((S, H)).cuda().bfloat16().requires_grad_()
-    index_k = torch.randn((S, index_D)).cuda().bfloat16().requires_grad_()
-    do = torch.randn((S, H, D)).cuda().bfloat16().requires_grad_()
-    offsets = torch.tensor([0, S // 2, S], dtype=torch.int32).cuda()
+    q = torch.randn((S, H, D + tail_D)).to(get_current_device()).bfloat16().requires_grad_()
+    kv = torch.randn((S, D + tail_D)).to(get_current_device()).bfloat16().requires_grad_()
+    index_q = torch.randn((S, H, index_D)).to(get_current_device()).bfloat16().requires_grad_()
+    weights = torch.randn((S, H)).to(get_current_device()).bfloat16().requires_grad_()
+    index_k = torch.randn((S, index_D)).to(get_current_device()).bfloat16().requires_grad_()
+    do = torch.randn((S, H, D)).to(get_current_device()).bfloat16().requires_grad_()
+    offsets = torch.tensor([0, S // 2, S], dtype=torch.int32).to(get_current_device())
 
     o, topk_indices = deepseek_sparse_attention(q, kv, index_q, index_k, weights, offsets, topk, D)
     o.backward(do)

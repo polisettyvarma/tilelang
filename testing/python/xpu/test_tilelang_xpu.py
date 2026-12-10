@@ -3113,6 +3113,100 @@ def _dyn_gemm(dtype=T.float16, accum=T.float32, trans_A=False, trans_B=False, BM
     return main
 
 
+def _few_row_attention(threads, H=16, N=32, D=128):
+    """softmax(Q K^T) V for H = 16 rows, as sparse MLA with 16 heads: with 8
+    or more sub-groups, the 16 x 32 scores have fewer DPAS tiles than
+    sub-groups, while the 16 x 128 output, which shares their rows, does
+    not."""
+
+    @T.prim_func
+    def main(
+        Q: T.Tensor((H, D), T.float16),
+        K: T.Tensor((N, D), T.float16),
+        V: T.Tensor((N, D), T.float16),
+        O: T.Tensor((H, D), T.float32),
+        L: T.Tensor((H,), T.float32),
+    ):
+        with T.Kernel(1, threads=threads) as _:
+            Qs = T.alloc_shared((H, D), T.float16)
+            Ks = T.alloc_shared((N, D), T.float16)
+            Vs = T.alloc_shared((N, D), T.float16)
+            Ps = T.alloc_shared((H, N), T.float16)
+            s = T.alloc_fragment((H, N), T.float32)
+            o = T.alloc_fragment((H, D), T.float32)
+            m = T.alloc_fragment((H,), T.float32)
+            row_sum = T.alloc_fragment((H,), T.float32)
+            T.copy(Q, Qs)
+            T.copy(K, Ks)
+            T.copy(V, Vs)
+            T.clear(s)
+            T.gemm(Qs, Ks, s, transpose_B=True, policy=T.GemmWarpPolicy.FullRow)
+            T.reduce_max(s, m, dim=1)
+            for i, j in T.Parallel(H, N):
+                s[i, j] = T.exp(s[i, j] - m[i])
+            T.reduce_sum(s, row_sum, dim=1)
+            T.copy(s, Ps)
+            T.clear(o)
+            T.gemm(Ps, Vs, o, policy=T.GemmWarpPolicy.FullRow)
+            for i, j in T.Parallel(H, D):
+                o[i, j] = o[i, j] / row_sum[i]
+            T.copy(o, O)
+            for i in T.Parallel(H):
+                L[i] = m[i] + T.log(row_sum[i])
+
+    return main
+
+
+def test_xpu_gemm_replicated_tiles_codegen():
+    # 8 sub-groups for 4 score tiles: both GEMMs use DPAS, sub-groups past
+    # the score's tiles repeating one, so its rows stay on the threads of the
+    # output's rows (with FMA, the row max and sum conflicted with them).
+    src = _lower_source(_few_row_attention(128))
+    assert src.count("tl::dpas_m8n16k16(") >= 2
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("threads", [64, 128, 256])
+def test_xpu_gemm_replicated_tiles(threads):
+    # Row sums over the replicated scores count each column once.
+    kernel = tilelang.compile(_few_row_attention(threads), target="xpu", out_idx=[3, 4])
+    q = torch.randn(16, 128, device="xpu", dtype=torch.float16) / 4
+    k = torch.randn(32, 128, device="xpu", dtype=torch.float16) / 4
+    v = torch.randn(32, 128, device="xpu", dtype=torch.float16)
+    o, lse = kernel(q, k, v)
+    s = q.float() @ k.float().t()
+    p = torch.softmax(s, dim=1)
+    torch.testing.assert_close(o, p.half().float() @ v.float(), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(lse, torch.logsumexp(s, dim=1), atol=1e-3, rtol=1e-3)
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_gemm_replicated_tiles_atomic_add():
+    # A 16 x 16 C on 8 sub-groups is held four times; an atomic add out of
+    # it still adds each element once.
+    M = N = K = 16
+
+    @T.prim_func
+    def main(A: T.Tensor((M, K), T.float16), B: T.Tensor((K, N), T.float16), C: T.Tensor((M, N), T.float32)):
+        with T.Kernel(1, threads=128) as _:
+            As = T.alloc_shared((M, K), T.float16)
+            Bs = T.alloc_shared((K, N), T.float16)
+            acc = T.alloc_fragment((M, N), T.float32)
+            T.copy(A, As)
+            T.copy(B, Bs)
+            T.clear(acc)
+            T.gemm(As, Bs, acc)
+            T.atomic_add(C, acc)
+
+    kernel = tilelang.compile(main, target="xpu")
+    assert "tl::dpas_m8n16k16(" in kernel.get_kernel_source()
+    a = torch.randn(M, K, device="xpu", dtype=torch.float16)
+    b = torch.randn(K, N, device="xpu", dtype=torch.float16)
+    c = torch.ones(M, N, device="xpu", dtype=torch.float32)
+    kernel(a, b, c)
+    torch.testing.assert_close(c, 1 + a.float() @ b.float(), atol=1e-2, rtol=1e-2)
+
+
 def test_xpu_gemm_global_operands_pass_symbolic_shapes():
     # Symbolic M, N and K: the operands still come from global memory. The
     # kernel checks the surfaces' sizes as it starts (tl::block_io_ok), once,

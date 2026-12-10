@@ -43,6 +43,17 @@ int NumSubGroups(int block_size, Target target) {
   return block_size / TargetXPUGetSubGroupSize(target);
 }
 
+// How many copies of each DPAS tile `warps` sub-groups along a dimension of
+// `tiles` tiles hold: 1 when each takes a whole number of tiles, warps /
+// tiles when there are more sub-groups than tiles and each takes one, which
+// that many of them repeat; 0 when neither divides the other.
+int DpasReplicas(int tiles, int warps) {
+  if (tiles % warps == 0) {
+    return 1;
+  }
+  return warps % tiles == 0 ? warps / tiles : 0;
+}
+
 bool CanUseDpas(const GemmNode &op, int block_size, Target target) {
   // fp16/bf16 accumulate in fp32, or in the input type, with K = 16 per
   // instruction; int8 in int32 with K = 32; tfloat32 in fp32 with K = 8
@@ -92,21 +103,40 @@ bool CanUseDpas(const GemmNode &op, int block_size, Target target) {
   if (sub_group != 16 || block_size % sub_group != 0) {
     return false;
   }
-  // Every sub-group needs at least one output tile.
+  // The sub-groups must split the tile (ComputeDpasWarpPartition): each
+  // takes whole DPAS tiles, or, with more sub-groups than tiles, repeats one.
   const int num_sub_groups = NumSubGroups(block_size, target);
-  return num_sub_groups <= (op.m_ / kDpasM) * (op.n_ / kDpasN);
+  for (int m = 1; m <= num_sub_groups; ++m) {
+    if (num_sub_groups % m == 0 && DpasReplicas(op.m_ / kDpasM, m) > 0 &&
+        DpasReplicas(op.n_ / kDpasN, num_sub_groups / m) > 0) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /*!
  * \brief Split num_warps sub-groups into m_warp x n_warp so each one owns a
  * whole number of DPAS tiles, following the GEMM warp policy.
+ *
+ * Sub-group w is (w % m_warp, w / m_warp). When a dimension has fewer tiles
+ * than sub-groups, m_warp (n_warp) may be a multiple of its tiles: sub-group
+ * (wm, wn) then computes tile (wm % tiles_m, wn % tiles_n), and the C
+ * fragment is replicated (DpasIntrinEmitter). A 16-row tile of 32 columns
+ * (4 tiles) on 8 sub-groups is such a case, beside a 16 x 512 GEMM sharing
+ * its rows (sparse MLA with 16 heads): with FMA instead, its round-robin
+ * layout conflicts with that GEMM's rows. Splits without copies come first,
+ * then those with the fewest.
  */
 std::pair<int, int> ComputeDpasWarpPartition(const GemmWarpPolicyNode &policy,
                                              int M, int N, int num_warps) {
   const int tiles_m = M / kDpasM;
   const int tiles_n = N / kDpasN;
-  auto fits = [&](int m, int n) {
-    return m * n == num_warps && tiles_m % m == 0 && tiles_n % n == 0;
+  // Copies of each tile with m x n sub-groups, or 0 if they cannot split it.
+  auto copies = [&](int m, int n) {
+    return m * n == num_warps
+               ? DpasReplicas(tiles_m, m) * DpasReplicas(tiles_n, n)
+               : 0;
   };
 
   int m_warp = 0, n_warp = 0;
@@ -115,31 +145,40 @@ std::pair<int, int> ComputeDpasWarpPartition(const GemmWarpPolicyNode &policy,
     // on CUDA and ROCm. The split then depends on that dimension only, so
     // GEMMs sharing it (say, a 16-row S = Q K^T and O += P V) hold each row
     // (column) on the same threads.
+    int best = 0;
     for (int s = num_warps; s >= 1; --s) {
       if (num_warps % s != 0) {
         continue;
       }
       const int m = policy.IsFullRow() ? s : num_warps / s;
       const int n = num_warps / m;
-      if (fits(m, n)) {
+      const int c = copies(m, n);
+      if (c > 0 && (best == 0 || c < best)) {
+        best = c;
         m_warp = m;
         n_warp = n;
-        break;
       }
     }
   } else {
     // Square: pick the split whose per-warp tile is closest to square in
     // elements.
+    int best_copies = 0;
     float best = std::numeric_limits<float>::max();
     for (int m = 1; m <= num_warps; ++m) {
-      if (num_warps % m != 0 || !fits(m, num_warps / m)) {
+      if (num_warps % m != 0) {
         continue;
       }
       const int n = num_warps / m;
-      const float ratio =
-          (static_cast<float>(M) / m) / (static_cast<float>(N) / n);
+      const int c = copies(m, n);
+      if (c == 0) {
+        continue;
+      }
+      const float ratio = (static_cast<float>(M) / std::min(m, tiles_m)) /
+                          (static_cast<float>(N) / std::min(n, tiles_n));
       const float score = std::abs(std::log(ratio));
-      if (score < best) {
+      if (best_copies == 0 || c < best_copies ||
+          (c == best_copies && score < best)) {
+        best_copies = c;
         best = score;
         m_warp = m;
         n_warp = n;
@@ -149,8 +188,9 @@ std::pair<int, int> ComputeDpasWarpPartition(const GemmWarpPolicyNode &policy,
   CHECK(m_warp > 0, ValueError)
       << "T.gemm cannot split a " << M << "x" << N << " tile among "
       << num_warps << " sub-groups: each sub-group needs a whole number of "
-      << kDpasM << "x" << kDpasN << " DPAS tiles. Change the thread count or "
-      << "the tile shape.";
+      << kDpasM << "x" << kDpasN << " DPAS tiles, or one tile that a whole "
+      << "number of sub-groups repeat. Change the thread count or the tile "
+      << "shape.";
   policy.m_warp = m_warp;
   policy.n_warp = n_warp;
   return {m_warp, n_warp};

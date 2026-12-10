@@ -5,6 +5,7 @@ from tilelang import language as T
 from index import prepare_token_indices
 
 from utils import assert_tensors_similar
+from tilelang.utils.device import get_current_device
 
 
 @tilelang.jit(
@@ -232,8 +233,8 @@ def ref_sparse_mla_fwd_interface(Q, KV, Indices, offsets, sm_scale=None, is_casu
         b, _, _, dim_v = v.shape
         g_index = g
         h_index = h // g
-        compressed_casual_mask = torch.arange(0, sq, dtype=torch.int32, device="cuda").view(-1, 1) >= torch.arange(
-            1 - 1, sk * 1, 1, dtype=torch.int32, device="cuda"
+        compressed_casual_mask = torch.arange(0, sq, dtype=torch.int32, device=get_current_device()).view(-1, 1) >= torch.arange(
+            1 - 1, sk * 1, 1, dtype=torch.int32, device=get_current_device()
         ).view(1, -1)
 
         indices[indices > sk] = sk
@@ -272,11 +273,11 @@ def test_sparse_mla_fwd(
     threads=256,
 ):
     torch.random.manual_seed(0)
-    q = torch.randn((S, H, DQK), dtype=dtype, device="cuda").requires_grad_(True)
-    kv = torch.randn((S, HKV, DQK), dtype=dtype, device="cuda").requires_grad_(True)
-    offsets = torch.tensor([0, S // 2 - 1, S], dtype=torch.int32, device="cuda")
+    q = torch.randn((S, H, DQK), dtype=dtype, device=get_current_device()).requires_grad_(True)
+    kv = torch.randn((S, HKV, DQK), dtype=dtype, device=get_current_device()).requires_grad_(True)
+    offsets = torch.tensor([0, S // 2 - 1, S], dtype=torch.int32, device=get_current_device())
 
-    indices = torch.full((S, HKV, topk), S, dtype=torch.int32, device="cuda")
+    indices = torch.full((S, HKV, topk), S, dtype=torch.int32, device=get_current_device())
     for i in range(offsets.shape[0] - 1):
         seq_len = (offsets[i + 1] - offsets[i]).item()
         assert seq_len >= topk

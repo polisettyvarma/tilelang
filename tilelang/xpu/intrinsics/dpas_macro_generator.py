@@ -85,7 +85,15 @@ class DpasIntrinEmitter:
         warp_col_tiles: int,
         chunk: int,
         thread_var: Var | None = None,
+        tile_row_warps: int | None = None,
+        tile_col_warps: int | None = None,
     ):
+        """``block_row_warps x block_col_warps`` sub-groups split the tile
+        (ComputeDpasWarpPartition, src/xpu/op/gemm.cc). ``tile_row_warps``
+        (``tile_col_warps``), by default the same, is the number of distinct
+        row (column) blocks of C: with fewer DPAS tiles than sub-groups along
+        a dimension, ``block_row_warps // tile_row_warps`` sub-groups compute
+        each block, and C is a replicated fragment."""
         assert str(a_dtype) in self.SUPPORTED and str(a_dtype) == str(b_dtype), (
             f"DPAS needs fp16/bf16/int8/tfloat32/fp8 inputs, got {a_dtype}, {b_dtype}"
         )
@@ -101,6 +109,11 @@ class DpasIntrinEmitter:
         self.b_transposed = b_transposed
         self.block_row_warps = block_row_warps
         self.block_col_warps = block_col_warps
+        self.tile_row_warps = tile_row_warps or block_row_warps
+        self.tile_col_warps = tile_col_warps or block_col_warps
+        assert block_row_warps % self.tile_row_warps == 0 and block_col_warps % self.tile_col_warps == 0
+        self.row_replicas = block_row_warps // self.tile_row_warps
+        self.col_replicas = block_col_warps // self.tile_col_warps
         self.warp_row_tiles = warp_row_tiles
         self.warp_col_tiles = warp_col_tiles
         self.chunk = chunk
@@ -144,11 +157,16 @@ class DpasIntrinEmitter:
         return frame.get_thread_binding()
 
     def extract_thread_binding(self, thread_id):
-        """Return (lane, warp_m, warp_n)."""
+        """Return (lane, warp_m, warp_n): the sub-group's block of C. The
+        copies of a replicated C (see __init__) get the same block."""
         sg = self.SUB_GROUP_SIZE
         lane = thread_id % sg
         warp_m = (thread_id // sg) % self.block_row_warps
         warp_n = (thread_id // (sg * self.block_row_warps)) % self.block_col_warps
+        if self.row_replicas > 1:
+            warp_m = warp_m % self.tile_row_warps
+        if self.col_replicas > 1:
+            warp_n = warp_n % self.tile_col_warps
         return lane, warp_m, warp_n
 
     # Operand loads ------------------------------------------------------
@@ -745,7 +763,8 @@ class DpasIntrinEmitter:
             count = 2 if esize < 4 and cols % (2 * w_elems) == 0 else 1
             # Split the tile's rows among the sub-groups sharing it (as many
             # as divide the rows evenly; the rest repeat a slice).
-            sharers = self.block_col_warps if which == "A" else self.block_row_warps
+            # (Copies of a replicated C repeat their block's slices.)
+            sharers = self.tile_col_warps if which == "A" else self.tile_row_warps
             split = self._largest_divisor(sharers, tuple(d for d in range(sharers, 0, -1) if rows % d == 0))
             rows_each = rows // split
             h = self._largest_divisor(rows_each, (32, 16, 8, 4, 2, 1))
@@ -921,34 +940,46 @@ class DpasIntrinEmitter:
         assert matrix in ("A", "B")
         m_dim, n_dim, k_dim, sg = self.M_DIM, self.N_DIM, self.micro_size_k, self.SUB_GROUP_SIZE
         k_tiles, block_row_warps, a_pack, la = self.k_tiles, self.block_row_warps, self.a_pack, self.local_size_a
+        tile_row_warps, tile_col_warps = self.tile_row_warps, self.tile_col_warps
+        row_replicas, col_replicas = self.row_replicas, self.col_replicas
+
+        # The sub-group w = wm + block_row_warps * wn holding a row block of
+        # A: wm is the block or one of its copies (rep % row_replicas), wn
+        # any (rep // row_replicas).
+        def a_warp(i, rep):
+            wm = i // self.warp_row_tiles + tile_row_warps * (rep % row_replicas)
+            return (rep // row_replicas) * block_row_warps + wm
 
         if matrix == "A" and self.tf32:
             warp_row_tiles = self.warp_row_tiles
-            replicate = self.block_col_warps
+            replicate = self.block_col_warps * row_replicas
 
             # Lane (i % 2) * 8 + k % 8 holds row i of the tile as value i // 2.
             def forward_thread(i, k, rep):
-                return (rep * block_row_warps + i // warp_row_tiles) * sg + (i % 2) * k_dim + k % k_dim
+                return a_warp(i, rep) * sg + (i % 2) * k_dim + k % k_dim
 
             def forward_index(i, k):
                 return (((i % warp_row_tiles) // m_dim) * k_tiles + k // k_dim) * la + (i % m_dim) // 2
 
         elif matrix == "A":
             warp_row_tiles = self.warp_row_tiles
-            replicate = self.block_col_warps
+            replicate = self.block_col_warps * row_replicas
 
             def forward_thread(i, k, rep):
-                return (rep * block_row_warps + i // warp_row_tiles) * sg + (k % k_dim) // a_pack
+                return a_warp(i, rep) * sg + (k % k_dim) // a_pack
 
             def forward_index(i, k):
                 return (((i % warp_row_tiles) // m_dim) * k_tiles + k // k_dim) * la + (i % m_dim) * a_pack + k % a_pack
 
         else:
             warp_col_tiles = self.warp_col_tiles
-            replicate = self.block_row_warps
+            replicate = self.block_row_warps * col_replicas
 
+            # Sub-groups holding a column block of B: wn is the block or one
+            # of its copies (rep // block_row_warps), wm any.
             def forward_thread(k, j, rep):
-                return ((j // warp_col_tiles) * block_row_warps + rep) * sg + j % n_dim
+                wn = j // warp_col_tiles + tile_col_warps * (rep // block_row_warps)
+                return (wn * block_row_warps + rep % block_row_warps) * sg + j % n_dim
 
             def forward_index(k, j):
                 return (((j % warp_col_tiles) // n_dim) * k_tiles + k // k_dim) * k_dim + k % k_dim
@@ -960,15 +991,18 @@ class DpasIntrinEmitter:
         return T.Fragment(local_buf.shape, forward_thread_fn=thread_fn, replicate=replicate, forward_index_fn=forward_index)
 
     def make_dpas_store_layout(self, local_buf: Buffer) -> T.Fragment:
-        """Fragment layout of the block's C accumulator."""
+        """Fragment layout of the block's C accumulator, replicated over the
+        copies of each block (see __init__)."""
         assert is_fragment(local_buf), "C must be a fragment"
         m_dim, n_dim, sg = self.M_DIM, self.N_DIM, self.SUB_GROUP_SIZE
         warp_row_tiles, warp_col_tiles = self.warp_row_tiles, self.warp_col_tiles
         warp_cols, block_row_warps, lc = self.warp_cols, self.block_row_warps, self.local_size_out
+        tile_row_warps, tile_col_warps, row_replicas = self.tile_row_warps, self.tile_col_warps, self.row_replicas
+        replicate = row_replicas * self.col_replicas
 
-        def forward_thread(i, j):
-            warp_m = i // warp_row_tiles
-            warp_n = j // warp_col_tiles
+        def forward_thread(i, j, rep=0):
+            warp_m = i // warp_row_tiles + tile_row_warps * (rep % row_replicas)
+            warp_n = j // warp_col_tiles + tile_col_warps * (rep // row_replicas)
             return (warp_n * block_row_warps + warp_m) * sg + j % n_dim
 
         def forward_index(i, j):
@@ -976,7 +1010,9 @@ class DpasIntrinEmitter:
             tile_j = (j % warp_col_tiles) // n_dim
             return (tile_i * warp_cols + tile_j) * lc + i % m_dim
 
-        return T.Fragment(local_buf.shape, forward_thread_fn=forward_thread, forward_index_fn=forward_index)
+        if replicate == 1:
+            return T.Fragment(local_buf.shape, forward_thread_fn=lambda i, j: forward_thread(i, j), forward_index_fn=forward_index)
+        return T.Fragment(local_buf.shape, forward_thread_fn=forward_thread, replicate=replicate, forward_index_fn=forward_index)
 
     # Helpers ------------------------------------------------------------
 
