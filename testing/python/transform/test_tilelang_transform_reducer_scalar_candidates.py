@@ -8,6 +8,7 @@ import torch
 import tilelang as tl
 import tilelang.language as T
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 from tilelang import tvm
 
 
@@ -177,15 +178,15 @@ def test_dynamic_shape_does_not_favor_replicated_fragments():
     assert int(layouts["acc"].combine_size) == 64
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("total", [False, True])
 def test_scalar_candidate_kernel_correctness(total):
-    kernel = tl.compile(make_reducer(total=total), target="cuda", pass_configs={"tl.layout_cost_model": "register-count"})
+    kernel = tl.compile(make_reducer(total=total), target="auto", pass_configs={"tl.layout_cost_model": "register-count"})
     if total:
-        inputs = torch.randn((4, 256), device="cuda", dtype=torch.bfloat16)
+        inputs = torch.randn((4, 256), device=get_current_device(), dtype=torch.bfloat16)
         expected = inputs.float().sum().reshape(1)
     else:
-        inputs = torch.randn((8, 128), device="cuda", dtype=torch.float32)
+        inputs = torch.randn((8, 128), device=get_current_device(), dtype=torch.float32)
         expected = inputs.sum(dim=0)
         assert "tl::AllReduce<" not in kernel.get_kernel_source()
     output = torch.empty_like(expected)

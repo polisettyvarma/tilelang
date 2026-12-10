@@ -9,6 +9,7 @@ import tilelang.testing
     params=[
         pytest.param({"kind": "cuda", "arch": "sm_80"}, marks=tilelang.testing.requires_cuda.marks(), id="cuda"),
         pytest.param({"kind": "hip", "mcpu": "gfx942"}, marks=tilelang.testing.requires_rocm.marks(), id="rocm"),
+        pytest.param("xpu", marks=tilelang.testing.requires_xpu.marks(), id="xpu"),
     ]
 )
 def copy_target(request):

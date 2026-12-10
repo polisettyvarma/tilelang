@@ -3,9 +3,10 @@
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+from tilelang.utils.device import IS_CUDA
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_nested_serial_bounds_after_thread_partition():
     @T.prim_func
     def main(bounds: T.Tensor((32, 2), T.int32), out: T.Tensor((32, 4, 4), T.int32)):
@@ -16,7 +17,7 @@ def test_nested_serial_bounds_after_thread_partition():
                         out[p, y, x] = x
 
     # Partitioning changes bounds[p, ...] without changing the serial loop Vars.
-    target = tilelang.tvm.target.Target({"kind": "cuda", "arch": "sm_80"})
+    target = tilelang.tvm.target.Target({"kind": "cuda", "arch": "sm_80"} if IS_CUDA else "xpu")
     with target:
         tilelang.lower(main, target=target, enable_host_codegen=False, enable_device_compile=False)
 

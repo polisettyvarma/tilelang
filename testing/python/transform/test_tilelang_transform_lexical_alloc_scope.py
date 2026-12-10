@@ -346,7 +346,7 @@ def test_storage_rewrite_preserves_scope():
 # ---------------------------------------------------------------------------
 # Test 10: CUDA codegen emits { } for the scope
 # ---------------------------------------------------------------------------
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_codegen_emits_braces():
     """The generated CUDA source should contain scoped { } blocks for explicitly marked allocs."""
 
@@ -366,7 +366,7 @@ def test_codegen_emits_braces():
                 # body, so its braces are not elided as redundant.
                 B[T.get_thread_binding(), k] = B[T.get_thread_binding(), k] + T.float32(1)
 
-    kernel = tilelang.compile(func, out_idx=[1], target="cuda")
+    kernel = tilelang.compile(func, out_idx=[1], target="auto")
     src = kernel.get_kernel_source()
     print("=== lexical_alloc_scope codegen ===")
     print(src)
@@ -376,7 +376,7 @@ def test_codegen_emits_braces():
     assert len(standalone_open_braces) >= 1, f"Expected at least 1 standalone '{{' for lexical scope, found {len(standalone_open_braces)}"
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_codegen_unwraps_scope_spanning_entire_loop_body():
     """A lexical scope that spans the entire loop body must not emit `{ {`:
     the loop's own braces already delimit the same C scope."""
@@ -394,7 +394,7 @@ def test_codegen_unwraps_scope_spanning_entire_loop_body():
                     S[T.get_thread_binding()] = A[T.get_thread_binding(), k]
                     B[T.get_thread_binding(), k] = S[T.get_thread_binding()]
 
-    kernel = tilelang.compile(func, out_idx=[1], target="cuda")
+    kernel = tilelang.compile(func, out_idx=[1], target="auto")
     src = kernel.get_kernel_source()
     import re
 

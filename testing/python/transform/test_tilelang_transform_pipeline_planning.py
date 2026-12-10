@@ -2,6 +2,7 @@ from tilelang import tvm as tvm
 import tilelang as tl
 import pytest
 import tilelang.testing
+from tilelang.utils.device import IS_CUDA
 from tilelang.testing.ir import collect_nodes
 from tilelang.backend.target import determine_target
 import tilelang.language as T
@@ -872,7 +873,7 @@ def test_pipeline_planning_does_not_propagate_disjoint_buffer_region():
     tl.transform.InjectSoftwarePipeline()(mod)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("threads_x,threads_y", [(32, 1), (8, 4)])
 def test_pipeline_planning_keeps_disjoint_thread_copy_regions(threads_x, threads_y):
     @T.prim_func
@@ -887,15 +888,16 @@ def test_pipeline_planning_keeps_disjoint_thread_copy_regions(threads_x, threads
                 B[k * 64 + tx + threads_x * ty] = shared[tx + threads_x * ty]
                 B[k * 64 + tx + threads_x * ty + 32] = shared[tx + threads_x * ty + 32]
 
+    target = sm80_target if IS_CUDA else tvm.target.Target("xpu")
     mod = tl.transform.MaterializeKernelLaunch(lower_thread_binding=True)(tvm.IRModule.from_expr(before))
-    mod = _run_pipeline_planning(mod["before"], sm80_target)
+    mod = _run_pipeline_planning(mod["before"], target)
     anno = _collect_pipeline_loop_annotations(mod["main"])[0]
     stages = [int(value) for value in anno["software_pipeline_stage"]]
     assert stages[:2] == [0, 0]
     assert all(stage > 0 for stage in stages[2:])
     tl.transform.InjectSoftwarePipeline()(mod)
-    with sm80_target:
-        tl.lower(before, target=sm80_target)
+    with target:
+        tl.lower(before, target=target)
 
 
 @tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)

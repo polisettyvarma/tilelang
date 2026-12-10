@@ -27,6 +27,7 @@ Two idiomatic TileLang patterns trigger this:
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 from tilelang import tvm as tvm
 from tilelang.backend.target import determine_target
 
@@ -581,8 +582,8 @@ def _check_shifted_mod_guard(persistent):
         pass_configs={tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: False},
     )
     torch.manual_seed(0)
-    A = torch.randn(2, 64, 128, dtype=torch.float16, device="cuda") * 0.125
-    B = torch.randn(2, 128, 64, dtype=torch.float16, device="cuda") * 0.125
+    A = torch.randn(2, 64, 128, dtype=torch.float16, device=get_current_device()) * 0.125
+    B = torch.randn(2, 128, 64, dtype=torch.float16, device=get_current_device()) * 0.125
     ref = ref_kernel(A, B).float()
     got = ws_kernel(A, B).float()
     torch.testing.assert_close(got, ref, rtol=1e-2, atol=1e-2)
@@ -729,14 +730,14 @@ def test_ws_pass_declines_pipelined_loop_under_while():
     assert "num_stages" not in script
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_ws_declined_while_kernel_matches_reference():
     import torch
 
     kernel = tilelang.compile(pipelined_matmul_under_while(), target=determine_target(), out_idx=[2])
     torch.manual_seed(0)
-    A = torch.randn(64, 128, dtype=torch.float16, device="cuda")
-    B = torch.randn(64, 128, dtype=torch.float16, device="cuda")
+    A = torch.randn(64, 128, dtype=torch.float16, device=get_current_device())
+    B = torch.randn(64, 128, dtype=torch.float16, device=get_current_device())
     ref = A.float() @ B.float().T
     for n in (0, 1, 3):
         torch.testing.assert_close(kernel(A, B, n), ref * n, rtol=1e-2, atol=1e-2)
@@ -931,8 +932,8 @@ def _prelude_inputs(K=128):
     import torch
 
     torch.manual_seed(0)
-    A = torch.randn(64, K, dtype=torch.float16, device="cuda")
-    B = torch.randn(64, K, dtype=torch.float16, device="cuda")
+    A = torch.randn(64, K, dtype=torch.float16, device=get_current_device())
+    B = torch.randn(64, K, dtype=torch.float16, device=get_current_device())
     return A, B, A.float() @ B.float().T
 
 

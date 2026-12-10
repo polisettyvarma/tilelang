@@ -13,6 +13,7 @@ import pytest
 
 import tilelang
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 import torch
 from tilelang import language as T
 from tilelang import tvm
@@ -987,81 +988,81 @@ def test_while_scope_is_scheduled():
     )
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_while_scope_numerical():
     kernel = tilelang.compile(
         _persistent_while_kernel(),
-        target="cuda",
+        target="auto",
         out_idx=[1],
         pass_configs={"tl.enable_auto_warp_specialization": "role_based"},
     )
-    a = torch.randn((2, 64, 64), device="cuda", dtype=torch.float16)
+    a = torch.randn((2, 64, 64), device=get_current_device(), dtype=torch.float16)
     torch.testing.assert_close(kernel(a), a)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_pipelined_load_numerical():
     kernel = tilelang.compile(
         _pipelined_load_kernel(),
-        target="cuda",
+        target="auto",
         out_idx=[1],
         pass_configs={"tl.enable_auto_warp_specialization": "role_based"},
     )
-    a = torch.randn((4, 64, 64), device="cuda", dtype=torch.float16)
+    a = torch.randn((4, 64, 64), device=get_current_device(), dtype=torch.float16)
     torch.testing.assert_close(kernel(a), a)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_two_cycles_numerical():
     kernel = tilelang.compile(
         _two_cycle_kernel(),
-        target="cuda",
+        target="auto",
         out_idx=[1],
         pass_configs={"tl.enable_auto_warp_specialization": "role_based"},
     )
-    a = torch.randn((2, 64, 64), device="cuda", dtype=torch.float16)
+    a = torch.randn((2, 64, 64), device=get_current_device(), dtype=torch.float16)
     torch.testing.assert_close(kernel(a), a)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_gather_bind_numerical():
     kernel = tilelang.compile(
         _gather_kernel(worker_uses_index=True),
-        target="cuda",
+        target="auto",
         out_idx=[2],
         pass_configs={"tl.enable_auto_warp_specialization": "role_based"},
     )
-    indices = torch.tensor([5, 2, 7, 0], device="cuda", dtype=torch.int32)
-    a = torch.randn((8, 64, 64), device="cuda", dtype=torch.float16)
+    indices = torch.tensor([5, 2, 7, 0], device=get_current_device(), dtype=torch.int32)
+    a = torch.randn((8, 64, 64), device=get_current_device(), dtype=torch.float16)
     actual = kernel(indices, a)
     # Rows outside `indices` are never written (the output arrives
     # uninitialized), so compare the gathered rows only.
     torch.testing.assert_close(actual[indices.long()], a[indices.long()])
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_local_chain_numerical():
     kernel = tilelang.compile(
         _local_chain_kernel(),
-        target="cuda",
+        target="auto",
         out_idx=[1],
         pass_configs={"tl.enable_auto_warp_specialization": "role_based"},
     )
-    a = torch.randn((4, 64, 64), device="cuda", dtype=torch.float16)
+    a = torch.randn((4, 64, 64), device=get_current_device(), dtype=torch.float16)
     expected = torch.stack([a[k * 2 % 4] for k in range(4)])
     torch.testing.assert_close(kernel(a), expected)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_worker_gemm_numerical():
     kernel = tilelang.compile(
         _local_accumulator_gemm(),
-        target="cuda",
+        target="auto",
         out_idx=[2],
         pass_configs={"tl.enable_auto_warp_specialization": "role_based"},
     )
-    a = torch.randn((64, 128), device="cuda", dtype=torch.float16)
-    b = torch.randn((128, 64), device="cuda", dtype=torch.float16)
+    a = torch.randn((64, 128), device=get_current_device(), dtype=torch.float16)
+    b = torch.randn((128, 64), device=get_current_device(), dtype=torch.float16)
     torch.testing.assert_close(kernel(a, b), a @ b, rtol=1e-2, atol=1e-2)
 
 
@@ -1163,15 +1164,15 @@ def test_non_tma_layout_copy_stays_worker():
     )
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_non_tma_layout_numerical():
     kernel = tilelang.compile(
         _non_tma_layout_kernel(),
-        target="cuda",
+        target="auto",
         out_idx=[1],
         pass_configs={"tl.enable_auto_warp_specialization": "role_based"},
     )
-    a = torch.randn((4, 64, 64), device="cuda", dtype=torch.float16)
+    a = torch.randn((4, 64, 64), device=get_current_device(), dtype=torch.float16)
     torch.testing.assert_close(kernel(a), a + a)
 
 
@@ -1223,15 +1224,15 @@ def test_cp_async_copy_is_a_load_producer():
     assert "ptx_cp_async_barrier_noinc" in script
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_cp_async_load_numerical():
     kernel = tilelang.compile(
         _cp_async_load_kernel(),
-        target="cuda",
+        target="auto",
         out_idx=[1],
         pass_configs={"tl.enable_auto_warp_specialization": "role_based"},
     )
-    a = torch.randn((4, 64, 64), device="cuda", dtype=torch.float16)
+    a = torch.randn((4, 64, 64), device=get_current_device(), dtype=torch.float16)
     torch.testing.assert_close(kernel(a), a)
 
 
