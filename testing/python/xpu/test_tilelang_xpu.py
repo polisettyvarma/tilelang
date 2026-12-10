@@ -703,6 +703,101 @@ def test_xpu_gemm_int4_global_operands(trans_A, trans_B, a_global, b_global):
     assert ("* Bs = (" in src) != b_global
 
 
+def _single_tile_gemm(M, N, K, dtype, accum, c_shared=False, a_offset=(0, 0), b_offset=(0, 0), trans_B=False):
+    """C = A @ B (or A @ B^T) on one work-group of 128 threads, the operands
+    copied whole into shared memory and the GEMM run on the slices of them at
+    ``a_offset`` / ``b_offset``; ``c_shared`` accumulates in shared memory."""
+    a_rows, a_cols = M + a_offset[0], K + a_offset[1]
+    b_rows, b_cols = (N, K) if trans_B else (K, N)
+    b_rows, b_cols = b_rows + b_offset[0], b_cols + b_offset[1]
+
+    @T.prim_func
+    def main(A: T.Tensor((a_rows, a_cols), dtype), B: T.Tensor((b_rows, b_cols), dtype), C: T.Tensor((M, N), accum)):
+        with T.Kernel(1, threads=128):
+            As = T.alloc_shared((a_rows, a_cols), dtype)
+            Bs = T.alloc_shared((b_rows, b_cols), dtype)
+            Cl = T.alloc_shared((M, N), accum) if c_shared else T.alloc_fragment((M, N), accum)
+            T.copy(A, As)
+            T.copy(B, Bs)
+            T.clear(Cl)
+            T.gemm(
+                As[a_offset[0] : a_offset[0] + M, a_offset[1] : a_offset[1] + K],
+                Bs[b_offset[0] : b_rows, b_offset[1] : b_cols],
+                Cl,
+                transpose_B=trans_B,
+            )
+            T.copy(Cl, C)
+
+    return main
+
+
+@pytest.mark.parametrize(
+    "M, N, K, dtype, accum, c_shared, reason",
+    [
+        (72, 48, 32, T.float16, T.float32, True, "C is in shared"),
+        (72, 48, 24, T.float16, T.float32, False, "is not a multiple of 8 x 16 x 16"),
+        (72, 48, 32, T.int8, T.float32, False, "int8 inputs need a int32 accumulator"),
+        (72, 48, 32, T.float16, T.bfloat16, False, "float32 or same-type accumulator"),
+        # No DPAS form: FMA without a warning.
+        (72, 48, 32, T.float32, T.float32, False, None),
+        (72, 48, 32, T.int32, T.int32, False, None),
+        (72, 48, 32, T.float64, T.float64, False, None),
+    ],
+)
+def test_xpu_gemm_fma_fallback_warning(M, N, K, dtype, accum, c_shared, reason, capfd):
+    """A GEMM whose dtypes DPAS takes but that cannot use it says why it runs
+    on FMA; dtypes without a DPAS form stay quiet."""
+    src = _lower_source(_single_tile_gemm(M, N, K, dtype, accum, c_shared=c_shared))
+    assert "tl::dpas_m8n16k" not in src
+    err = capfd.readouterr().err
+    if reason is None:
+        assert "runs on scalar FMA" not in err
+    else:
+        assert f"T.gemm {M}x{N}x{K} (" in err and "runs on scalar FMA instead of DPAS" in err and reason in err
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize(
+    "dtype, accum, tdtype",
+    [(T.float16, T.float32, torch.float16), (T.float32, T.float32, torch.float32), (T.int32, T.int32, torch.int32)],
+)
+def test_xpu_gemm_fma_fallbacks(dtype, accum, tdtype):
+    """GEMMs on FMA: a shared-memory accumulator (any dtype), and int32 or
+    float32 inputs, which have no DPAS form."""
+    M, N, K = 64, 64, 32
+    for c_shared in (True, False):
+        kernel = tilelang.compile(_single_tile_gemm(M, N, K, dtype, accum, c_shared=c_shared), target="xpu", out_idx=[2])
+        if tdtype == torch.int32:
+            a = torch.randint(-100, 100, (M, K), dtype=tdtype)
+            b = torch.randint(-100, 100, (K, N), dtype=tdtype)
+            assert torch.equal(kernel(a.xpu(), b.xpu()).cpu(), a @ b)
+        else:
+            a = torch.randn(M, K).to(tdtype)
+            b = torch.randn(K, N).to(tdtype)
+            torch.testing.assert_close(kernel(a.xpu(), b.xpu()).cpu(), a.float() @ b.float(), atol=1e-3, rtol=1e-3)
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("dtype, tdtype", [(T.float16, torch.float16), (T.bfloat16, torch.bfloat16)])
+@pytest.mark.parametrize("trans_B", [False, True])
+def test_xpu_gemm_shared_slices(dtype, tdtype, trans_B):
+    """T.gemm on slices of larger shared buffers, at row and column offsets
+    (as in testing/python/metal/test_metal_gemm_region_offsets.py), runs on
+    DPAS and addresses the buffers' own axes."""
+    M, N, K = 32, 32, 32
+    a_off, b_off = (8, 16), (24, 8)
+    kernel = tilelang.compile(
+        _single_tile_gemm(M, N, K, dtype, T.float32, a_offset=a_off, b_offset=b_off, trans_B=trans_B), target="xpu", out_idx=[2]
+    )
+    assert "tl::dpas_m8n16k16(" in kernel.get_kernel_source()
+    a = torch.randn(M + a_off[0], K + a_off[1]).to(tdtype)
+    b = torch.randn(*((N + b_off[0], K + b_off[1]) if trans_B else (K + b_off[0], N + b_off[1]))).to(tdtype)
+    a_tile = a[a_off[0] :, a_off[1] :].float()
+    b_tile = b[b_off[0] :, b_off[1] :].float()
+    expected = a_tile @ (b_tile.T if trans_B else b_tile)
+    torch.testing.assert_close(kernel(a.xpu(), b.xpu()).cpu(), expected, atol=1e-2, rtol=1e-2)
+
+
 def _pack_int4(values):
     """Pack int8 tensor ``values`` in -8..7 two per byte along the last
     dimension, the even element in the low nibble."""
@@ -4672,6 +4767,61 @@ def _conditional_atomic():
                 T.atomic_add(B[0], T.if_then_else(A[i] > 0, A[i], -A[i]))
 
     return main
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_shared_atomic_add_return_prev():
+    """int32 T.atomic_add on shared memory returns the previous value: a
+    per-bucket histogram whose returned positions are each bucket's 0..15
+    (as in testing/python/metal/test_metal_int32_atomics.py)."""
+
+    @T.prim_func
+    def histogram(indices: T.Tensor((64,), T.int32), counts: T.Tensor((4,), T.int32), positions: T.Tensor((64,), T.int32)):
+        with T.Kernel(1, threads=64):
+            lane = T.get_thread_binding(0)
+            shared = T.alloc_shared((4,), T.int32)
+            if lane < 4:
+                shared[lane] = 0
+            T.sync_threads()
+            bucket = indices[lane]
+            positions[lane] = T.atomic_add(shared[bucket], 1, return_prev=True)
+            T.sync_threads()
+            if lane < 4:
+                counts[lane] = shared[lane]
+
+    kernel = tilelang.compile(histogram, target="xpu")
+    indices = torch.arange(64, dtype=torch.int32, device="xpu") % 4
+    counts = torch.empty(4, dtype=torch.int32, device="xpu")
+    positions = torch.empty(64, dtype=torch.int32, device="xpu")
+    kernel(indices, counts, positions)
+    assert counts.cpu().tolist() == [16] * 4
+    for bucket in range(4):
+        assert sorted(positions.cpu()[bucket::4].tolist()) == list(range(16))
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("num_stages", [0, 2, 3])
+def test_xpu_persistent_num_stages(num_stages):
+    """T.Persistent with num_stages (as the Ascend examples use it): 10 tiles
+    over 4 work-groups, each tile copied through shared memory and scaled."""
+    tiles, rows, cols, groups = 10, 16, 64, 4
+
+    @T.prim_func
+    def scale(x: T.Tensor((tiles * rows, cols), T.float32), y: T.Tensor((tiles * rows, cols), T.float32)):
+        with T.Kernel(groups, threads=128) as bid:
+            xs = T.alloc_shared((rows, cols), T.float32)
+            for (t,) in T.Persistent([tiles], groups, bid, num_stages=num_stages):
+                T.copy(x[t * rows, 0], xs)
+                for i, j in T.Parallel(rows, cols):
+                    y[t * rows + i, j] = xs[i, j] * 3 + t
+
+    kernel = tilelang.compile(scale, target="xpu")
+    # Integers: x * 3 + t is exact with or without a fused multiply-add.
+    x = torch.randint(-1000, 1000, (tiles * rows, cols), device="xpu").float()
+    y = torch.full_like(x, -1)
+    kernel(x, y)
+    expected = x * 3 + torch.arange(tiles, device="xpu").repeat_interleave(rows)[:, None]
+    torch.testing.assert_close(y, expected, atol=0, rtol=0)
 
 
 @tilelang.testing.requires_xpu

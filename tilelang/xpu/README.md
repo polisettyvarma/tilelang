@@ -153,7 +153,11 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
   instruction, twice int8's rate: A·Bᵀ with 128x128x128 tiles runs at 235,
   321 and 365 TOPS at 2048^3, 4096^3 and 8192^3 on a B60 (peak 393).
   Other layouts (int4 B, Aᵀ) read their operand element by element, at
-  about 45-60 TOPS; int4 register operands use FMA. tfloat32
+  about 45-60 TOPS; int4 register operands use FMA.
+  A GEMM whose dtypes DPAS takes but which cannot use it (a shared-memory
+  accumulator, an accumulator of another type, M/N/K not multiples of the
+  DPAS tile, a sub-group size of 32, ...) runs on FMA and logs a warning
+  saying why, once per GEMM shape and reason. tfloat32
   operands are fp32 tensors: DPAS keeps their top 19 bits, truncating, as
   CUDA's tf32 MMA does with unrounded inputs (about 4x the FMA speed of
   fp32, 45 of 49 TFLOPS peak on BMG). fp8 (`float8_e4m3fn`, `float8_e5m2`)

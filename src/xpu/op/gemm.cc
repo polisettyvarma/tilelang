@@ -20,6 +20,11 @@
 
 #include <cmath>
 #include <limits>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <tuple>
+#include <unordered_set>
 #include <utility>
 
 namespace tvm {
@@ -56,43 +61,66 @@ int DpasReplicas(int tiles, int warps) {
   return warps % tiles == 0 ? warps / tiles : 0;
 }
 
-bool CanUseDpas(const GemmNode &op, int block_size, Target target) {
+std::string DpasRejection(const GemmNode &op, int block_size, Target target) {
   // fp16/bf16 accumulate in fp32, or in the input type, with K = 16 per
   // instruction; int8 in int32 with K = 32; int4 in int32 with K = 64;
   // tfloat32 in fp32 with K = 8 (tl::dpas_m8n16k16 / tl::dpas_m8n16k32 /
   // tl::dpas_m8n16k64 / tl::dpas_m8n16k8); fp8 in fp32 with K = 32. Plain
   // float32 operands keep FMA: tf32 drops 13 mantissa bits.
   const DataType in = op.a_->dtype;
-  if (in != op.b_->dtype || op.kPack_ != 1) {
-    return false;
-  }
   // fp8 (e4m3 or e5m2) is staged like int8 and each tile converted to fp16
   // (tl::fp8_a_to_half / tl::fp8_b_to_half): two tl::dpas_m8n16k16 per 32 K,
   // with fp32 accumulation.
-  const bool fp8 =
-      in.is_float8_e4m3fn() || in.is_float8_e4m3() || in.is_float8_e5m2();
+  auto is_fp8 = [](DataType t) {
+    return t.is_float8_e4m3fn() || t.is_float8_e4m3() || t.is_float8_e5m2();
+  };
+  auto has_dpas_form = [&](DataType t) {
+    return t == DataType::Float(16) || t == DataType::BFloat(16) ||
+           t == DataType::Int(8) || t == DataType::Int(4) || t.is_tfloat32() ||
+           is_fp8(t);
+  };
+  if (!has_dpas_form(in) && !has_dpas_form(op.b_->dtype)) {
+    return kNoDpasForm;
+  }
+  std::ostringstream why;
+  if (in != op.b_->dtype) {
+    why << "A and B have different dtypes (" << in << ", " << op.b_->dtype
+        << ")";
+    return why.str();
+  }
+  if (op.kPack_ != 1) {
+    return "k_pack is not 1";
+  }
+  const bool fp8 = is_fp8(in);
+  const DataType c = op.c_->dtype;
   int k_dim = 0;
-  if (fp8 && op.c_->dtype == DataType::Float(32)) {
+  if (fp8 && c == DataType::Float(32)) {
     k_dim = kDpasKInt8;
     // Register fp8 operands would need their own fragment layout.
     if (IsFragmentBuffer(op.a_) || IsFragmentBuffer(op.b_)) {
-      return false;
+      return "fp8 operands are in registers (fragments)";
     }
   } else if ((in == DataType::Float(16) || in == DataType::BFloat(16)) &&
-             (op.c_->dtype == DataType::Float(32) || op.c_->dtype == in)) {
+             (c == DataType::Float(32) || c == in)) {
     k_dim = kDpasK;
-  } else if (in == DataType::Int(8) && op.c_->dtype == DataType::Int(32)) {
+  } else if (in == DataType::Int(8) && c == DataType::Int(32)) {
     k_dim = kDpasKInt8;
-  } else if (in == DataType::Int(4) && op.c_->dtype == DataType::Int(32)) {
+  } else if (in == DataType::Int(4) && c == DataType::Int(32)) {
     k_dim = kDpasKInt4;
     // Registers hold one int4 value per byte, not the packed DPAS operand.
     if (IsFragmentBuffer(op.a_) || IsFragmentBuffer(op.b_)) {
-      return false;
+      return "int4 operands are in registers (fragments)";
     }
-  } else if (in.is_tfloat32() && op.c_->dtype == DataType::Float(32)) {
+  } else if (in.is_tfloat32() && c == DataType::Float(32)) {
     k_dim = kDpasKTf32;
   } else {
-    return false;
+    why << in << " inputs need a "
+        << (in == DataType::Float(16) || in == DataType::BFloat(16)
+                ? "float32 or same-type"
+            : in.is_int() ? "int32"
+                          : "float32")
+        << " accumulator, got " << c;
+    return why.str();
   }
   // Operands come from global memory (T.gemm on tensor regions; 2D block
   // loads where possible), shared memory or, untransposed, registers.
@@ -100,16 +128,34 @@ bool CanUseDpas(const GemmNode &op, int block_size, Target target) {
     return IsGlobalBuffer(buf) || IsSharedBuffer(buf) ||
            (IsFragmentBuffer(buf) && !transposed);
   };
-  if (!operand_ok(op.a_, op.transA_) || !operand_ok(op.b_, op.transB_) ||
-      !IsFragmentBuffer(op.c_)) {
-    return false;
+  for (const auto &[name, buf, transposed] :
+       {std::tuple<const char *, Buffer, bool>{"A", op.a_, op.transA_},
+        std::tuple<const char *, Buffer, bool>{"B", op.b_, op.transB_}}) {
+    if (!operand_ok(buf, transposed)) {
+      why << name << " is a transposed register operand or in " << buf.scope()
+          << " memory";
+      return why.str();
+    }
+  }
+  if (!IsFragmentBuffer(op.c_)) {
+    why << "C is in " << op.c_.scope()
+        << " memory, not a fragment (T.alloc_fragment)";
+    return why.str();
   }
   if (op.m_ % kDpasM != 0 || op.n_ % kDpasN != 0 || op.k_ % k_dim != 0) {
-    return false;
+    why << "M x N x K = " << op.m_ << " x " << op.n_ << " x " << op.k_
+        << " is not a multiple of " << kDpasM << " x " << kDpasN << " x "
+        << k_dim;
+    return why.str();
   }
   const int sub_group = TargetXPUGetSubGroupSize(target);
-  if (sub_group != 16 || block_size % sub_group != 0) {
-    return false;
+  if (sub_group != 16) {
+    why << "the sub-group size is " << sub_group << ", not 16";
+    return why.str();
+  }
+  if (block_size % sub_group != 0) {
+    why << block_size << " threads are not whole sub-groups of 16";
+    return why.str();
   }
   // The sub-groups must split the tile (ComputeDpasWarpPartition): each
   // takes whole DPAS tiles, or, with more sub-groups than tiles, repeats one.
@@ -117,10 +163,17 @@ bool CanUseDpas(const GemmNode &op, int block_size, Target target) {
   for (int m = 1; m <= num_sub_groups; ++m) {
     if (num_sub_groups % m == 0 && DpasReplicas(op.m_ / kDpasM, m) > 0 &&
         DpasReplicas(op.n_ / kDpasN, num_sub_groups / m) > 0) {
-      return true;
+      return "";
     }
   }
-  return false;
+  why << num_sub_groups << " sub-groups cannot split the " << op.m_ << " x "
+      << op.n_ << " tile into whole " << kDpasM << " x " << kDpasN
+      << " DPAS tiles";
+  return why.str();
+}
+
+bool CanUseDpas(const GemmNode &op, int block_size, Target target) {
+  return DpasRejection(op, block_size, target).empty();
 }
 
 /*!
@@ -206,7 +259,26 @@ std::pair<int, int> ComputeDpasWarpPartition(const GemmWarpPolicyNode &policy,
 
 struct Gemm {
   static String SelectInst(const GemmNode &op, int block_size, Target target) {
-    return String(CanUseDpas(op, block_size, target) ? kXPUDPAS : kXPUFMA);
+    const std::string why = DpasRejection(op, block_size, target);
+    if (why.empty()) {
+      return String(kXPUDPAS);
+    }
+    if (why != kNoDpasForm) {
+      // Inputs that DPAS takes, but this GEMM cannot: say why, once per
+      // GEMM shape and reason (selection runs in several passes).
+      static std::mutex mutex;
+      static std::unordered_set<std::string> warned;
+      std::lock_guard<std::mutex> lock(mutex);
+      std::ostringstream msg;
+      msg << "T.gemm " << op.m_ << "x" << op.n_ << "x" << op.k_ << " ("
+          << op.a_->dtype << " x " << op.b_->dtype << " -> " << op.c_->dtype
+          << ") runs on scalar FMA instead of DPAS, much slower, because "
+          << why << ".";
+      if (warned.insert(msg.str()).second) {
+        LOG(WARNING) << msg.str();
+      }
+    }
+    return String(kXPUFMA);
   }
 
   static std::pair<int, int>
