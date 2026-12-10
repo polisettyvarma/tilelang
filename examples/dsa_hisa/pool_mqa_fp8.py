@@ -14,6 +14,7 @@ zero-init the buffer or apply a separate mask kernel.
 import tilelang
 from tilelang import language as T
 from tilelang.profiler import do_bench
+from tilelang.utils.device import get_current_device
 import torch
 
 from tilelang_utils import prepare_ks_ke_from_cu_seqlens
@@ -186,19 +187,19 @@ def test_pool_mqa_fp8(
 
     # Per-token packed ks/ke (causal within each sequence), then translate
     # to pool-block coords.
-    cu_seqlens = torch.arange(num_seqs + 1, device="cuda", dtype=torch.long) * per_seq
+    cu_seqlens = torch.arange(num_seqs + 1, device=get_current_device(), dtype=torch.long) * per_seq
     ks_long, ke_long = prepare_ks_ke_from_cu_seqlens(cu_seqlens)
     cu_ks_token = ks_long.to(torch.int32).contiguous()
     cu_ke_token = ke_long.to(torch.int32).contiguous()
     cu_blocked_ks = (cu_ks_token // k_block_size).contiguous()
     cu_blocked_ke = ((cu_ke_token + k_block_size - 1) // k_block_size).contiguous()
 
-    q_bf16 = torch.randn(M, H, D, device="cuda", dtype=torch.bfloat16)
+    q_bf16 = torch.randn(M, H, D, device=get_current_device(), dtype=torch.bfloat16)
     q = q_bf16.to(torch.float8_e4m3fn)
-    blocked_k_bf16 = torch.randn(N_blocked, D, device="cuda", dtype=torch.bfloat16)
+    blocked_k_bf16 = torch.randn(N_blocked, D, device=get_current_device(), dtype=torch.bfloat16)
     blocked_k = blocked_k_bf16.to(torch.float8_e4m3fn)
-    blocked_k_scale = (0.1 + 0.01 * torch.rand(N_blocked, device="cuda", dtype=torch.float32)).contiguous()
-    weights = torch.randn(M, H, device="cuda", dtype=torch.float32)
+    blocked_k_scale = (0.1 + 0.01 * torch.rand(N_blocked, device=get_current_device(), dtype=torch.float32)).contiguous()
+    weights = torch.randn(M, H, device=get_current_device(), dtype=torch.float32)
 
     # Correctness — kernel + post-mask.
     got = pool_mqa_attn_return_logits_fp8_interface(

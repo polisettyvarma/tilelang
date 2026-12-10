@@ -22,6 +22,7 @@ from examples.kpool import example_glm53_kpool_compress as compress
 from examples.kpool import example_glm53_kpool_decode_tail as decode
 from tilelang.language.fp8 import determine_torch_fp8_type
 from tilelang.profiler import do_bench
+from tilelang.utils.device import get_current_device
 
 
 def load_baseline(root: Path):
@@ -68,22 +69,22 @@ def make_cache(num_slots):
     shape = (max(1, (num_slots + 63) // 64), 64)
     dtype = determine_torch_fp8_type()
     return (
-        torch.full((*shape, 128), 1.0, dtype=dtype, device="cuda"),
-        torch.full(shape, -7.0, dtype=torch.float32, device="cuda"),
+        torch.full((*shape, 128), 1.0, dtype=dtype, device=get_current_device()),
+        torch.full(shape, -7.0, dtype=torch.float32, device=get_current_device()),
     )
 
 
 def prepare_compress(modules, batch, round_scale, *, basis=False):
     torch.manual_seed(0)
-    key = torch.randn(batch, 4, 128, device="cuda", dtype=torch.bfloat16)
+    key = torch.randn(batch, 4, 128, device=get_current_device(), dtype=torch.bfloat16)
     score = torch.randn_like(key)
-    ape = torch.randn(4, 128, device="cuda")
+    ape = torch.randn(4, 128, device=get_current_device())
     if basis:
-        key.copy_(torch.eye(128, device="cuda", dtype=torch.bfloat16)[:, None, :])
+        key.copy_(torch.eye(128, device=get_current_device(), dtype=torch.bfloat16)[:, None, :])
         score.zero_()
         ape.zero_()
-    loc = torch.randperm(batch, device="cuda", dtype=torch.int64)
-    mask = torch.arange(batch, device="cuda") % 7 != 6
+    loc = torch.randperm(batch, device=get_current_device(), dtype=torch.int64)
+    mask = torch.arange(batch, device=get_current_device()) % 7 != 6
     loc[~mask] = -123
     arms = {}
     expected = make_cache(batch + 1)
@@ -99,7 +100,7 @@ def prepare_compress(modules, batch, round_scale, *, basis=False):
         )
         wrapper()
         check_cache(cache, expected)
-        untouched = torch.ones(cache[1].numel(), device="cuda", dtype=torch.bool)
+        untouched = torch.ones(cache[1].numel(), device=get_current_device(), dtype=torch.bool)
         untouched[loc[mask]] = False
         check_cache(
             (cache[0].view(-1, 128)[untouched], cache[1].view(-1)[untouched]),
@@ -112,24 +113,24 @@ def prepare_compress(modules, batch, round_scale, *, basis=False):
 
 def prepare_decode(modules, batch, next_n, round_scale, *, reference=False):
     torch.manual_seed(1)
-    key = torch.randn(batch, next_n, 128, device="cuda", dtype=torch.bfloat16)
+    key = torch.randn(batch, next_n, 128, device=get_current_device(), dtype=torch.bfloat16)
     score = torch.randn_like(key)
-    ape = torch.randn(4, 128, device="cuda")
+    ape = torch.randn(4, 128, device=get_current_device())
     # Complete pools make repeated benchmark launches idempotent. For plain
     # decode, only offset 3 changes and the other three tail slots stay fixed.
     start = 3 if next_n == 1 else 0
-    positions = torch.arange(start, start + next_n, device="cuda", dtype=torch.int32).expand(batch, -1).contiguous()
-    blocks = torch.randperm(batch, device="cuda", dtype=torch.int32)
+    positions = torch.arange(start, start + next_n, device=get_current_device(), dtype=torch.int32).expand(batch, -1).contiguous()
+    blocks = torch.randperm(batch, device=get_current_device(), dtype=torch.int32)
     slots = blocks[:, None] * 4 + positions % 4
     loc = torch.full_like(positions, -1)
     closes = positions % 4 == 3
-    loc[closes] = torch.randperm(int(closes.sum().item()), device="cuda", dtype=torch.int32)
+    loc[closes] = torch.randperm(int(closes.sum().item()), device=get_current_device(), dtype=torch.int32)
     # Retain a padded row in correctness scenarios; benchmark all requests.
     if reference and batch > 1:
         positions[-1] = -1
         slots[-1] = -1
         loc[-1] = -1
-    initial_tail = torch.randn(max(1, batch), 2, 4, 128, device="cuda", dtype=torch.bfloat16)
+    initial_tail = torch.randn(max(1, batch), 2, 4, 128, device=get_current_device(), dtype=torch.bfloat16)
     expected_tail = initial_tail.clone()
     expected = make_cache(batch * next_n + 1)
     if reference:
@@ -148,7 +149,7 @@ def prepare_decode(modules, batch, next_n, round_scale, *, reference=False):
             if not torch.equal(tail, expected_tail):
                 raise RuntimeError("decode tail differs from sequential reference")
             check_cache(cache, expected)
-            untouched = torch.ones(cache[1].numel(), device="cuda", dtype=torch.bool)
+            untouched = torch.ones(cache[1].numel(), device=get_current_device(), dtype=torch.bool)
             untouched[loc[loc >= 0]] = False
             check_cache(
                 (cache[0].view(-1, 128)[untouched], cache[1].view(-1)[untouched]),
@@ -217,18 +218,19 @@ def compare_arms(arms):
 
 def measure(arms, case, rounds, rep):
     compare_arms(arms)
+    device = get_current_device()
     names = list(arms)
     for index in range(rounds):
         for name in names[:: 1 if index % 2 == 0 else -1]:
             launch, wrapper, _ = arms[name]
-            kernel_ms = do_bench(launch, backend="cudagraph", rep=rep, return_mode="median")
-            wrapper_ms = do_bench(wrapper, backend="wall", device="cuda", warmup=5, rep=rep, return_mode="median")
-            torch.cuda.synchronize()
-            allocated_before = torch.cuda.memory_allocated()
-            torch.cuda.reset_peak_memory_stats()
+            kernel_ms = do_bench(launch, backend="xpugraph" if device.type == "xpu" else "cudagraph", rep=rep, return_mode="median")
+            wrapper_ms = do_bench(wrapper, backend="wall", device=get_current_device(), warmup=5, rep=rep, return_mode="median")
+            torch.accelerator.synchronize()
+            allocated_before = torch.accelerator.memory_allocated()
+            torch.accelerator.reset_peak_memory_stats()
             wrapper()
-            torch.cuda.synchronize()
-            peak_temporary_bytes = torch.cuda.max_memory_allocated() - allocated_before
+            torch.accelerator.synchronize()
+            peak_temporary_bytes = torch.accelerator.max_memory_allocated() - allocated_before
             print(
                 json.dumps(
                     {
@@ -261,7 +263,13 @@ def main():
     modules["candidate"] = (compress, decode)
     print(
         json.dumps(
-            {"device": torch.cuda.get_device_name(), "torch": torch.__version__, "cuda": torch.version.cuda, "hip": torch.version.hip}
+            {
+                "device": getattr(torch, get_current_device().type).get_device_name(),
+                "torch": torch.__version__,
+                "cuda": torch.version.cuda,
+                "hip": torch.version.hip,
+                "xpu": getattr(torch.version, "xpu", None),
+            }
         )
     )
     for round_scale in (False, True):

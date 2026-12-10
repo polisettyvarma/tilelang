@@ -1,6 +1,7 @@
 import tilelang
 from tilelang import language as T
 from tilelang.profiler import do_bench
+from tilelang.utils.device import get_current_device
 import torch
 
 from tilelang_utils import prepare_ks_ke_from_cu_seqlens
@@ -74,12 +75,12 @@ def test_clean_and_maintain_logits(M: int = 4096, N: int = 4096, num_seqs: int =
     assert (M // num_seqs) <= N, "N must accommodate the longest sequence"
 
     per_seq = M // num_seqs
-    cu_seqlens = torch.arange(num_seqs + 1, device="cuda", dtype=torch.long) * per_seq
+    cu_seqlens = torch.arange(num_seqs + 1, device=get_current_device(), dtype=torch.long) * per_seq
     ks_long, ke_long = prepare_ks_ke_from_cu_seqlens(cu_seqlens)
     cu_ks = ks_long.to(torch.int32).contiguous()
     cu_ke = ke_long.to(torch.int32).clamp(max=N).contiguous()
 
-    logits_init = torch.randn(M, N, device="cuda", dtype=torch.float32)
+    logits_init = torch.randn(M, N, device=get_current_device(), dtype=torch.float32)
 
     # Run kernel in place on a copy.
     got = logits_init.clone()
@@ -98,7 +99,7 @@ def test_clean_and_maintain_logits(M: int = 4096, N: int = 4096, num_seqs: int =
 
     # Speed.
     def fn():
-        logits = torch.randn(M, N, device="cuda", dtype=torch.float32)  # fresh copy each iter
+        logits = torch.randn(M, N, device=get_current_device(), dtype=torch.float32)  # fresh copy each iter
         clean_and_maintain_logits_interface(logits, cu_ks, cu_ke)
         return logits
 
