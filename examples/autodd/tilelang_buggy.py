@@ -16,6 +16,7 @@ causing a GEMM dimension mismatch error.
 
 import tilelang
 import tilelang.language as T
+from tilelang.utils.device import get_current_device
 import torch
 
 
@@ -95,13 +96,13 @@ def create_reference_output(a, b, activation="relu"):
 
 def benchmark_pytorch(M, N, K, num_iters=10, warmup=5):
     """PyTorch benchmark - not used"""
-    a = torch.randn(M, K, device="cuda", dtype=torch.float16)
-    b = torch.randn(K, N, device="cuda", dtype=torch.float16)
+    a = torch.randn(M, K, device=get_current_device(), dtype=torch.float16)
+    b = torch.randn(K, N, device=get_current_device(), dtype=torch.float16)
 
     # Warmup
     for _ in range(warmup):
         _ = a @ b
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
 
     # Benchmark
     import time
@@ -109,7 +110,7 @@ def benchmark_pytorch(M, N, K, num_iters=10, warmup=5):
     start = time.time()
     for _ in range(num_iters):
         _ = a @ b
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     end = time.time()
 
     return (end - start) / num_iters * 1000  # ms
@@ -181,8 +182,8 @@ def run_kernel(config):
     print(f"Shared memory: {shared_mem} bytes")
 
     # Create test data
-    a = torch.randn(M, K, device="cuda", dtype=torch.float16)
-    b = torch.randn(K, N, device="cuda", dtype=torch.float16)
+    a = torch.randn(M, K, device=get_current_device(), dtype=torch.float16)
+    b = torch.randn(K, N, device=get_current_device(), dtype=torch.float16)
 
     # Compile and run kernel - will trigger the BUG here
     c = buggy_matmul(a, b, block_M, block_N, block_K)

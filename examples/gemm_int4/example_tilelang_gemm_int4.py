@@ -4,7 +4,7 @@ This file intentionally models the desired TileLang frontend API:
 - A/B are declared as T.int4 tensors
 - the matmul is expressed with T.gemm(...)
 
-The example compiles the kernel, prints the generated CUDA source, and
+The example compiles the kernel, prints the generated kernel source, and
 checks correctness against a PyTorch reference.
 """
 
@@ -12,6 +12,7 @@ import torch
 
 import tilelang
 import tilelang.language as T
+from tilelang.utils.device import get_current_device
 
 
 def matmul_nt_int4(M, N, K, block_M, block_N, block_K, threads=128):
@@ -76,8 +77,9 @@ def check_int4_gemm_correctness(
     block_K=64,
     threads=128,
 ):
-    if not torch.cuda.is_available():
-        raise RuntimeError("CUDA is required to run the int4 GEMM example.")
+    device = get_current_device()
+    if device is None:
+        raise RuntimeError("A GPU is required to run the int4 GEMM example.")
 
     _, kernel = compile_int4_gemm(
         M=M,
@@ -89,13 +91,13 @@ def check_int4_gemm_correctness(
         threads=threads,
     )
 
-    A_logical = torch.randint(-8, 8, (M, K), device="cuda", dtype=torch.int8)
-    B_logical = torch.randint(-8, 8, (N, K), device="cuda", dtype=torch.int8)
+    A_logical = torch.randint(-8, 8, (M, K), device=device, dtype=torch.int8)
+    B_logical = torch.randint(-8, 8, (N, K), device=device, dtype=torch.int8)
 
     A_packed = pack_int4(A_logical)
     B_packed = pack_int4(B_logical)
     C = kernel(A_packed, B_packed)
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
 
     ref_c = torch.matmul(A_logical.cpu().to(torch.int32), B_logical.cpu().to(torch.int32).T)
     torch.testing.assert_close(C.cpu(), ref_c, rtol=0, atol=0)
