@@ -3,9 +3,10 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_runtime_unknown_sign_vector_negative_index_load():
     @T.prim_func
     def main(A: T.Tensor((1024,), T.float32), B: T.Tensor((4, 4), T.float32)):
@@ -13,9 +14,9 @@ def test_runtime_unknown_sign_vector_negative_index_load():
             for t in T.serial(4):
                 B[t, T.Ramp(0, 1, 4)] = A[T.Ramp(t - 2, 1, 4)]
 
-    kernel = tilelang.compile(main, out_idx=[1], target="cuda")
+    kernel = tilelang.compile(main, out_idx=[1], target="auto")
 
-    a = torch.arange(1024, device="cuda", dtype=torch.float32)
+    a = torch.arange(1024, device=get_current_device(), dtype=torch.float32)
     b = kernel(a)
     expected = torch.tensor(
         [
@@ -24,14 +25,14 @@ def test_runtime_unknown_sign_vector_negative_index_load():
             [0.0, 1.0, 2.0, 3.0],
             [1.0, 2.0, 3.0, 4.0],
         ],
-        device="cuda",
+        device=get_current_device(),
         dtype=torch.float32,
     )
 
     torch.testing.assert_close(b, expected)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_runtime_unknown_sign_vector_negative_index_store():
     @T.prim_func
     def main(B: T.Tensor((4, 4), T.float32), A: T.Tensor((1024,), T.float32)):
@@ -41,12 +42,12 @@ def test_runtime_unknown_sign_vector_negative_index_store():
             for t in T.serial(4):
                 A[T.Ramp(t - 2, 1, 4)] = B[t, T.Ramp(0, 1, 4)]
 
-    kernel = tilelang.compile(main, out_idx=[1], target="cuda")
+    kernel = tilelang.compile(main, out_idx=[1], target="auto")
 
-    b = torch.arange(16, device="cuda", dtype=torch.float32).reshape(4, 4)
+    b = torch.arange(16, device=get_current_device(), dtype=torch.float32).reshape(4, 4)
     a = kernel(b)
 
-    expected = torch.full((1024,), -1, device="cuda", dtype=torch.float32)
+    expected = torch.full((1024,), -1, device=get_current_device(), dtype=torch.float32)
     expected[0] = b[2, 0]
     expected[1] = b[3, 0]
     expected[2] = b[3, 1]

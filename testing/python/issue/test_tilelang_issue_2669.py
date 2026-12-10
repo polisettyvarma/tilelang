@@ -31,7 +31,7 @@ def test_vectorized_nonzero_min():
     torch.testing.assert_close(b, expected, rtol=0, atol=0)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_nonzero_min_crosses_broadcast_and_condition_boundary():
     @T.prim_func
     def main(A: T.Tensor((2,), T.int32), B: T.Tensor((4,), T.int32)):
@@ -42,14 +42,14 @@ def test_nonzero_min_crosses_broadcast_and_condition_boundary():
                 else:
                     B[i - 2] = A[i // 4] - 1
 
-    kernel = tilelang.compile(main, target="cuda")
+    kernel = tilelang.compile(main, target="auto")
     a = torch.tensor([10, 20], device=get_current_device(), dtype=torch.int32)
     b = torch.full((4,), -1, device=get_current_device(), dtype=torch.int32)
     kernel(a, b)
     torch.testing.assert_close(b, torch.tensor([11, 11, 19, 19], device=get_current_device(), dtype=torch.int32), rtol=0, atol=0)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_nested_vectorized_inner_min_runtime():
     @T.prim_func
     def main(A: T.Tensor((16,), T.int32), B: T.Tensor((16,), T.int32)):
@@ -58,7 +58,7 @@ def test_nested_vectorized_inner_min_runtime():
                 for i in T.serial(2, 6):
                     B[j * 8 + i] = A[j * 8 + i] + 1
 
-    kernel = tilelang.compile(main, target="cuda")
+    kernel = tilelang.compile(main, target="auto")
     a = torch.arange(16, device=get_current_device(), dtype=torch.int32)
     b = torch.full_like(a, -1)
     kernel(a, b)

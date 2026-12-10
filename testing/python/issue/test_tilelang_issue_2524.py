@@ -10,6 +10,7 @@ import pytest
 import torch
 
 import tilelang
+from tilelang.utils.device import get_current_device
 import tilelang.language as T
 from tilelang.testing import requires_cuda
 
@@ -65,16 +66,16 @@ def _torch_ref(A: torch.Tensor, op: str):
 def test_issue_2524_reduce_sum_batch_gt_1():
     """reduce_sum with batch=2 — reducing_threads(64) < blockDim(128)."""
     torch.manual_seed(0)
-    A = torch.randint(0, 8, (16, 8, 16)).float().cuda()
+    A = torch.randint(0, 8, (16, 8, 16)).float().to(get_current_device())
     ref = _torch_ref(A, "sum").cpu()
 
     kernel = tilelang.compile(
         _make_reduce_kernel(batch=2, op="sum"),
-        target="cuda",
+        target="auto",
     )
-    C = torch.empty((16, 16), dtype=torch.float32, device="cuda")
+    C = torch.empty((16, 16), dtype=torch.float32, device=get_current_device())
     kernel(A, C)
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
 
     diff = (C.cpu() - ref).abs()
     ndiff = int((diff > 1e-4).sum())
@@ -85,16 +86,16 @@ def test_issue_2524_reduce_sum_batch_gt_1():
 def test_issue_2524_reduce_sum_batch_eq_1():
     """reduce_sum with batch=1 — sanity check (should always pass)."""
     torch.manual_seed(0)
-    A = torch.randint(0, 8, (16, 8, 16)).float().cuda()
+    A = torch.randint(0, 8, (16, 8, 16)).float().to(get_current_device())
     ref = _torch_ref(A, "sum").cpu()
 
     kernel = tilelang.compile(
         _make_reduce_kernel(batch=1, op="sum"),
-        target="cuda",
+        target="auto",
     )
-    C = torch.empty((16, 16), dtype=torch.float32, device="cuda")
+    C = torch.empty((16, 16), dtype=torch.float32, device=get_current_device())
     kernel(A, C)
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
 
     diff = (C.cpu() - ref).abs()
     ndiff = int((diff > 1e-4).sum())
@@ -105,16 +106,16 @@ def test_issue_2524_reduce_sum_batch_eq_1():
 def test_issue_2524_reduce_max_batch_gt_1():
     """reduce_max with batch=2 — reducing_threads(64) < blockDim(128)."""
     torch.manual_seed(0)
-    A = torch.randint(0, 8, (16, 8, 16)).float().cuda()
+    A = torch.randint(0, 8, (16, 8, 16)).float().to(get_current_device())
     ref = _torch_ref(A, "max").cpu()
 
     kernel = tilelang.compile(
         _make_reduce_kernel(batch=2, op="max"),
-        target="cuda",
+        target="auto",
     )
-    C = torch.empty((16, 16), dtype=torch.float32, device="cuda")
+    C = torch.empty((16, 16), dtype=torch.float32, device=get_current_device())
     kernel(A, C)
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
 
     diff = (C.cpu() - ref).abs()
     ndiff = int((diff > 1e-4).sum())
@@ -125,16 +126,16 @@ def test_issue_2524_reduce_max_batch_gt_1():
 def test_issue_2524_reduce_min_batch_gt_1():
     """reduce_min with batch=2 — reducing_threads(64) < blockDim(128)."""
     torch.manual_seed(0)
-    A = torch.randint(0, 8, (16, 8, 16)).float().cuda()
+    A = torch.randint(0, 8, (16, 8, 16)).float().to(get_current_device())
     ref = _torch_ref(A, "min").cpu()
 
     kernel = tilelang.compile(
         _make_reduce_kernel(batch=2, op="min"),
-        target="cuda",
+        target="auto",
     )
-    C = torch.empty((16, 16), dtype=torch.float32, device="cuda")
+    C = torch.empty((16, 16), dtype=torch.float32, device=get_current_device())
     kernel(A, C)
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
 
     diff = (C.cpu() - ref).abs()
     ndiff = int((diff > 1e-4).sum())

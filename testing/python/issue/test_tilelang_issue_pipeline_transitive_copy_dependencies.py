@@ -1,6 +1,7 @@
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+from tilelang.utils.device import IS_CUDA, get_current_device
 import torch
 import pytest
 
@@ -21,14 +22,14 @@ def _producer_bind_kernel(
                 B[k * 32 + i] = A_shared[i]
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_pipeline_planning_tracks_transitive_copy_index_producer():
-    target = tilelang.tvm.target.Target({"kind": "cuda", "arch": "sm_80"})
+    target = tilelang.tvm.target.Target({"kind": "cuda", "arch": "sm_80"} if IS_CUDA else "xpu")
     with target:
         tilelang.lower(_producer_bind_kernel, target=target)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("steps", [2, 5])
 def test_pipeline_cross_thread_copy_index_producer_runtime(steps):
     length = steps * 32
@@ -48,14 +49,14 @@ def test_pipeline_cross_thread_copy_index_producer_runtime(steps):
                 data[tx] = A[offset + tx]
                 B[k * 32 + tx] = data[tx]
 
-    kernel = tilelang.compile(main, target="cuda")
-    a = torch.arange(length, dtype=torch.float32, device="cuda")
+    kernel = tilelang.compile(main, target="auto")
+    a = torch.arange(length, dtype=torch.float32, device=get_current_device())
     b = torch.full_like(a, -1)
     kernel(a, b)
     torch.testing.assert_close(b, a, atol=0, rtol=0)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_scheduled_bind_with_replayed_input_runtime():
     @T.prim_func
     def main(A: T.Tensor((128,), T.float32), Ids: T.Tensor((4,), T.float32), B: T.Tensor((128,), T.float32)):
@@ -76,9 +77,9 @@ def test_scheduled_bind_with_replayed_input_runtime():
                 B[k * 32 + tx] = value
 
     mod = tilelang.transform.InjectSoftwarePipeline()(tilelang.tvm.IRModule.from_expr(main))
-    kernel = tilelang.compile(mod["main"], target="cuda")
-    a = torch.arange(128, dtype=torch.float32, device="cuda")
-    ids = torch.arange(4, dtype=torch.float32, device="cuda") * 100
+    kernel = tilelang.compile(mod["main"], target="auto")
+    a = torch.arange(128, dtype=torch.float32, device=get_current_device())
+    ids = torch.arange(4, dtype=torch.float32, device=get_current_device()) * 100
     b = torch.full_like(a, -1)
     kernel(a, ids, b)
     torch.testing.assert_close(b.view(4, 32), a.view(4, 32) + ids[:, None], atol=0, rtol=0)
@@ -108,7 +109,7 @@ def test_transitive_tma_copy_falls_back_to_sequential(num_stages):
     torch.testing.assert_close(b, a.repeat(2), atol=0, rtol=0)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("steps", [2, 5])
 def test_dependent_copy_waits_for_async_index_runtime(steps):
     length = steps * 32
@@ -124,9 +125,9 @@ def test_dependent_copy_waits_for_async_index_runtime(steps):
                 for i in T.Parallel(32):
                     B[k * 32 + i] = shared[i]
 
-    kernel = tilelang.compile(main, target="cuda", pass_configs={"tl.disable_warp_specialized": True})
-    ids = torch.arange(steps - 1, -1, -1, dtype=torch.int32, device="cuda") * 32
-    a = torch.arange(length, dtype=torch.float32, device="cuda")
+    kernel = tilelang.compile(main, target="auto", pass_configs={"tl.disable_warp_specialized": True})
+    ids = torch.arange(steps - 1, -1, -1, dtype=torch.int32, device=get_current_device()) * 32
+    a = torch.arange(length, dtype=torch.float32, device=get_current_device())
     b = torch.full_like(a, -1)
     kernel(ids, a, b)
     torch.testing.assert_close(b.view(steps, 32), a.view(steps, 32).flip(0), atol=0, rtol=0)

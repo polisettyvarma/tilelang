@@ -5,6 +5,7 @@ import torch
 
 import tilelang
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 import tilelang.language as T
 from examples.dequantize_gemm.quantize.quantization import _tir_u32_to_int_to_float
 
@@ -18,7 +19,7 @@ def _pack_signed_values(values: list[int], nbit: int) -> torch.Tensor:
         for pos, value in enumerate(values[word_start : word_start + lanes_per_word]):
             packed |= (value & mask) << (pos * nbit)
         words.append(packed)
-    return torch.tensor(words, dtype=torch.uint32, device="cuda")
+    return torch.tensor(words, dtype=torch.uint32, device=get_current_device())
 
 
 @pytest.mark.parametrize(
@@ -29,7 +30,7 @@ def _pack_signed_values(values: list[int], nbit: int) -> torch.Tensor:
         (8, [-128, -17, -1, 0, 1, 42, 127]),
     ],
 )
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_u32_to_int_to_float_sign_extends_subword_values(nbit, values):
     """Signed sub-word decode should preserve negative values from uint32 storage."""
 
@@ -43,9 +44,9 @@ def test_u32_to_int_to_float_sign_extends_subword_values(nbit, values):
             for i in T.serial(num_values):
                 decoded_values[i] = _tir_u32_to_int_to_float(nbit, packed_values[i // lanes_per_word], i % lanes_per_word, "float32")
 
-    kernel = tilelang.compile(main, target="cuda")
+    kernel = tilelang.compile(main, target="auto")
     packed = _pack_signed_values(values, nbit)
-    out = torch.empty(num_values, dtype=torch.float32, device="cuda")
+    out = torch.empty(num_values, dtype=torch.float32, device=get_current_device())
     kernel(packed, out)
     torch.testing.assert_close(out.cpu(), torch.tensor(values, dtype=torch.float32), rtol=0, atol=0)
 

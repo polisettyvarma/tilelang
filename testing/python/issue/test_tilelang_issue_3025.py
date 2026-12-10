@@ -3,6 +3,7 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 from tilelang.utils.language import retrieve_stride
 
 
@@ -39,27 +40,27 @@ def test_retrieve_stride_preserves_scalar_rank():
     assert retrieve_stride(scalar) == []
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_strided_stg32_uses_declared_stride():
-    kernel = tilelang.compile(_make_store_kernel(), target="cuda")
-    physical = torch.zeros(M * PITCH, dtype=torch.int32, device="cuda")
+    kernel = tilelang.compile(_make_store_kernel(), target="auto")
+    physical = torch.zeros(M * PITCH, dtype=torch.int32, device=get_current_device())
     view = physical.as_strided((M, N), (PITCH, 1))
 
     kernel(view)
 
-    expected = torch.arange(1, M + 1, dtype=torch.int32, device="cuda")
+    expected = torch.arange(1, M + 1, dtype=torch.int32, device=get_current_device())
     torch.testing.assert_close(view[:, 0], expected, rtol=0, atol=0)
     source = kernel.get_kernel_source()
     assert "dst[(row * 8)]" in source
     assert "dst[(row * 3)]" not in source
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_strided_ldg32_uses_declared_stride():
-    physical = torch.arange(M * PITCH, dtype=torch.int32, device="cuda")
+    physical = torch.arange(M * PITCH, dtype=torch.int32, device=get_current_device())
     view = physical.as_strided((M, N), (PITCH, 1))
-    out = torch.empty(M, dtype=torch.int32, device="cuda")
-    kernel = tilelang.compile(_make_load_kernel(), target="cuda")
+    out = torch.empty(M, dtype=torch.int32, device=get_current_device())
+    kernel = tilelang.compile(_make_load_kernel(), target="auto")
 
     kernel(view, out)
 

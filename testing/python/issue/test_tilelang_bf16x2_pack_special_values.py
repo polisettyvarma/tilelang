@@ -2,6 +2,7 @@ import torch
 
 import tilelang
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 import tilelang.language as T
 from examples.dequantize_gemm.quantize.quantization import (
     _tir_f32x2_to_bf16x2_to_u32,
@@ -9,7 +10,7 @@ from examples.dequantize_gemm.quantize.quantization import (
 )
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_f32x2_to_bf16x2_preserves_nan_and_inf():
     """RNE bf16 packing must not round inf/NaN bit patterns."""
 
@@ -23,13 +24,13 @@ def test_f32x2_to_bf16x2_preserves_nan_and_inf():
             out[bx * 2] = decoded[0]
             out[bx * 2 + 1] = decoded[1]
 
-    kernel = tilelang.compile(main, target="cuda")
+    kernel = tilelang.compile(main, target="auto")
     bits = torch.tensor(
         [0x7FFF8C22, 0x7FFFFFFF, 0x7F800000, 0xFF800000],
         dtype=torch.uint32,
-        device="cuda",
+        device=get_current_device(),
     )
-    out = torch.empty(4, dtype=torch.float32, device="cuda")
+    out = torch.empty(4, dtype=torch.float32, device=get_current_device())
     kernel(bits, out)
 
     assert torch.isnan(out[:2]).all(), out.cpu().tolist()
