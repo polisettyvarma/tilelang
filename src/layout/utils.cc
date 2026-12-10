@@ -545,7 +545,14 @@ bool ProveFragmentContains(Fragment small_frag, Fragment large_frag,
   // Simplify the difference between the threads.
   auto diff = analyzer.Simplify(thread - check_thread);
   // If the difference is zero, the threads match and the access is valid.
-  return analyzer.CanProve(diff == 0);
+  if (!analyzer.CanProve(diff == 0)) {
+    return false;
+  }
+  // The inverse is an affine map, so it round-trips threads outside the large
+  // fragment too: a fragment held by threads [64, 128) maps thread 0 to
+  // replicate -64. The access is valid only if that replicate exists.
+  return analyzer.CanProve(inv_large_frag_rep >= 0 &&
+                           inv_large_frag_rep < large_frag->ReplicateExtent());
 }
 
 } // namespace tl

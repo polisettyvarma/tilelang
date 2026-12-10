@@ -527,11 +527,19 @@ LayoutMap ParallelOpNode::InferLayout(const LayoutInferArgs &layout_args,
     Fragment candidate_from_plan;
     bool selected_plan_candidate = false;
 
-    if (read_source_buffer.defined() && allow_layout_propgate) {
+    candidate_from_plan = ComputePlanCandidate(layout_args);
+    // A loop reading only constant indices of fragments (out[0] =
+    // frag[0]) is planned freely, unless the plan places iterations on
+    // threads that do not hold the fragment, such as a reduction result held
+    // by a thread range not starting at 0. Then the loop follows the
+    // fragment.
+    if (read_source_buffer.defined() &&
+        (allow_layout_propgate || (candidate_from_plan.defined() &&
+                                   !ValidateCandidateAgainstFragments(
+                                       candidate_from_plan, layout_args)))) {
       candidate_from_buffer =
           ComputeLoopLayoutFromBuffer(read_source_buffer, layout_args);
     }
-    candidate_from_plan = ComputePlanCandidate(layout_args);
 
     // Choose the best candidate:
     if (candidate_from_buffer.defined() && candidate_from_plan.defined()) {

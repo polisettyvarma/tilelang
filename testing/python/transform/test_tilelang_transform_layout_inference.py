@@ -297,6 +297,73 @@ def test_column_broadcast_fragment_values(block_n):
     assert torch.equal(out, expected)
 
 
+def _offset_reduce_store(base, threads=128, rows=1):
+    """out[i] = sum of x[i, :], reduced by the threads [base + 64 i, base + 64 i
+    + 64) that hold row i, then stored from a constant-index read of the
+    result fragment."""
+
+    @T.prim_func
+    def main(x: T.Tensor((rows, 512), T.float32), out: T.Tensor((rows,), T.float32)):
+        with T.Kernel(1, threads=threads):
+            x_frag = T.alloc_fragment((rows, 512), T.float32)
+            sum_frag = T.alloc_fragment((rows,), T.float32)
+            T.annotate_layout(
+                {
+                    x_frag: T.Fragment(x_frag.shape, forward_fn=lambda i, j: (base + i * 64 + j // 8, j % 8)),
+                    sum_frag: T.Fragment(sum_frag.shape, forward_fn=lambda i, rep: (base + i * 64 + rep, 0), replicate=64),
+                }
+            )
+            for i, j in T.Parallel(rows, 512):
+                x_frag[i, j] = x[i, j]
+            T.reduce_sum(x_frag, sum_frag, dim=1)
+            for i in T.Parallel(rows):
+                out[i] = sum_frag[i]
+
+    return main
+
+
+_OFFSET_REDUCE_CONFIGS = {
+    "tl.disable_data_race_check": True,
+    "tl.disable_thread_storage_sync": True,
+}
+
+
+def test_constant_index_fragment_read_stays_on_owning_threads():
+    """A store of a reduction result held by threads [64, 128) must be guarded
+    on one of those threads. The free plan replicates the loop over the whole
+    block and its guard picked thread 0, which does not hold the value, because
+    the fragment containment check accepted replicate indices outside the
+    fragment (thread 0 -> replicate -64)."""
+    predicates = []
+
+    @tvm.ir.instrument.pass_instrument
+    class Capture:
+        def run_after_pass(self, mod, info):
+            if info.name != "tl.LayoutInference":
+                return
+
+            def visit(node):
+                body = getattr(node, "body", None)
+                if isinstance(node, tvm.tirx.For) and isinstance(body, tvm.tirx.BufferStore) and body.buffer.name == "out":
+                    predicates.append(str(node.annotations.get("parallel_loop_predicate")))
+
+            for func in mod.functions.values():
+                tvm.tirx.stmt_functor.post_order_visit(func.body, visit)
+
+    with tvm.target.Target(auto_target), tvm.transform.PassContext(config=_OFFSET_REDUCE_CONFIGS, instruments=[Capture()]):
+        tl.lower(_offset_reduce_store(64), target=auto_target, enable_device_compile=False)
+    assert len(predicates) == 1
+    assert re.fullmatch(r"\w+ == 64", predicates[0]), predicates
+
+
+@tilelang.testing.requires_cuda_compute_version_or_xpu(8, 0)
+@pytest.mark.parametrize("base, threads, rows", [(0, 128, 1), (32, 128, 1), (64, 128, 1), (128, 256, 1), (0, 128, 2), (64, 256, 2)])
+def test_constant_index_fragment_read_values(base, threads, rows):
+    kernel = tl.compile(_offset_reduce_store(base, threads, rows), out_idx=[1], pass_configs=_OFFSET_REDUCE_CONFIGS)
+    x = torch.randn(rows, 512, device=get_current_device())
+    torch.testing.assert_close(kernel(x), x.sum(dim=1), rtol=1e-5, atol=1e-4)
+
+
 def test_spill_pricing_no_false_positive_on_strided_fragment_layouts():
     """Distilled from hai-llm's kl_div_with_mask large-d kernel (a 1.23-1.29x
     production regression): a pipelined scan staging fp32/int8 chunks through
