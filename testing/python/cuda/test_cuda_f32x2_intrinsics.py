@@ -17,6 +17,7 @@ import tilelang
 from tilelang import tvm as tvm
 import tilelang.language as T
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 import pytest
 import torch
 
@@ -489,31 +490,31 @@ def test_codegen_auto_vec_half_types(op_key, dtype_name):
 # ===================================================================
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("dtype_name", _DTYPES)
 @pytest.mark.parametrize("op_name,op_func", _BINARY_OPS, ids=[n for n, _ in _BINARY_OPS])
 def test_correctness_binary(op_name, op_func, dtype_name):
     """Binary ops produce correct results for all dtypes."""
     dtype_tl, dtype_torch = _DTYPE_MAP[dtype_name]
     func = _make_binary_kernel(op_func, dtype_tl)
-    kernel = tilelang.compile(func, out_idx=[2], target="cuda")
-    a = torch.randn(M * 2, device="cuda", dtype=dtype_torch)
-    b = torch.randn(M * 2, device="cuda", dtype=dtype_torch)
+    kernel = tilelang.compile(func, out_idx=[2], target="auto")
+    a = torch.randn(M * 2, device=get_current_device(), dtype=dtype_torch)
+    b = torch.randn(M * 2, device=get_current_device(), dtype=dtype_torch)
     c = kernel(a, b)
     ref = _TORCH_REFS[op_name](a, b)
     torch.testing.assert_close(c, ref)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("dtype_name", _DTYPES)
 def test_correctness_fma2(dtype_name):
     """fma2 produces correct results for all dtypes."""
     dtype_tl, dtype_torch = _DTYPE_MAP[dtype_name]
     func = _make_ternary_kernel(T.fma2, dtype_tl)
-    kernel = tilelang.compile(func, out_idx=[3], target="cuda")
-    a = torch.randn(M * 2, device="cuda", dtype=dtype_torch)
-    b = torch.randn(M * 2, device="cuda", dtype=dtype_torch)
-    c = torch.randn(M * 2, device="cuda", dtype=dtype_torch)
+    kernel = tilelang.compile(func, out_idx=[3], target="auto")
+    a = torch.randn(M * 2, device=get_current_device(), dtype=dtype_torch)
+    b = torch.randn(M * 2, device=get_current_device(), dtype=dtype_torch)
+    c = torch.randn(M * 2, device=get_current_device(), dtype=dtype_torch)
     d = kernel(a, b, c)
     ref = _TORCH_REFS["fma2"](a, b, c)
     # Hardware FMA fuses multiply-add into a single rounding step, so it can
@@ -591,14 +592,14 @@ def test_correctness_auto_vec_batched_reduce_f32_workspace():
     torch.testing.assert_close(result, torch.sum(a, dim=1), atol=1e-4, rtol=1e-4)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("dtype_name", _DTYPES)
 def test_correctness_abs2(dtype_name):
     """abs2 produces correct results for all dtypes."""
     dtype_tl, dtype_torch = _DTYPE_MAP[dtype_name]
     func = _make_unary_kernel(T.abs2, dtype_tl)
-    kernel = tilelang.compile(func, out_idx=[1], target="cuda")
-    a = torch.randn(M * 2, device="cuda", dtype=dtype_torch)
+    kernel = tilelang.compile(func, out_idx=[1], target="auto")
+    a = torch.randn(M * 2, device=get_current_device(), dtype=dtype_torch)
     c = kernel(a)
     ref = _TORCH_REFS["abs2"](a)
     torch.testing.assert_close(c, ref)

@@ -4,6 +4,7 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 from tilelang.utils.device import IS_CUDA, IS_XPU
 from tilelang.autotuner import AutoTuner, set_autotune_inputs
 from tilelang.autotuner.tuner import _BenchmarkWorkerState
@@ -17,12 +18,12 @@ def _benchmark_input_configs(kernel, supply, ref_prog):
     # Control trial order and require every trial to pass validation and timing.
     # Repeat each signature to also check that compatible inputs are reused.
     for variant in (0, 0, 1, 1):
-        compiled = tilelang.compile(kernel(variant), out_idx=[2], target="cuda", execution_backend="tvm_ffi")
+        compiled = tilelang.compile(kernel(variant), out_idx=[2], target="auto", execution_backend="tvm_ffi")
         latency, _ = tuner._benchmark_target(compiled, warmup=1, rep=1, early_stop_factor=2.0, benchmark_state=state)
         assert latency > 0
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("cache_inputs", [True, False])
 @pytest.mark.parametrize("symbolic", [False, True])
 def test_autotune_reuses_compatible_inputs(cache_inputs, symbolic):
@@ -30,7 +31,9 @@ def test_autotune_reuses_compatible_inputs(cache_inputs, symbolic):
 
     def supply(params):
         inputs = [
-            torch.ones(tuple(256 if isinstance(dim, T.Var) else int(dim) for dim in p.shape), dtype=p.torch_dtype(), device="cuda")
+            torch.ones(
+                tuple(256 if isinstance(dim, T.Var) else int(dim) for dim in p.shape), dtype=p.torch_dtype(), device=get_current_device()
+            )
             for p in params
         ]
         supplied.append(inputs)
@@ -49,7 +52,7 @@ def test_autotune_reuses_compatible_inputs(cache_inputs, symbolic):
 
     result = (
         AutoTuner(kernel, configs=[{"threads": 64}, {"threads": 128}])
-        .set_compile_args(out_idx=[1], target="cuda")
+        .set_compile_args(out_idx=[1], target="auto")
         .set_profile_args(supply_prog=supply, ref_prog=lambda x: x + 1, cache_input_tensors=cache_inputs)
         .run(warmup=1, rep=1)
     )
@@ -59,13 +62,13 @@ def test_autotune_reuses_compatible_inputs(cache_inputs, symbolic):
     torch.testing.assert_close(result.kernel(x), x + 1)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("change", ["rank", "extent", "dtype"])
 def test_autotune_refreshes_incompatible_inputs(change):
     supplied = []
 
     def supply(params):
-        inputs = [torch.ones(tuple(p.shape), dtype=p.torch_dtype(), device="cuda") for p in params]
+        inputs = [torch.ones(tuple(p.shape), dtype=p.torch_dtype(), device=get_current_device()) for p in params]
         supplied.append(inputs)
         return inputs
 
@@ -83,17 +86,17 @@ def test_autotune_refreshes_incompatible_inputs(change):
 
     result = (
         AutoTuner(kernel, configs=[{"variant": 0}, {"variant": 1}])
-        .set_compile_args(out_idx=[1], target="cuda")
+        .set_compile_args(out_idx=[1], target="auto")
         .set_profile_args(supply_prog=supply, ref_prog=lambda x: x, cache_input_tensors=True)
         .run(warmup=1, rep=1)
     )
     assert len(supplied) == 3
     param = result.kernel.params[0]
-    x = torch.ones(tuple(param.shape), dtype=param.torch_dtype(), device="cuda")
+    x = torch.ones(tuple(param.shape), dtype=param.torch_dtype(), device=get_current_device())
     torch.testing.assert_close(result.kernel(x), x)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("same_name", [False, True])
 def test_autotune_refreshes_conflicting_symbolic_inputs(same_name):
     supplied = []
@@ -104,7 +107,7 @@ def test_autotune_refreshes_conflicting_symbolic_inputs(same_name):
         for p in params:
             dim = p.shape[0]
             size = bindings.setdefault(dim, 256 if not bindings else 128)
-            inputs.append(torch.ones((size,), dtype=p.torch_dtype(), device="cuda"))
+            inputs.append(torch.ones((size,), dtype=p.torch_dtype(), device=get_current_device()))
         supplied.append(inputs)
         return inputs
 
@@ -127,14 +130,14 @@ def test_autotune_refreshes_conflicting_symbolic_inputs(same_name):
     assert [tuple(x.shape) for x in supplied[-1]] == [(256,), (256,)]
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("scalar_dtypes", [(T.float32, T.int32), (T.int32, T.float32), (T.int32, T.int64)])
 def test_autotune_refreshes_changed_scalar_dtype(scalar_dtypes):
     supplied = []
 
     def supply(params):
         inputs = [
-            torch.ones((256,), dtype=params[0].torch_dtype(), device="cuda"),
+            torch.ones((256,), dtype=params[0].torch_dtype(), device=get_current_device()),
             1.25 if params[1].torch_dtype().is_floating_point else 1,
         ]
         supplied.append(inputs)
@@ -165,7 +168,7 @@ def _add_one(threads):
     return main
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("change_supplier", [False, True])
 def test_autotune_refreshes_inputs_between_runs(change_supplier):
     supplied = []
@@ -173,7 +176,7 @@ def test_autotune_refreshes_inputs_between_runs(change_supplier):
 
     def make_supply(value):
         def supply(params):
-            inputs = [torch.full(tuple(p.shape), value, dtype=p.torch_dtype(), device="cuda") for p in params]
+            inputs = [torch.full(tuple(p.shape), value, dtype=p.torch_dtype(), device=get_current_device()) for p in params]
             supplied.append(inputs)
             return inputs
 
@@ -185,7 +188,7 @@ def test_autotune_refreshes_inputs_between_runs(change_supplier):
 
     tuner = (
         AutoTuner(_add_one, configs=[{"threads": 64}, {"threads": 128}])
-        .set_compile_args(out_idx=[1], target="cuda")
+        .set_compile_args(out_idx=[1], target="auto")
         .set_profile_args(supply_prog=make_supply(1), ref_prog=reference, cache_input_tensors=True)
     )
     tuner.run(warmup=1, rep=1)
@@ -236,27 +239,27 @@ def test_autotune_refreshes_inputs_when_device_changes():
             torch.testing.assert_close(result.kernel(x), x + 1)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_set_autotune_inputs_supplier_isolates_cache_per_device(monkeypatch):
-    a = torch.randn(8, device="cuda")
+    a = torch.randn(8, device=get_current_device())
     with set_autotune_inputs(a):
         tuner = AutoTuner(lambda: None, configs=[{}]).set_profile_args()
     supply = tuner.profile_args.supply_prog
 
-    cuda_inputs = supply([])
-    assert cuda_inputs[0] is not a
-    assert cuda_inputs[0].device == torch.device("cuda", torch.cuda.current_device())
+    gpu_inputs = supply([])
+    assert gpu_inputs[0] is not a
+    assert gpu_inputs[0].device == a.device
 
     # Simulate a benchmark worker on another device: the same supplier must
     # serve a separate copy there instead of reusing the cached one.
     monkeypatch.setattr("tilelang.autotuner.tuner.get_current_device", lambda: "cpu")
     cpu_inputs = supply([])
     assert cpu_inputs[0].device.type == "cpu"
-    assert cpu_inputs[0] is not cuda_inputs[0]
+    assert cpu_inputs[0] is not gpu_inputs[0]
     # The same device reuses its cached copy, and the other entry is untouched.
     assert supply([])[0] is cpu_inputs[0]
     monkeypatch.undo()
-    assert supply([])[0] is cuda_inputs[0]
+    assert supply([])[0] is gpu_inputs[0]
 
 
 if __name__ == "__main__":

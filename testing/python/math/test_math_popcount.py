@@ -4,9 +4,10 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("dtype", [f"{sign}{bits}" for sign in ("int", "uint") for bits in (8, 16, 32, 64)])
 @pytest.mark.parametrize("elements_per_thread", [1, 4])
 def test_popcount(dtype, elements_per_thread):
@@ -23,8 +24,8 @@ def test_popcount(dtype, elements_per_thread):
     patterns = [0, 1, 7, mask, mask - 1, 1 << (bits - 1), mask >> 1, mask // 3]
     patterns *= n // len(patterns)
     values = [x - (1 << bits) if dtype.startswith("int") and x >= (1 << (bits - 1)) else x for x in patterns]
-    a = torch.tensor(values, dtype=getattr(torch, dtype), device="cuda")
-    kernel = tilelang.compile(main, out_idx=[1], target="cuda")
+    a = torch.tensor(values, dtype=getattr(torch, dtype), device=get_current_device())
+    kernel = tilelang.compile(main, out_idx=[1], target="auto")
     assert kernel(a).cpu().tolist() == [x.bit_count() for x in patterns]
 
 

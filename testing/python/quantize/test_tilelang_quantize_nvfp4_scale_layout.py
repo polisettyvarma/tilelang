@@ -898,7 +898,7 @@ def test_encode_ue4m3_scale_bytes_known_values():
     assert torch.isnan(decode_ue4m3_scale_bytes(torch.tensor([0x7F], dtype=torch.uint8))).all()
 
 
-@tilelang_testing.requires_cuda
+@tilelang_testing.requires_any(tilelang_testing.requires_cuda, tilelang_testing.requires_xpu)
 def test_decode_ue4m3_scale_byte_device_helper_matches_host_reference():
     """The device decoder must agree with the host reference for every code.
 
@@ -909,6 +909,7 @@ def test_decode_ue4m3_scale_byte_device_helper_matches_host_reference():
     """
     import tilelang
     import tilelang.language as T
+    from tilelang.utils.device import get_current_device
 
     @T.prim_func
     def decode_kernel(codes: T.Tensor((256,), "int32"), out: T.Tensor((256,), "float32")):
@@ -917,8 +918,8 @@ def test_decode_ue4m3_scale_byte_device_helper_matches_host_reference():
             out[tx] = nvfp4_utils._tl_decode_ue4m3_scale_byte(codes[tx])
 
     kernel = tilelang.compile(decode_kernel)
-    codes = torch.arange(256, dtype=torch.int32, device="cuda")
-    decoded = torch.empty(256, dtype=torch.float32, device="cuda")
+    codes = torch.arange(256, dtype=torch.int32, device=get_current_device())
+    decoded = torch.empty(256, dtype=torch.float32, device=get_current_device())
     kernel(codes, decoded)
     decoded = decoded.cpu()
 

@@ -106,7 +106,7 @@ def test_static_packed_int4_allocation_uses_packed_extent(dtype, storage_type):
     assert f"{storage_type} A_shared[64];" in source
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize("dtype", [T.int4, T.dtype("uint4")])
 def test_single_dynamic_packed_int4_allocation_uses_packed_size(dtype):
     @T.prim_func
@@ -115,7 +115,7 @@ def test_single_dynamic_packed_int4_allocation_uses_packed_size(dtype):
             A_shared = T.alloc_shared((127,), dtype)
             A_shared[126] = T.cast(1, dtype)
 
-    artifact = tilelang.lower(kernel, target="cuda")
+    artifact = tilelang.lower(kernel, target="auto")
 
     assert _get_dynamic_shared_memory_bytes(artifact) == 64
 

@@ -6,6 +6,7 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 from tilelang import tvm
 from tilelang.cuda.target import normalize_cutedsl_target
 from tilelang.engine.lower import lower
@@ -62,7 +63,7 @@ def _lower_cutedsl_source(program) -> str:
     return artifact.kernel_source
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_fma_fmul_build_registered_intrinsics():
     x = tvm.tirx.Var("x", "float32")
     y = tvm.tirx.Var("y", "float32")
@@ -132,12 +133,12 @@ def test_fma_fmul_vectorized_cutedsl_codegen():
     assert source.count("tl.ieee_fmaf(") >= WIDTH
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_fma_fmul_vectorized_cuda_result():
-    kernel = tilelang.compile(_make_vectorized_program(), out_idx=[3], target="cuda")
-    a = torch.randn((ROWS, WIDTH), device="cuda", dtype=torch.float32)
-    b = torch.randn((ROWS, WIDTH), device="cuda", dtype=torch.float32)
-    c = torch.randn((ROWS, WIDTH), device="cuda", dtype=torch.float32)
+    kernel = tilelang.compile(_make_vectorized_program(), out_idx=[3], target="auto")
+    a = torch.randn((ROWS, WIDTH), device=get_current_device(), dtype=torch.float32)
+    b = torch.randn((ROWS, WIDTH), device=get_current_device(), dtype=torch.float32)
+    c = torch.randn((ROWS, WIDTH), device=get_current_device(), dtype=torch.float32)
 
     expected = torch.addcmul(c * b, a, b)
     actual = kernel(a, b, c)

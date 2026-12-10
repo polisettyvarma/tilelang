@@ -3,6 +3,7 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 
 from tilelang import tvm
 from tvm import tirx
@@ -47,7 +48,7 @@ def test_vector_not_compiles(lanes):
     build(_make_vector_not_module(lanes), tvm.target.Target("cuda"))
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_boolean_bitwise_not_values():
     @T.prim_func
     def main(A: T.Tensor((2,), "bool"), B: T.Tensor((2,), "int32")):
@@ -55,8 +56,8 @@ def test_boolean_bitwise_not_values():
             for i in T.serial(2):
                 B[i] = T.Cast("int32", ~A[i])
 
-    kernel = tilelang.compile(main, out_idx=[1], target="cuda")
-    a = torch.tensor([False, True], device="cuda")
+    kernel = tilelang.compile(main, out_idx=[1], target="auto")
+    a = torch.tensor([False, True], device=get_current_device())
     torch.testing.assert_close(kernel(a), (~a).to(torch.int32))
 
 
@@ -66,7 +67,7 @@ def test_vector_boolean_bitwise_not_compiles():
     build(_make_vector_not_module(2, bitwise=True), tvm.target.Target("cuda"))
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_vector_integer_bitwise_not_values():
     @T.prim_func
     def main(A: T.Tensor((64,), "int32"), B: T.Tensor((64,), "int32")):
@@ -74,8 +75,8 @@ def test_vector_integer_bitwise_not_values():
             for i in T.Parallel(64):
                 B[i] = ~A[i]
 
-    kernel = tilelang.compile(main, out_idx=[1], target="cuda")
-    a = torch.arange(-32, 32, device="cuda", dtype=torch.int32)
+    kernel = tilelang.compile(main, out_idx=[1], target="auto")
+    a = torch.arange(-32, 32, device=get_current_device(), dtype=torch.int32)
     torch.testing.assert_close(kernel(a), ~a)
 
 

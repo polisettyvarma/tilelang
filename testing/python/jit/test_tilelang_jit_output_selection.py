@@ -4,6 +4,7 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 
 
 @T.prim_func
@@ -25,11 +26,17 @@ def sum_output(
         D[i] = A[i] + B[i] + C[i]
 
 
-@tilelang.testing.requires_cuda
-@pytest.mark.parametrize("execution_backend", ["cython", "nvrtc", "tvm_ffi"])
+@pytest.mark.parametrize(
+    "execution_backend",
+    [
+        pytest.param("cython", marks=tilelang.testing.requires_cuda.marks()),
+        pytest.param("nvrtc", marks=tilelang.testing.requires_cuda.marks()),
+        pytest.param("tvm_ffi", marks=tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu).marks()),
+    ],
+)
 def test_reused_output_indices(execution_backend):
     output_indices = [-1]
-    a = torch.arange(128, dtype=torch.float32, device="cuda")
+    a = torch.arange(128, dtype=torch.float32, device=get_current_device())
     b = torch.full_like(a, 1000)
     c = torch.full_like(a, 2000)
 

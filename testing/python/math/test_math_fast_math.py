@@ -2,6 +2,7 @@ import tilelang
 import tilelang.language as T
 import torch
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 import re
 import pytest
 
@@ -59,7 +60,7 @@ def run_single_arg_mathop_test(
     block_N=32,
     dtype=T.float32,
     cuda_mathop_name=None,
-    target="cuda",
+    target="auto",
 ):
     """
     Test single-argument mathops.
@@ -117,7 +118,7 @@ def run_two_arg_mathop_test(mathop_name, mathop_func, M=32, N=32, block_M=32, bl
     kernel_no_fastmath = tilelang.compile(
         main,
         out_idx=[2],
-        target="cuda",
+        target="auto",
         pass_configs={
             tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: False,
         },
@@ -127,7 +128,7 @@ def run_two_arg_mathop_test(mathop_name, mathop_func, M=32, N=32, block_M=32, bl
     kernel_fastmath = tilelang.compile(
         main,
         out_idx=[2],
-        target="cuda",
+        target="auto",
         pass_configs={
             tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True,
         },
@@ -145,8 +146,8 @@ def run_two_arg_mathop_test(mathop_name, mathop_func, M=32, N=32, block_M=32, bl
 
     # Test numerical correctness
     torch_dtype = dtype.as_torch()
-    a = torch.randn(M, N, device="cuda", dtype=torch_dtype)
-    b = torch.randn(M, N, device="cuda", dtype=torch_dtype)
+    a = torch.randn(M, N, device=get_current_device(), dtype=torch_dtype)
+    b = torch.randn(M, N, device=get_current_device(), dtype=torch_dtype)
 
     # Ensure positive values for functions that need them
     if mathop_name == "pow":
@@ -180,7 +181,7 @@ def run_abs_test():
     kernel = tilelang.compile(
         main,
         out_idx=[1],
-        target="cuda",
+        target="auto",
         pass_configs={
             tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: False,
         },
@@ -191,7 +192,7 @@ def run_abs_test():
     check_non_fastmath_usage(source, "fabs")
 
     # Test numerical correctness
-    a = torch.randn(M, N, device="cuda", dtype=torch.float32)
+    a = torch.randn(M, N, device=get_current_device(), dtype=torch.float32)
     b = kernel(a)
     expected = torch.abs(a)
 
@@ -199,7 +200,7 @@ def run_abs_test():
     print("✓ abs numerical test passed")
 
 
-def run_fastmath_mathop_test(mathop_name, mathop_func, M=32, N=32, block_M=32, block_N=32, dtype=T.float32, target="cuda"):
+def run_fastmath_mathop_test(mathop_name, mathop_func, M=32, N=32, block_M=32, block_N=32, dtype=T.float32, target="auto"):
     """
     Test fastmath mathops to ensure they generate fastmath code (with __ prefix).
     """
@@ -234,9 +235,9 @@ def run_fastmath_mathop_test(mathop_name, mathop_func, M=32, N=32, block_M=32, b
     # Test numerical correctness
     torch_dtype = dtype.as_torch()
     if cuda_mathop_name == "tan":
-        a = torch.linspace(-1.0, 1.0, M * N, device="cuda", dtype=torch_dtype).reshape(M, N)
+        a = torch.linspace(-1.0, 1.0, M * N, device=get_current_device(), dtype=torch_dtype).reshape(M, N)
     else:
-        a = torch.randn(M, N, device="cuda", dtype=torch_dtype)
+        a = torch.randn(M, N, device=get_current_device(), dtype=torch_dtype)
 
     # Ensure positive values for functions that need them
     if cuda_mathop_name in ["sqrt", "rsqrt", "log", "log2", "log10"]:
@@ -270,7 +271,7 @@ def run_fastmath_mathop_test(mathop_name, mathop_func, M=32, N=32, block_M=32, b
     print(f"✓ {mathop_name} numerical test passed")
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_fast_rcp_codegen_uses_approx_rcp():
     @T.prim_func
     def main(
@@ -281,11 +282,11 @@ def test_fast_rcp_codegen_uses_approx_rcp():
             tx = T.get_thread_binding()
             B[tx] = T.fast_rcp(A[tx])
 
-    kernel = tilelang.compile(main, out_idx=[1], target="cuda")
+    kernel = tilelang.compile(main, out_idx=[1], target="auto")
     source = kernel.get_kernel_source()
     assert "tl::fast_rcp" in source
 
-    a = torch.rand((32,), device="cuda", dtype=torch.float32) + 0.25
+    a = torch.rand((32,), device=get_current_device(), dtype=torch.float32) + 0.25
     b = kernel(a)
     torch.testing.assert_close(b, 1.0 / a, rtol=2e-3, atol=2e-3)
 
@@ -330,7 +331,7 @@ SINGLE_ARG_MATHOPS = [
 ]
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize(("name", "func"), SINGLE_ARG_MATHOPS, ids=[name for name, _ in SINGLE_ARG_MATHOPS])
 def test_mathops_generate_no_fastmath(name, func):
     """Test that our tl.* mathops generate fastmath CUDA code (__expf etc.)"""
@@ -363,14 +364,14 @@ def test_round_modes(rounding_mode, func, cuda_mathop_name):
     )
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 @pytest.mark.parametrize(("name", "func"), TWO_ARG_MATHOPS, ids=[name for name, _ in TWO_ARG_MATHOPS])
 def test_two_arg_mathops_fastmath(name, func):
     """Test all two-argument mathops"""
     run_two_arg_mathop_test(name, func, dtype=T.float32)
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_abs_maps_to_fabs():
     """Test that abs correctly maps to fabs"""
     run_abs_test()

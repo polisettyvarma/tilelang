@@ -47,11 +47,11 @@ def _get_device_kernel_script(detect_inplace: bool) -> str:
     if detect_inplace:
         pass_configs[tilelang.PassConfigKey.TL_STORAGE_REWRITE_DETECT_INPLACE] = True
     with tvm.transform.PassContext(config=pass_configs):
-        artifact = tilelang.lower(kernel.get_tir(), target="cuda")
+        artifact = tilelang.lower(kernel.get_tir(), target="auto")
     return artifact.kernel_source
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_storage_rewrite_detect_inplace_toggle():
     script_off = _get_device_kernel_script(detect_inplace=False)
     script_on = _get_device_kernel_script(detect_inplace=True)

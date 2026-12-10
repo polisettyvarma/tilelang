@@ -4,10 +4,17 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+from tilelang.utils.device import get_current_device
 
 
-@tilelang.testing.requires_cuda
-@pytest.mark.parametrize("execution_backend", ["cython", "nvrtc", "tvm_ffi"])
+@pytest.mark.parametrize(
+    "execution_backend",
+    [
+        pytest.param("cython", marks=tilelang.testing.requires_cuda.marks()),
+        pytest.param("nvrtc", marks=tilelang.testing.requires_cuda.marks()),
+        pytest.param("tvm_ffi", marks=tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu).marks()),
+    ],
+)
 def test_uint64_tensor(execution_backend):
     @T.prim_func
     def main(A: T.Tensor((128,), "uint64"), B: T.Tensor((128,), "uint64")):
@@ -16,8 +23,8 @@ def test_uint64_tensor(execution_backend):
             B[i] = A[i] + T.uint64(1)
 
     values = [0, 1, (1 << 63) - 1, 1 << 63, (1 << 64) - 1] * 25 + [2, 3, 4]
-    a = torch.tensor(values, dtype=torch.uint64, device="cuda")
-    kernel = tilelang.compile(main, out_idx=[1], target="cuda", execution_backend=execution_backend)
+    a = torch.tensor(values, dtype=torch.uint64, device=get_current_device())
+    kernel = tilelang.compile(main, out_idx=[1], target="auto", execution_backend=execution_backend)
     assert kernel(a).cpu().tolist() == [(x + 1) % (1 << 64) for x in values]
 
 
