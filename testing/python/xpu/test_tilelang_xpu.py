@@ -170,10 +170,11 @@ def test_xpu_source_codegen():
         (T.bfloat16, T.bfloat16, "tl::dpas_m8n16k16("),
         (T.int8, T.int32, "tl::dpas_m8n16k32("),
         (T.float32, T.float32, None),
+        (T.float64, T.float64, None),
     ],
 )
 def test_xpu_gemm_instruction_selection(dtype, accum, intrin):
-    # fp16/bf16/int8 go to the XMX engines; fp32 stays on FMA.
+    # fp16/bf16/int8 go to the XMX engines; fp32 and fp64 stay on FMA.
     src = _lower_source(_gemm(128, 128, 64, 64, 64, 32, dtype, accum=accum))
     assert ("tl::dpas_m8n16k" in src) == (intrin is not None)
     if intrin is not None:
@@ -588,6 +589,53 @@ def test_xpu_gemm(dtype, tdtype, trans_A, trans_B):
     b = torch.randn((N, K) if trans_B else (K, N), device="xpu", dtype=tdtype)
     ref = (a.t() if trans_A else a).float() @ (b.t() if trans_B else b).float()
     torch.testing.assert_close(kernel(a, b), ref, atol=1e-2, rtol=1e-2)
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("trans_A,trans_B", [(False, False), (True, False), (False, True), (True, True)])
+def test_xpu_fp64_gemm(trans_A, trans_B):
+    # DPAS has no fp64 form: the GEMM runs on the FMA path and accumulates in fp64.
+    M, N, K = 256, 256, 128
+    func = _gemm(M, N, K, 64, 64, 32, T.float64, trans_A=trans_A, trans_B=trans_B, accum=T.float64)
+    kernel = tilelang.compile(func, target="xpu", out_idx=[2])
+    a = torch.randn((K, M) if trans_A else (M, K), device="xpu", dtype=torch.float64)
+    b = torch.randn((N, K) if trans_B else (K, N), device="xpu", dtype=torch.float64)
+    ref = (a.t() if trans_A else a) @ (b.t() if trans_B else b)
+    torch.testing.assert_close(kernel(a, b), ref, atol=1e-12, rtol=1e-12)
+
+
+def _classify_kernel(n, dtype):
+    @T.prim_func
+    def main(A: T.Tensor((n,), dtype), Out: T.Tensor((3, n), T.int32)):
+        with T.Kernel(1, threads=n):
+            for i in T.Parallel(n):
+                Out[0, i] = T.Cast(T.int32, T.isfinite(A[i]))
+                Out[1, i] = T.Cast(T.int32, T.isinf(A[i]))
+                Out[2, i] = T.Cast(T.int32, T.isnan(A[i]))
+
+    return main
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("dtype", ["float16", "float32", "float64"])
+def test_xpu_isfinite_isinf_isnan(dtype):
+    """T.isfinite / T.isinf / T.isnan classify every kind of value, including
+    subnormals (which BMG's float32 arithmetic flushes to zero) and NaNs of
+    both signs. (TVM's builders reject bfloat16 on every target.)"""
+    tdtype = getattr(torch, dtype)
+    info = torch.finfo(tdtype)
+    values = [0.0, -0.0, 1.0, -2.5, info.max, -info.max, info.tiny, info.tiny / 4, -info.tiny / 4]
+    values += [float("inf"), -float("inf"), float("nan"), -float("nan")]
+    n = 32
+    a = torch.tensor(values + [1.0] * (n - len(values)), dtype=tdtype)
+    # Set the NaN sign by bits: a conversion may canonicalize it.
+    int_dtype = {2: torch.int16, 4: torch.int32, 8: torch.int64}[a.element_size()]
+    a.view(int_dtype)[len(values) - 1] |= torch.iinfo(int_dtype).min
+    assert a[7] != 0, "the subnormal test value must not round to zero"
+    kernel = tilelang.compile(_classify_kernel(n, dtype), target="xpu", out_idx=[1])
+    out = kernel(a.to("xpu")).cpu()
+    expected = torch.stack([torch.isfinite(a), torch.isinf(a), torch.isnan(a)]).to(torch.int32)
+    assert torch.equal(out, expected), (a.tolist(), out.tolist())
 
 
 @tilelang.testing.requires_xpu
