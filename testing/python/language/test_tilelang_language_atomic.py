@@ -796,8 +796,7 @@ def test_atomic_add_mixed_dtype_fp16():
     run_atomic_addx2_mixed_dtype(32, 64, 8, 16, T.float32, T.float16)
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_ge(7, 0)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(7, 0)
 def test_atomic_add_mixed_dtype_bf16():
     run_atomic_add_mixed_dtype(8, T.float32, T.bfloat16)
     run_atomic_addx2_mixed_dtype(32, 64, 8, 16, T.float32, T.bfloat16)
@@ -821,8 +820,7 @@ def test_atomic_add_vectorized_preserves_memory_order(memory_order, memory_order
     run_atomic_add_vectorized_memory_order(64, 32, memory_order, memory_order_id, dtype=T.float16)
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_ge(8, 0)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(8, 0)
 @pytest.mark.parametrize("memory_order, memory_order_id", _ORDERED_MEMORY_ORDERS)
 def test_atomic_add_vectorized_preserves_memory_order_bf16(memory_order, memory_order_id):
     # bf16 takes a different device path depending on the target: below sm_90
@@ -840,8 +838,7 @@ def test_atomic_addx4_sliced_dst_compile():
     run_atomic_addx4_sliced_dst_compile(32, 8)
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_ge(7, 0)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(7, 0)
 def test_atomic_addx4_16bit():
     for dtype in (T.float16, T.bfloat16):
         for offset in (0, 4):
@@ -852,8 +849,7 @@ def test_atomic_return_prev():
     run_atomic_return_prev(32, 32, 8, 8)
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_ge(7, 0)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(7, 0)
 @pytest.mark.parametrize("dtype", [T.float16, T.bfloat16])
 def test_atomic_return_prev_16bit(dtype):
     run_atomic_return_prev(32, 32, 8, 8, dtype=dtype)
@@ -1200,8 +1196,7 @@ def test_atomic_max_scalar_fp16():
     run_atomic_max_scalar_literal("float16")
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_ge(8, 0)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(8, 0)
 def test_atomic_max_scalar_bf16():
     run_atomic_max_scalar_literal("bfloat16")
 
@@ -1211,8 +1206,7 @@ def test_atomic_min_scalar_fp16():
     run_atomic_min_scalar_literal("float16")
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_ge(8, 0)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(8, 0)
 def test_atomic_min_scalar_bf16():
     run_atomic_min_scalar_literal("bfloat16")
 
@@ -1580,8 +1574,7 @@ def run_atomic_add_contended(N, threads, dtype):
     assert float(out[0]) == float(N), f"lost updates: got {float(out[0])}, expected {N}"
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_ge(7, 0)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(7, 0)
 def test_atomic_add_contended_bf16():
     # bf16 is the dtype whose pre-SM80 add is a CAS loop; float32 contention is
     # already covered by the multi-block test_atomic_add above.

@@ -1232,8 +1232,7 @@ def _make_nan_reduce_kernel(reduce_fn, M, N, dtype, threads, *, nan_propagate):
     return kernel
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_ge(8, 9)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(8, 9)
 def test_reduce_packed_fp8_to_float16_absmax_runtime():
     if not hasattr(torch, "float8_e4m3fn"):
         pytest.skip("torch.float8_e4m3fn is not available")
@@ -1275,8 +1274,7 @@ def _make_fp8_e4m3_reduce_kernel(reduce_fn, M, N):
     return kernel
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_ge(8, 9)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(8, 9)
 @pytest.mark.parametrize(("reduce_fn", "torch_op"), [(T.reduce_max, "max"), (T.reduce_min, "min")], ids=["max", "min"])
 def test_reduce_fp8_e4m3_dst_runtime(reduce_fn, torch_op):
     """reduce_max/reduce_min into a float8_e4m3 dst used to crash nvcc with
@@ -1354,8 +1352,7 @@ def _make_fp4_reduce_kernel(reduce_fn, M, N, dtype):
     return kernel
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_ge(10, 0)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(10, 0)
 @pytest.mark.parametrize(
     ("reduce_fn", "torch_op"), [(T.reduce_sum, "sum"), (T.reduce_max, "amax"), (T.reduce_min, "amin")], ids=["sum", "max", "min"]
 )
@@ -1415,8 +1412,7 @@ def _check_non_finite_const_matches_runtime_conversion(dtype):
     torch.testing.assert_close(output[:3], output[3:], atol=0, rtol=0, equal_nan=True)
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_ge(8, 9)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(8, 9)
 @pytest.mark.parametrize("dtype", [T.float8_e4m3, T.float8_e4m3fn])
 def test_fp8_non_finite_const_matches_runtime_conversion(dtype):
     _check_non_finite_const_matches_runtime_conversion(dtype)
