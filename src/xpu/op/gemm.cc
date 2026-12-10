@@ -3,8 +3,8 @@
  * \brief Intel XPU instruction selection for tl.gemm.
  *
  * "xpu.dpas" runs the GEMM on the XMX engines through 8x16x16 DPAS tiles
- * (tl::dpas_m8n16k16, tl::dpas_m8n16k32 for int8, tl::dpas_m8n16k64 for int4
- * and tl::dpas_m8n16k8 for tfloat32). It needs fp16/bf16 operands with an
+ * (tl::dpas_m8n16k16, tl::dpas_m8n16k32 for int8 / uint8, tl::dpas_m8n16k64 for
+ * int4 and tl::dpas_m8n16k8 for tfloat32). It needs fp16/bf16 operands with an
  * fp32 (or same-type) fragment accumulator, int8 or int4 with int32 or
  * tfloat32 with fp32, each operand in global memory, shared memory or
  * (untransposed) registers; int4 not in registers. fp8 and fp4 with fp32
@@ -65,7 +65,7 @@ int DpasReplicas(int tiles, int warps) {
 
 std::string DpasRejection(const GemmNode &op, int block_size, Target target) {
   // fp16/bf16 accumulate in fp32, or in the input type, with K = 16 per
-  // instruction; int8 in int32 with K = 32; int4 in int32 with K = 64;
+  // instruction; int8 or uint8 in int32 with K = 32; int4 in int32 with K = 64;
   // tfloat32 in fp32 with K = 8 (tl::dpas_m8n16k16 / tl::dpas_m8n16k32 /
   // tl::dpas_m8n16k64 / tl::dpas_m8n16k8); fp8 in fp32 with K = 32. Plain
   // float32 operands keep FMA: tf32 drops 13 mantissa bits.
@@ -80,8 +80,8 @@ std::string DpasRejection(const GemmNode &op, int block_size, Target target) {
   };
   auto has_dpas_form = [&](DataType t) {
     return t == DataType::Float(16) || t == DataType::BFloat(16) ||
-           t == DataType::Int(8) || t == DataType::Int(4) || t.is_tfloat32() ||
-           is_fp8(t);
+           t == DataType::Int(8) || t == DataType::UInt(8) ||
+           t == DataType::Int(4) || t.is_tfloat32() || is_fp8(t);
   };
   if (!has_dpas_form(in) && !has_dpas_form(op.b_->dtype)) {
     return kNoDpasForm;
@@ -107,7 +107,8 @@ std::string DpasRejection(const GemmNode &op, int block_size, Target target) {
   } else if ((in == DataType::Float(16) || in == DataType::BFloat(16)) &&
              (c == DataType::Float(32) || c == in)) {
     k_dim = kDpasK;
-  } else if (in == DataType::Int(8) && c == DataType::Int(32)) {
+  } else if ((in == DataType::Int(8) || in == DataType::UInt(8)) &&
+             c == DataType::Int(32)) {
     k_dim = kDpasKInt8;
   } else if (in == DataType::Int(4) && c == DataType::Int(32)) {
     k_dim = kDpasKInt4;
@@ -121,8 +122,8 @@ std::string DpasRejection(const GemmNode &op, int block_size, Target target) {
     why << in << " inputs need a "
         << (in == DataType::Float(16) || in == DataType::BFloat(16)
                 ? "float32 or same-type"
-            : in.is_int() ? "int32"
-                          : "float32")
+            : in.is_int() || in.is_uint() ? "int32"
+                                          : "float32")
         << " accumulator, got " << c;
     return why.str();
   }

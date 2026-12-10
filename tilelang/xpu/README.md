@@ -147,7 +147,7 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
   `{"kind": "xpu", "arch": "bmg", "thread_warp_size": 32}`: on BMG that makes
   `T.cumsum` about 2x and row reductions about 8% faster. At 32, `T.gemm`
   falls back to FMA, so keep GEMM and attention kernels at 16.
-- **GEMMs.** `T.gemm` uses DPAS for fp16, bf16, int8, int4 and
+- **GEMMs.** `T.gemm` uses DPAS for fp16, bf16, int8, uint8, int4 and
   `T.tfloat32` inputs. Other dtypes use FMA, including plain `T.float32`.
   int4 (`T.int4`, int32 accumulator) uses BMG's int4 DPAS, 64 K per
   instruction, twice int8's rate: A·Bᵀ with 128x128x128 tiles runs at 235,

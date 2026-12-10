@@ -383,7 +383,7 @@ lowerings, and portable kernels do not depend on them. Each row is classified:
 | tfloat32 | Supported (GEMM operands) | DPAS tf32 mode; stored as fp32 | `float`, `tl::dpas_m8n16k8` |
 | fp8 / fp4 types | Supported (storage, casts, fp8 and fp4 `T.gemm` with fp32 accumulation on fp16 DPAS; fp4 packed like int4) | software conversions on BMG (CRI has instructions) | `fp8_e4_t` / `fp8_e5_t` / `fp8_e8_t` / `fp4_e2_t` (`tl_templates/xpu/fp8.h`) |
 | stream / device pointer | **Required** | in-order SYCL queue; USM pointers | `sycl::queue*` from tvm-ffi; raw `T*` |
-| `mma.sync` / `wgmma` / `tcgen05` | **Equivalent** (instruction behind `T.gemm`) | **DPAS** (XMX) 8×16×16 fp16/bf16 → fp32, 8×16×32 int8, 8×16×64 int4, 8×16×8 tf32 | `__spirv_SubgroupMatrixMultiplyAccumulateINTEL` |
+| `mma.sync` / `wgmma` / `tcgen05` | **Equivalent** (instruction behind `T.gemm`) | **DPAS** (XMX) 8×16×16 fp16/bf16 → fp32, 8×16×32 int8 / uint8, 8×16×64 int4, 8×16×8 tf32 | `__spirv_SubgroupMatrixMultiplyAccumulateINTEL` |
 | `ldmatrix` / `stmatrix` | **Equivalent** | sub-group block reads / 2D block I/O | `__spirv_Subgroup2DBlockLoadINTEL` / `…StoreINTEL` |
 | `cp.async` + software pipeline | **Equivalent** (`T.Pipelined` must still run, possibly without overlap) | no async copy; 2D block **prefetch** | `TargetHasAsyncCopy=false`; `__spirv_Subgroup2DBlockPrefetchINTEL` |
 | TMA (bulk tensor copy) | **Equivalent** (as a copy mechanism) | 2D block load with hardware bounds and zero fill | same intrinsics |
@@ -879,7 +879,7 @@ sequenceDiagram
 | `reduce`, `finalize_reducer` | `src/backend/common/op/reduce.h` + `tl_templates/xpu/reduce.h` (`tl::AllReduce` over sub-group shuffles) | sub-group 16/32; float max/min ignore NaN (`sycl::fmax`/`fmin`, as CUDA's `fmaxf`/`__hmax`); `nan_propagate=True` uses `tl::max_nan`/`min_nan` (fp16/bf16 only, as on CUDA) |
 | `atomic_add`, `atomic_reduce` | `atomic_simt.h` + `sycl::atomic_ref` | float atomics native |
 | `cumsum`, `cummax` | `scan.h` + `tl_templates/xpu/scan.h` | `inclusive_scan_over_group` |
-| `gemm` | `src/xpu/op/gemm.cc` `SelectInst`: `xpu.dpas` when dtypes/shapes fit DPAS (fp16/bf16/int8/tf32, M%8, N%16, K%16/32/8), else `xpu.fma` | |
+| `gemm` | `src/xpu/op/gemm.cc` `SelectInst`: `xpu.dpas` when dtypes/shapes fit DPAS (fp16/bf16/int8/uint8/tf32, M%8, N%16, K%16/32/8), else `xpu.fma` | |
 | `gemm` body | Python: `GemmDPAS` + `DPASIntrinEmitter` (`tilelang/xpu/intrinsics/`) mirroring `MatrixCoreIntrinEmitter` | fragment layouts in `dpas_layout.py` |
 | `gemm` fallback | `GemmFMA` — `tilelang/cuda/op/gemm/gemm_fma.py` is target-neutral; promote it to `tilelang/tileop/gemm/` and register for `xpu` explicitly | correctness path for MVP |
 | `gemm_sp`, `im2col`, TMA/WGMMA/TCGEN05 | **explicitly unsupported** — fail in `SelectInst` with a clear message | |

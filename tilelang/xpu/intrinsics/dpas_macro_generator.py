@@ -5,7 +5,7 @@ B[Kx16] on one 16-lane sub-group:
 
 * ``tl::dpas_m8n16k16``: fp16/bf16 inputs, fp32 (or same-type) accumulation,
   K = 16;
-* ``tl::dpas_m8n16k32``: int8 inputs, int32 accumulation, K = 32;
+* ``tl::dpas_m8n16k32``: int8 inputs (uint8 with ``<false>``), int32 accumulation, K = 32;
 * ``tl::dpas_m8n16k64``: int4 inputs, int32 accumulation, K = 64;
 * ``tl::dpas_m8n16k8``: tfloat32 inputs (fp32 storage), fp32 accumulation,
   K = 8.
@@ -64,6 +64,8 @@ class DpasIntrinEmitter:
         "float16": (("float32", "float16"), 16, "tl::dpas_m8n16k16"),
         "bfloat16": (("float32", "bfloat16"), 16, "tl::dpas_m8n16k16"),
         "int8": (("int32",), 32, "tl::dpas_m8n16k32"),
+        # Unsigned operands: the same instruction without the signed flags.
+        "uint8": (("int32",), 32, "tl::dpas_m8n16k32<false>"),
         # Packed two per byte in global and shared memory, as for T.int4.
         "int4": (("int32",), 64, "tl::dpas_m8n16k64"),
         # T.tfloat32, a TVM custom type.
@@ -102,7 +104,7 @@ class DpasIntrinEmitter:
         a dimension, ``block_row_warps // tile_row_warps`` sub-groups compute
         each block, and C is a replicated fragment."""
         assert str(a_dtype) in self.SUPPORTED and str(a_dtype) == str(b_dtype), (
-            f"DPAS needs fp16/bf16/int8/int4/tfloat32/fp8 inputs, got {a_dtype}, {b_dtype}"
+            f"DPAS needs fp16/bf16/int8/uint8/int4/tfloat32/fp8 inputs, got {a_dtype}, {b_dtype}"
         )
         accums, k_dim, intrin = self.SUPPORTED[str(a_dtype)]
         assert str(accum_dtype) in accums, f"DPAS with {a_dtype} inputs accumulates in {' or '.join(accums)}, got {accum_dtype}"
@@ -153,7 +155,7 @@ class DpasIntrinEmitter:
         # fp8 is loaded and staged exactly like int8, int4 with twice the
         # values per word.
         self.int4 = str(a_dtype) == "int4"
-        self.packed = str(a_dtype) == "int8" or self.fp8 or self.int4 or self.fp4
+        self.packed = str(a_dtype) in ("int8", "uint8") or self.fp8 or self.int4 or self.fp4
         self.value_bits = 4 if self.int4 or self.fp4 else 8
         # fp4 A holds one byte (two K) per row and lane: 32 K per step.
         self.stage_a_dtype = ("uint8" if self.fp4 else "int16") if self.packed else str(a_dtype)
@@ -370,7 +372,7 @@ class DpasIntrinEmitter:
 
     @staticmethod
     def _pack_bytes(values, dtype: str, bits: int = 8) -> PrimExpr:
-        """Little-endian pack of `bits`-bit `values` (int8 or fp8 codes, or
+        """Little-endian pack of `bits`-bit `values` (int8 / uint8 or fp8 codes, or
         int4 with `bits` 4) into one `dtype` word."""
         word = None
         for t, v in enumerate(values):
@@ -378,7 +380,7 @@ class DpasIntrinEmitter:
                 # Not pure, so that loop vectorization keeps it scalar: a
                 # 32-lane uint32 code vector has no XPU type.
                 v = tirx.call_extern("uint32", "tl::small_float_code", v)
-            elif str(v.dtype) not in ("int8", "int4"):
+            elif str(v.dtype) not in ("int8", "uint8", "int4"):
                 v = tirx.reinterpret("uint8", v)
             part = tirx.Cast("uint32", v) & tirx.const((1 << bits) - 1, "uint32")
             if t:

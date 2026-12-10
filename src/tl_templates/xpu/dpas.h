@@ -108,7 +108,8 @@ TL_DEVICE void dpas_m8n16k16(TC *c, int c_offset, const T *a, int a_offset,
   dpas_m8n16k16(c + c_offset, a + a_offset, b + b_offset);
 }
 
-// int8: c[0..7] += A[8x32] * B[32x16] with int32 accumulation. For lane l:
+// int8 (uint8 with kSigned false): c[0..7] += A[8x32] * B[32x16] with int32
+// accumulation. For lane l:
 //   a[2m + t] = A[m][2l + t]   m = 0..7, t = 0..1  (16 x int8)
 //   b[k]      = B[k][l]        k = 0..31           (32 x int8)
 //   c[m]      = C[m][l]        m = 0..7            (8 x int32)
@@ -118,13 +119,15 @@ TL_DEVICE void dpas_m8n16k16(TC *c, int c_offset, const T *a, int a_offset,
 // A and B may also be passed packed, as eight int16 (two k per word) and
 // eight int32 (four k per word) values with the same bytes. Packed staging
 // arrays keep IGC from splitting every byte into its own register slice;
-// offsets are in elements of the pointer's own type.
-template <typename TA, typename TB>
+// offsets are in elements of the pointer's own type. kSigned selects the
+// operands' signedness, not the pointer types: packed words are int16/int32
+// either way.
+template <bool kSigned = true, typename TA, typename TB>
 TL_DEVICE void dpas_m8n16k32(int *c, int c_offset, const TA *a, int a_offset,
                              const TB *b, int b_offset) {
-  static_assert(std::is_integral_v<TA> && std::is_integral_v<TB> &&
-                    std::is_signed_v<TA> && std::is_signed_v<TB>,
-                "int8 DPAS takes signed int8 (or packed int16/int32) inputs");
+  static_assert(std::is_integral_v<TA> && std::is_integral_v<TB>,
+                "8-bit integer DPAS takes int8 / uint8 (or packed int16/int32) "
+                "inputs");
   short8 va;
   int8 vb;
   int8 vc;
@@ -133,7 +136,7 @@ TL_DEVICE void dpas_m8n16k32(int *c, int c_offset, const TA *a, int a_offset,
   __builtin_memcpy(&vc, c + c_offset, sizeof(vc));
   constexpr int32_t flags =
       detail::kDpasMatrixAInt8 | detail::kDpasMatrixBInt8 |
-      detail::kDpasMatrixASigned | detail::kDpasMatrixBSigned;
+      (kSigned ? detail::kDpasMatrixASigned | detail::kDpasMatrixBSigned : 0);
   vc = __spirv_SubgroupMatrixMultiplyAccumulateINTEL(32, va, vb, vc, flags);
   __builtin_memcpy(c + c_offset, &vc, sizeof(vc));
 }

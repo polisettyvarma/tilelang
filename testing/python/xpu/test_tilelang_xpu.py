@@ -670,14 +670,25 @@ def test_xpu_gemm_register_operands(dtype, tdtype, a_regs, b_regs):
 @pytest.mark.parametrize(
     "kw", [{}, {"trans_A": True}, {"trans_B": True}, {"trans_A": True, "trans_B": True}, {"a_regs": True}, {"b_regs": True}]
 )
-def test_xpu_gemm_int8(kw):
+@pytest.mark.parametrize("dtype", ["int8", "uint8"])
+def test_xpu_gemm_int8(kw, dtype):
+    """int8 and uint8 GEMMs with an int32 accumulator run on DPAS, exactly."""
     M, N, K = 256, 256, 256
-    kernel = tilelang.compile(_gemm(M, N, K, 64, 64, 64, T.int8, accum=T.int32, **kw), target="xpu", out_idx=[2])
-    assert "tl::dpas_m8n16k32(" in kernel.get_kernel_source()
-    a = torch.randint(-128, 128, (K, M) if kw.get("trans_A") else (M, K), dtype=torch.int8, device="xpu")
-    b = torch.randint(-128, 128, (N, K) if kw.get("trans_B") else (K, N), dtype=torch.int8, device="xpu")
+    kernel = tilelang.compile(_gemm(M, N, K, 64, 64, 64, dtype, accum=T.int32, **kw), target="xpu", out_idx=[2])
+    assert ("tl::dpas_m8n16k32(" if dtype == "int8" else "tl::dpas_m8n16k32<false>(") in kernel.get_kernel_source()
+    lo, hi = (-128, 128) if dtype == "int8" else (0, 256)
+    tdtype = getattr(torch, dtype)
+    a = torch.randint(lo, hi, (K, M) if kw.get("trans_A") else (M, K), dtype=tdtype, device="xpu")
+    b = torch.randint(lo, hi, (N, K) if kw.get("trans_B") else (K, N), dtype=tdtype, device="xpu")
     ref = (a.t() if kw.get("trans_A") else a).cpu().int() @ (b.t() if kw.get("trans_B") else b).cpu().int()
     assert torch.equal(kernel(a, b).cpu(), ref)
+
+
+def test_xpu_gemm_uint8_selection():
+    """uint8 runs the 8-bit DPAS without its signed operand flags."""
+    src = _lower_source(_gemm(128, 128, 128, 64, 64, 64, T.uint8, accum=T.int32, trans_B=True))
+    assert "tl::dpas_m8n16k32<false>(" in src
+    assert "tl::dpas_m8n16k32(" in _lower_source(_gemm(128, 128, 128, 64, 64, 64, T.int8, accum=T.int32, trans_B=True))
 
 
 def test_xpu_gemm_int4_selection():
@@ -2044,6 +2055,9 @@ def _blockscaled_inputs(M, N, K, dtype, sf_dtype, gran_a, gran_b, trans_B):
         ("float8_e5m2", "bfloat16", 128, 128, 64, True, False),
         ("float4_e2m1fn", "float32", 64, 64, 128, False, True),
         ("float8_e4m3fn", "uint8", 32, 128, 128, True, False),
+        # One uint32 word of e8m0 exponents per 512 K, as CUDA's SM100 mxfp8 GEMM.
+        ("float8_e4m3fn", "uint32", 128, 128, 128, True, False),
+        ("float4_e2m1fn", "uint32", 128, 128, 128, False, True),
     ],
 )
 def test_xpu_gemm_blockscaled(dtype, sf_dtype, gran_a, gran_b, bk, trans_B, sf_shared):
