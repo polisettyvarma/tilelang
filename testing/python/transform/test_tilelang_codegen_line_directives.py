@@ -133,7 +133,8 @@ def _spanless_tail_source(config) -> str:
 
 def _unanchored_statement_lines(source: str) -> list[str]:
     lines = source.splitlines()
-    start = next(i for i, line in enumerate(lines) if "__global__" in line and line.rstrip().endswith("{"))
+    # CUDA kernels open with __global__, XPU (SYCL) kernels with TL_XPU_KERNEL.
+    start = next(i for i, line in enumerate(lines) if ("__global__" in line or "TL_XPU_KERNEL(" in line) and line.rstrip().endswith("{"))
     end = max(i for i, line in enumerate(lines) if line.rstrip() == "}")
     return [lines[i] for i in range(start + 1, end) if lines[i].strip().endswith(";") and not lines[i - 1].startswith("#line ")]
 
@@ -172,6 +173,11 @@ def test_cuda_source_maps_statements():
 @tilelang.testing.requires_rocm
 def test_hip_source_maps_statements():
     assert (_marker_line("line_marker_store_device"), __file__) in _device_directives({"kind": "hip"})
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_source_maps_statements():
+    assert (_marker_line("line_marker_store_device"), __file__) in _device_directives({"kind": "xpu"})
 
 
 @pytest.mark.parametrize(("level", "expected"), [(1, 1), (2, 3)], ids=["statement", "per_line"])
@@ -302,20 +308,20 @@ def test_closing_braces_keep_their_owning_block():
     assert locations[function_close][:2] == ("/tmp/loop.py", 5), source
 
 
-@pytest.mark.parametrize("codegen", ["c_host", "metal_without_compile"])
+@pytest.mark.parametrize("codegen", ["c_host", "metal_without_compile", "xpu_without_compile"])
 def test_function_span_anchors_signature_and_closing_brace(codegen):
     """The function span anchors the lines outside statements. Backends that
     override InitFuncState must chain to the TileLang base or this is lost."""
     build = tvm.get_global_func(f"target.build.tilelang_{codegen}", allow_missing=True)
     if build is None:
         pytest.skip(f"{codegen} codegen is not built")
-    target = "c" if codegen == "c_host" else "metal"
+    target = {"c_host": "c", "metal_without_compile": "metal", "xpu_without_compile": "xpu"}[codegen]
     source_name = tvm.ir.SourceName("/tmp/one.py")
     entry_span = tvm.ir.Span(source_name, 10, 10, 0, 1)
     stmt_span = tvm.ir.Span(source_name, 20, 20, 0, 1)
     body = tvm.tirx.Evaluate(tvm.tirx.call_extern("int32", "consume", 1), span=stmt_span)
     func = tvm.tirx.PrimFunc([], body, span=entry_span).with_attr("global_symbol", "line_kernel")
-    if target == "metal":
+    if target != "c":
         func = func.with_attr("calling_conv", tvm.ir.CallingConv.DEVICE_KERNEL_LAUNCH)
         func = func.with_attr("tirx.kernel_launch_params", [])
     with tvm.transform.PassContext(config={LEVEL: 2}):
@@ -330,17 +336,26 @@ def test_function_span_anchors_signature_and_closing_brace(codegen):
     assert locations[closing][:2] == ("/tmp/one.py", 10), source
 
 
+def _check_every_line_anchored(kernel, target):
+    with tvm.transform.PassContext(opt_level=3, config={LEVEL: 2}), tvm.target.Target(target):
+        artifact = tilelang.lower(kernel, target=target)
+    assert artifact.kernel_source is not None, f"{target} codegen produced no kernel source"
+    unanchored = _unanchored_statement_lines(artifact.kernel_source)
+    assert not unanchored, f"statement lines without a #line directive: {unanchored}\n{artifact.kernel_source}"
+
+
 @pytest.mark.parametrize("kernel", [tiled_add, cond_add], ids=["vectorized_add", "conditional_select"])
 @tilelang.testing.requires_cuda
 def test_every_line_anchors_multiline_cuda_statements(kernel):
     """One TIR statement can print several CUDA lines (a packed binary op or a
     lowered conditional store); each line needs its own directive."""
-    target = {"kind": "cuda"}
-    with tvm.transform.PassContext(opt_level=3, config={LEVEL: 2}), tvm.target.Target(target):
-        artifact = tilelang.lower(kernel, target=target)
-    assert artifact.kernel_source is not None, "CUDA codegen produced no kernel source"
-    unanchored = _unanchored_statement_lines(artifact.kernel_source)
-    assert not unanchored, f"statement lines without a #line directive: {unanchored}\n{artifact.kernel_source}"
+    _check_every_line_anchored(kernel, {"kind": "cuda"})
+
+
+@pytest.mark.parametrize("kernel", [tiled_add, cond_add], ids=["vectorized_add", "conditional_select"])
+@tilelang.testing.requires_xpu
+def test_every_line_anchors_multiline_xpu_statements(kernel):
+    _check_every_line_anchored(kernel, {"kind": "xpu"})
 
 
 @pytest.mark.parametrize(
