@@ -60,15 +60,16 @@ int64_t StreamedBytes(const BufferRegion &region, const ForNode *loop) {
       return 0;
     }
   }
-  int64_t bytes = buf->dtype.bytes() * buf->dtype.lanes();
+  // In bits: int4 is packed two per byte.
+  int64_t bits = int64_t{buf->dtype.bits()} * buf->dtype.lanes();
   for (const Range &r : region->region) {
     const auto *extent = r->extent.as<IntImmNode>();
     if (extent == nullptr) {
       return -1;
     }
-    bytes *= extent->value;
+    bits *= extent->value;
   }
-  return bytes;
+  return (bits + 7) / 8;
 }
 
 // Per loop (nullptr: outside any serial loop), per buffer, the largest

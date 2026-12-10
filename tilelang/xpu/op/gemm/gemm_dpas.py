@@ -68,12 +68,13 @@ def _streamed_l1_bytes(regions, loop_var, threads, grf_mode, loop_bytes=None) ->
             continue
         if loop_var is not None and not any(_uses_var(r.min, loop_var) for r in region.region):
             continue
-        size = tvm.DataType(region.buffer.dtype).bits // 8
+        # In bits: int4 is packed two per byte.
+        size = tvm.DataType(region.buffer.dtype).bits
         for r in region.region:
             if not isinstance(r.extent, tirx.IntImm):
                 return too_large
             size *= r.extent.value
-        total += size
+        total += size // 8
     return total * groups
 
 

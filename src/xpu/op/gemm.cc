@@ -3,10 +3,11 @@
  * \brief Intel XPU instruction selection for tl.gemm.
  *
  * "xpu.dpas" runs the GEMM on the XMX engines through 8x16x16 DPAS tiles
- * (tl::dpas_m8n16k16, tl::dpas_m8n16k32 for int8 and tl::dpas_m8n16k8 for
- * tfloat32). It needs fp16/bf16 operands with an fp32 (or same-type) fragment
- * accumulator, int8 with int32 or tfloat32 with fp32, each operand in global
- * memory, shared memory or (untransposed) registers. Everything else uses
+ * (tl::dpas_m8n16k16, tl::dpas_m8n16k32 for int8, tl::dpas_m8n16k64 for int4
+ * and tl::dpas_m8n16k8 for tfloat32). It needs fp16/bf16 operands with an
+ * fp32 (or same-type) fragment accumulator, int8 or int4 with int32 or
+ * tfloat32 with fp32, each operand in global memory, shared memory or
+ * (untransposed) registers; int4 not in registers. Everything else uses
  * scalar FMA on the vector engines
  * ("xpu.fma").
  */
@@ -37,6 +38,7 @@ constexpr int kDpasM = 8;
 constexpr int kDpasN = 16;
 constexpr int kDpasK = 16;
 constexpr int kDpasKInt8 = 32;
+constexpr int kDpasKInt4 = 64;
 constexpr int kDpasKTf32 = 8;
 
 int NumSubGroups(int block_size, Target target) {
@@ -56,10 +58,10 @@ int DpasReplicas(int tiles, int warps) {
 
 bool CanUseDpas(const GemmNode &op, int block_size, Target target) {
   // fp16/bf16 accumulate in fp32, or in the input type, with K = 16 per
-  // instruction; int8 in int32 with K = 32; tfloat32 in fp32 with K = 8
-  // (tl::dpas_m8n16k16 / tl::dpas_m8n16k32 / tl::dpas_m8n16k8); fp8 in fp32
-  // with K = 32. Plain float32 operands keep FMA: tf32 drops 13 mantissa
-  // bits.
+  // instruction; int8 in int32 with K = 32; int4 in int32 with K = 64;
+  // tfloat32 in fp32 with K = 8 (tl::dpas_m8n16k16 / tl::dpas_m8n16k32 /
+  // tl::dpas_m8n16k64 / tl::dpas_m8n16k8); fp8 in fp32 with K = 32. Plain
+  // float32 operands keep FMA: tf32 drops 13 mantissa bits.
   const DataType in = op.a_->dtype;
   if (in != op.b_->dtype || op.kPack_ != 1) {
     return false;
@@ -81,6 +83,12 @@ bool CanUseDpas(const GemmNode &op, int block_size, Target target) {
     k_dim = kDpasK;
   } else if (in == DataType::Int(8) && op.c_->dtype == DataType::Int(32)) {
     k_dim = kDpasKInt8;
+  } else if (in == DataType::Int(4) && op.c_->dtype == DataType::Int(32)) {
+    k_dim = kDpasKInt4;
+    // Registers hold one int4 value per byte, not the packed DPAS operand.
+    if (IsFragmentBuffer(op.a_) || IsFragmentBuffer(op.b_)) {
+      return false;
+    }
   } else if (in.is_tfloat32() && op.c_->dtype == DataType::Float(32)) {
     k_dim = kDpasKTf32;
   } else {

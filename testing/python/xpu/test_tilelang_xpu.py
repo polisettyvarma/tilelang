@@ -348,6 +348,11 @@ def test_xpu_pipelined_copies_staged_gemm(stages, trans_B):
         (T.int8, T.int32, 64, False, True, "slm_block_read<uint16_t, 8>", "slm_lane_read<32>"),
         # int8 A^T would need two rows per lane: read element by element.
         (T.int8, T.int32, 64, True, True, None, "slm_lane_read<32>"),
+        # int4: as int8 with twice the K per tile, except B, which would
+        # need nibbles of eight rows per VNNI word.
+        (T.int4, T.int32, 128, False, True, "slm_block_read<uint16_t, 8>", "slm_lane_read<32>"),
+        (T.int4, T.int32, 128, False, False, "slm_block_read<uint16_t, 8>", None),
+        (T.int4, T.int32, 128, True, True, None, "slm_lane_read<32>"),
     ],
 )
 def test_xpu_gemm_shared_operand_reads(dtype, accum, BK, trans_A, trans_B, a_read, b_read):
@@ -355,7 +360,11 @@ def test_xpu_gemm_shared_operand_reads(dtype, accum, BK, trans_A, trans_B, a_rea
     # tile. The reads are read-only accesses: no barrier before each one.
     src = _lower_source(_gemm(128, 128, 128, 64, 64, BK, dtype, accum=accum, trans_A=trans_A, trans_B=trans_B), SHARED_OPERANDS)
     reads = [line.strip() for line in src.splitlines() if "tl::slm_" in line and "slm_word" not in line]
-    assert any(f"tl::{b_read}(B_local" in r for r in reads)
+    if b_read is None:
+        assert not any("(B_local" in r for r in reads)
+        assert "B_local[" in src
+    else:
+        assert any(f"tl::{b_read}(B_local" in r for r in reads)
     if a_read is None:
         assert not any("(A_local" in r for r in reads)
         assert "A_local[" in src
@@ -662,6 +671,60 @@ def test_xpu_gemm_int8(kw):
     b = torch.randint(-128, 128, (N, K) if kw.get("trans_B") else (K, N), dtype=torch.int8, device="xpu")
     ref = (a.t() if kw.get("trans_A") else a).cpu().int() @ (b.t() if kw.get("trans_B") else b).cpu().int()
     assert torch.equal(kernel(a, b).cpu(), ref)
+
+
+def test_xpu_gemm_int4_selection():
+    # int4 in memory runs on DPAS; in registers (one value per byte, not the
+    # packed operand) it stays on FMA.
+    assert "tl::dpas_m8n16k64(" in _lower_source(_gemm(128, 128, 128, 64, 64, 64, T.int4, accum=T.int32, trans_B=True))
+    src = _lower_source(_gemm(128, 128, 128, 64, 64, 64, T.int4, accum=T.int32, a_regs=True))
+    assert "tl::dpas_m8n16k" not in src
+
+
+@pytest.mark.parametrize(
+    "trans_A, trans_B, a_global, b_global",
+    [
+        (False, True, True, True),
+        # int4 B and A^T would need nibbles of several rows per word: they
+        # stay in shared memory, read element by element.
+        (False, False, True, False),
+        (True, True, False, True),
+    ],
+)
+def test_xpu_gemm_int4_global_operands(trans_A, trans_B, a_global, b_global):
+    """Packed int4 A and B^T read global memory with 2D block loads of
+    bytes: 64 K are 32 bytes, transposed loads take eight K per word."""
+    src = _lower_source(_gemm(256, 256, 512, 128, 128, 128, T.int4, accum=T.int32, trans_A=trans_A, trans_B=trans_B))
+    assert "tl::dpas_m8n16k64(" in src
+    assert ("tl::block_load_2d<1, 32, 32, 1>(A_local" in src) == a_global
+    assert ("tl::block_load_2d_transpose<8, 16>(B_local" in src) == b_global
+    # A shared buffer remains only for an operand left in shared memory.
+    assert ("* As = (" in src) != a_global
+    assert ("* Bs = (" in src) != b_global
+
+
+def _pack_int4(values):
+    """Pack int8 tensor ``values`` in -8..7 two per byte along the last
+    dimension, the even element in the low nibble."""
+    v = values.to(torch.int16) & 0xF
+    return (v[..., ::2] | (v[..., 1::2] << 4)).to(torch.uint8).view(torch.int8)
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("kw", [{}, {"trans_A": True}, {"trans_B": True}, {"trans_A": True, "trans_B": True}])
+@pytest.mark.parametrize("BK", [64, 128])
+@pytest.mark.parametrize("configs", [{}, SHARED_OPERANDS], ids=["global", "shared"])
+def test_xpu_gemm_int4(kw, BK, configs):
+    """Packed int4 operands: 2D block loads (A, B^T) or SLM block reads
+    where the layout allows, per-element reads otherwise, exact results."""
+    M, N, K = 256, 256, 512
+    kernel = tilelang.compile(_gemm(M, N, K, 64, 64, BK, T.int4, accum=T.int32, **kw), target="xpu", out_idx=[2], pass_configs=configs)
+    assert "tl::dpas_m8n16k64(" in kernel.get_kernel_source()
+    a = torch.randint(-8, 8, (K, M) if kw.get("trans_A") else (M, K), dtype=torch.int8)
+    b = torch.randint(-8, 8, (N, K) if kw.get("trans_B") else (K, N), dtype=torch.int8)
+    ref = (a.t() if kw.get("trans_A") else a).int() @ (b.t() if kw.get("trans_B") else b).int()
+    out = kernel(_pack_int4(a).to("xpu"), _pack_int4(b).to("xpu"))
+    assert torch.equal(out.cpu(), ref)
 
 
 def _tf32(x):

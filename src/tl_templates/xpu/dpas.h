@@ -3,7 +3,8 @@
 // One call computes C[8x16] += A[8x16] * B[16x16] for one sub-group of 16
 // lanes, with 16-bit inputs (fp16 or bf16) and an fp32 accumulator, or an
 // accumulator of the input type (fp16 += fp16 * fp16, bf16 += bf16 * bf16).
-// int8 (K = 32) and tfloat32 (K = 8) variants follow at the end.
+// int8 (K = 32), int4 (K = 64) and tfloat32 (K = 8) variants follow at the
+// end.
 // It lowers to __spirv_SubgroupMatrixMultiplyAccumulateINTEL, which needs
 // +SPV_INTEL_subgroup_matrix_multiply_accumulate (passed by
 // tilelang/contrib/icpx.py).
@@ -43,6 +44,8 @@ constexpr int32_t kDpasMatrixCBf16 = 0x4;
 constexpr int32_t kDpasMatrixResultBf16 = 0x8;
 constexpr int32_t kDpasMatrixAInt8 = 0x10;
 constexpr int32_t kDpasMatrixBInt8 = 0x20;
+constexpr int32_t kDpasMatrixAInt4 = 0x40;
+constexpr int32_t kDpasMatrixBInt4 = 0x80;
 constexpr int32_t kDpasMatrixATf32 = 0x100;
 constexpr int32_t kDpasMatrixBTf32 = 0x200;
 constexpr int32_t kDpasMatrixAFp16 = 0x400;
@@ -132,6 +135,31 @@ TL_DEVICE void dpas_m8n16k32(int *c, int c_offset, const TA *a, int a_offset,
       detail::kDpasMatrixAInt8 | detail::kDpasMatrixBInt8 |
       detail::kDpasMatrixASigned | detail::kDpasMatrixBSigned;
   vc = __spirv_SubgroupMatrixMultiplyAccumulateINTEL(32, va, vb, vc, flags);
+  __builtin_memcpy(c + c_offset, &vc, sizeof(vc));
+}
+
+// int4: c[0..7] += A[8x64] * B[64x16] with int32 accumulation, as for int8
+// with twice the K per register (IGC emits dpas with :s4 operands). For
+// lane l, with the even K in the low nibble:
+//   a[m] = A[m][4l] | A[m][4l + 1] << 4 | ... | A[m][4l + 3] << 12
+//                                            m = 0..7  (8 x int16)
+//   b[q] = B[8q][l] | ... | B[8q + 7][l] << 28  q = 0..7  (8 x int32)
+//   c[m] = C[m][l]                              m = 0..7  (8 x int32)
+// These are the bytes of a packed int4 tile (two values per byte, the even
+// element low, as TileLang stores int4 buffers): row m of A, and column l
+// of B read along K, i.e. a row of B^T.
+TL_DEVICE void dpas_m8n16k64(int *c, int c_offset, const short *a, int a_offset,
+                             const int *b, int b_offset) {
+  short8 va;
+  int8 vb;
+  int8 vc;
+  __builtin_memcpy(&va, a + a_offset, sizeof(va));
+  __builtin_memcpy(&vb, b + b_offset, sizeof(vb));
+  __builtin_memcpy(&vc, c + c_offset, sizeof(vc));
+  constexpr int32_t flags =
+      detail::kDpasMatrixAInt4 | detail::kDpasMatrixBInt4 |
+      detail::kDpasMatrixASigned | detail::kDpasMatrixBSigned;
+  vc = __spirv_SubgroupMatrixMultiplyAccumulateINTEL(64, va, vb, vc, flags);
   __builtin_memcpy(c + c_offset, &vc, sizeof(vc));
 }
 

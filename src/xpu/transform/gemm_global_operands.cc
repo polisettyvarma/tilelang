@@ -32,7 +32,8 @@
  *    bounds;
  *  - each GEMM selects xpu.dpas, and the source tensor qualifies for 2D
  *    block loads (row-major and contiguous, 8-, 16- or 32-bit (tfloat32)
- *    elements, rows of at least 64 bytes and a multiple of 16; the sizes
+ *    elements or a static 2D int4 matrix, packed two per byte, as A or B^T;
+ *    rows of at least 64 bytes and a multiple of 16; the sizes
  *    of a symbolic shape are checked as the kernel runs, falling back to
  *    per-element loads): the copy
  *    spans the last dimension and at most one other, the tile's rows, and
@@ -123,6 +124,20 @@ bool QualifiesForBlockIO(const Buffer &buf, size_t row_dim) {
     for (size_t d = row_dim + 1; d < ndim; ++d) {
       pitch = pitch * buf->shape[d];
     }
+  }
+  // int4 is packed two per byte: a matrix (2D, static) whose rows are whole
+  // bytes is a byte surface of half the width and pitch.
+  if (buf->dtype.bits() == 4) {
+    const auto *cols = buf->shape[ndim - 1].as<IntImmNode>();
+    const auto *row_pitch = analyzer.Simplify(pitch).as<IntImmNode>();
+    if (ndim != 2 || cols == nullptr || row_pitch == nullptr ||
+        cols->value % 2 != 0 || row_pitch->value % 2 != 0) {
+      return false;
+    }
+    width = make_const(buf->shape[0].dtype(), cols->value / 2);
+    pitch = make_const(buf->shape[0].dtype(), row_pitch->value / 2);
+  } else if (buf->dtype.bits() < 8) {
+    return false;
   }
   constexpr int64_t kLimit = int64_t{1} << 24;
   const auto *w = analyzer.Simplify(width).as<IntImmNode>();
@@ -341,9 +356,11 @@ private:
           continue;
         }
         if ((a_hit && (!IsFull(gemm->aRegion_) ||
-                       (gemm->transA_ && !TransposeLoadable(src, 0)))) ||
+                       (gemm->transA_ && !TransposeLoadable(src, 0)) ||
+                       !Int4Loadable(src, 0, gemm->transA_))) ||
             (b_hit && (!IsFull(gemm->bRegion_) ||
-                       (gemm->transB_ && !TransposeLoadable(src, 1)))) ||
+                       (gemm->transB_ && !TransposeLoadable(src, 1)) ||
+                       !Int4Loadable(src, 1, gemm->transB_))) ||
             !xpu::CanUseDpas(*gemm, block_size, target_)) {
           return false;
         }
@@ -431,14 +448,29 @@ private:
 
   // Whether transposed 2D block loads can read the transposed operand in
   // `slot` (0 = A, 1 = B) from `src`. They address 32-bit words; an int8
-  // A^T would need bytes of two K rows per word.
+  // or int4 A^T would need bytes of two K rows per word.
   bool TransposeLoadable(const BufferRegion &src, int slot) {
     const int esize = src->buffer->dtype.bytes();
     if (esize == 1 && slot == 0) {
       return false;
     }
-    return analyzer_.CanProveEqual(floormod(src->region.back()->min, 4 / esize),
+    const int per_word = 32 / src->buffer->dtype.bits();
+    return analyzer_.CanProveEqual(floormod(src->region.back()->min, per_word),
                                    0);
+  }
+
+  // Block loads read int4 A (plain loads of whole bytes, so from an even
+  // column) and B^T (transposed loads), whose bytes are the DPAS operands.
+  // int4 B would need nibbles of eight rows per VNNI word.
+  bool Int4Loadable(const BufferRegion &src, int slot, bool transposed) {
+    if (src->buffer->dtype.bits() != 4) {
+      return true;
+    }
+    if (slot == 1) {
+      return transposed;
+    }
+    return !transposed &&
+           analyzer_.CanProveEqual(floormod(src->region.back()->min, 2), 0);
   }
 
   bool IsFull(const BufferRegion &region) {
