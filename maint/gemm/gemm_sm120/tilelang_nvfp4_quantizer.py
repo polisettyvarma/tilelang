@@ -6,8 +6,11 @@ benchmark. It builds on the device-side format helpers and layout contract in
 implementation (``quantize_bf16_to_nvfp4_blockscaled``).
 """
 
+import contextlib
+
 import tilelang
 import tilelang.language as T
+from tilelang import tvm
 from examples.dequantize_gemm.quantize.nvfp4 import (
     _BLOCKSCALED_CHUNK_ROWS,
     _BLOCKSCALED_CHUNK_WORDS,
@@ -133,7 +136,7 @@ def tilelang_quantize_bf16_to_nvfp4_blockscaled(
     num_threads: int = 512,
     scale_layout: str = _SCALE_LAYOUT_BLOCKSCALED_CHUNK_KMAJOR,
 ):
-    """Quantize a CUDA BF16 activation tensor with a TileLang kernel.
+    """Quantize a CUDA (or XPU) BF16 activation tensor with a TileLang kernel.
 
     Parameters
     ----------
@@ -168,8 +171,8 @@ def tilelang_quantize_bf16_to_nvfp4_blockscaled(
         raise TypeError(f"x must be a torch.Tensor, got {type(x)!r}")
     if x.ndim != 2:
         raise ValueError(f"x must be a 2D tensor, got shape {tuple(x.shape)}")
-    if not x.is_cuda:
-        raise ValueError("TileLang NVFP4 quantization requires a CUDA tensor")
+    if not (x.is_cuda or x.device.type == "xpu"):
+        raise ValueError("TileLang NVFP4 quantization requires a CUDA or XPU tensor")
     if x.dtype != torch.bfloat16:
         raise TypeError(f"TileLang NVFP4 quantization requires torch.bfloat16 input, got {x.dtype}")
     scale_layout_id = _scale_layout_id(scale_layout)
@@ -189,12 +192,18 @@ def tilelang_quantize_bf16_to_nvfp4_blockscaled(
             f"SM120 NVFP4 quantization requires rows multiple of {_BLOCKSCALED_CHUNK_ROWS} and K multiple of {k_tile}, got {tuple(x.shape)}"
         )
 
-    quant, scale_source = _tilelang_nvfp4_blockscaled_quantize_kernel_tiled(
-        x.contiguous(),
-        rows_per_cta=rows_per_cta,
-        tma_store=(rows_per_cta != 32),
-        num_stages=num_stages,
-        num_threads=num_threads,
-        scale_layout_id=scale_layout_id,
-    )
+    # The kernel is written for 32-lane warps. Intel XPU sub-groups are 16
+    # lanes by default, so compile it for 32-lane sub-groups there.
+    target = contextlib.nullcontext()
+    if x.device.type == "xpu":
+        target = tvm.target.Target({"kind": "xpu", "thread_warp_size": 32})
+    with target:
+        quant, scale_source = _tilelang_nvfp4_blockscaled_quantize_kernel_tiled(
+            x.contiguous(),
+            rows_per_cta=rows_per_cta,
+            tma_store=(rows_per_cta != 32),
+            num_stages=num_stages,
+            num_threads=num_threads,
+            scale_layout_id=scale_layout_id,
+        )
     return quant.contiguous().view(torch.int8), scale_source

@@ -2,8 +2,10 @@
 
 This example keeps the user-facing kernel small: a non-persistent tiled GEMM
 that stages FP4 operands and packed scale words into shared memory, then calls
-``T.mma_gemm_blockscaled``.  The SM120 MMA package implementation is selected by
+``T.gemm_blockscaled``.  The SM120 MMA package implementation is selected by
 the existing TileLang lowering for ``sf_layout="blockscaled_chunk_kmajor"``.
+The same kernel runs on Intel XPUs, which read that scale layout too and scale
+the fp4 operands before fp16 DPAS (BMG has no fp4 or scaled DPAS).
 
 Run from the repository root:
 
@@ -18,6 +20,14 @@ import torch
 import tilelang
 import tilelang.language as T
 from tilelang.profiler import do_bench
+from tilelang.utils.device import get_current_device
+
+
+def _synchronize() -> None:
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    else:
+        torch.xpu.synchronize()
 
 
 def swizzle_blockscaled_chunk_kmajor_scale_words(words, block_rows: int = 128, block_words: int = 4):
@@ -129,7 +139,7 @@ def sm120_nvfp4_blockscaled_gemm(
                     SFA_shared[r, w] = SFA[(by * k_blocks + ko) * block_M + r, w]
                 for r, w in T.Parallel(block_N, sf_words_per_block_k):
                     SFB_shared[r, w] = SFB[(bx * k_blocks + ko) * block_N + r, w]
-                T.mma_gemm_blockscaled(
+                T.gemm_blockscaled(
                     A_shared,
                     B_shared,
                     C_local,
@@ -140,7 +150,7 @@ def sm120_nvfp4_blockscaled_gemm(
                     k_start=ko * block_K,
                     sf_a_granularity_k=sf_granularity_k,
                     sf_b_granularity_k=sf_granularity_k,
-                    sf_layout="blockscaled_chunk_kmajor",
+                    annotations={"sf_layout": "blockscaled_chunk_kmajor"},
                 )
 
             T.copy(C_local, C[by * block_M, bx * block_N])
@@ -149,9 +159,9 @@ def sm120_nvfp4_blockscaled_gemm(
 
 
 def _make_packed_fp4(rows: int, cols: int, *, seed: int) -> torch.Tensor:
-    generator = torch.Generator(device="cuda")
+    generator = torch.Generator(device=get_current_device())
     generator.manual_seed(seed)
-    return torch.randint(-128, 128, (rows, cols // 2), device="cuda", dtype=torch.int8, generator=generator)
+    return torch.randint(-128, 128, (rows, cols // 2), device=get_current_device(), dtype=torch.int8, generator=generator)
 
 
 def _pack_scale_words(scale_bytes: torch.Tensor) -> torch.Tensor:
@@ -164,14 +174,14 @@ def _pack_scale_words(scale_bytes: torch.Tensor) -> torch.Tensor:
 
 
 def _make_binary_scale_words(rows: int, k: int, *, seed: int) -> torch.Tensor:
-    generator = torch.Generator(device="cuda")
+    generator = torch.Generator(device=get_current_device())
     generator.manual_seed(seed)
     scale_bytes = (
         torch.randint(
             0,
             2,
             (rows, k // 16),
-            device="cuda",
+            device=get_current_device(),
             dtype=torch.int64,
             generator=generator,
         )
@@ -256,7 +266,7 @@ def run_tilelang(args: argparse.Namespace) -> tuple[float, float]:
         source_path = Path(args.dump_source)
         source_path.parent.mkdir(parents=True, exist_ok=True)
         source_path.write_text(kernel.get_kernel_source())
-        print(f"TileLang CUDA source: {source_path}")
+        print(f"TileLang kernel source: {source_path}")
 
     A = _make_packed_fp4(args.m, args.k, seed=args.seed)
     B = _make_packed_fp4(args.n, args.k, seed=args.seed + 1)
@@ -267,10 +277,10 @@ def run_tilelang(args: argparse.Namespace) -> tuple[float, float]:
     sf_words_per_block_k = args.block_k // 64
     SFA = swizzle_blockscaled_chunk_kmajor_scale_words(SFA_semantic).reshape(-1, sf_words_per_block_k)
     SFB = swizzle_blockscaled_chunk_kmajor_scale_words(SFB_semantic).reshape(-1, sf_words_per_block_k)
-    C = torch.empty((args.m, args.n), device="cuda", dtype=out_torch_dtype)
+    C = torch.empty((args.m, args.n), device=get_current_device(), dtype=out_torch_dtype)
 
     kernel(A, B, SFA, SFB, C)
-    torch.cuda.synchronize()
+    _synchronize()
 
     if args.verify:
         _verify(A, B, SFA_semantic, SFB_semantic, C, out_torch_dtype)
@@ -312,11 +322,12 @@ def parse_args(argv=None) -> argparse.Namespace:
 
 def main(argv=None) -> None:
     args = parse_args(argv)
-    if not torch.cuda.is_available():
-        raise RuntimeError("CUDA is required")
-    capability = torch.cuda.get_device_capability()
-    if capability < (12, 0):
-        raise RuntimeError(f"SM120 or newer is required, got compute capability {capability}")
+    if torch.cuda.is_available():
+        capability = torch.cuda.get_device_capability()
+        if capability < (12, 0):
+            raise RuntimeError(f"SM120 or newer is required, got compute capability {capability}")
+    elif not (hasattr(torch, "xpu") and torch.xpu.is_available()):
+        raise RuntimeError("An SM120 CUDA GPU or an Intel XPU is required")
 
     print(f"Shape: M={args.m}, N={args.n}, K={args.k}")
     print(

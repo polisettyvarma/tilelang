@@ -331,6 +331,74 @@ TL_DEVICE void dpas_m8n16k32_converted_scaled(float *c, int c_offset,
   dpas_scale_accumulate(c, c_offset, p, 0, sa, row0, sb);
 }
 
+// nvfp4 block-scaled GEMM: e4m3 scales applied to the converted fp16 fp4
+// operands, which stay exact (|e2m1| <= 6 times e4m3 <= 448, at most 5
+// significant bits, nothing below 2^-10).
+//
+// An e4m3 scale code as fp16, exactly: exponent and mantissa shifted to
+// fp16's place and multiplied by 2^8 to rebias, subnormals included. CUDA's
+// ue4m3 (kSigned false) ignores bit 7; 0x7F is NaN.
+template <bool kSigned> TL_DEVICE half_t e4m3_scale_half(uint32_t code) {
+  const uint32_t magnitude = code & 0x7Fu;
+  uint16_t bits = static_cast<uint16_t>(magnitude << 7);
+  if (kSigned) {
+    bits |= static_cast<uint16_t>((code & 0x80u) << 8);
+  }
+  _Float16 h =
+      __builtin_bit_cast(_Float16, bits) * static_cast<_Float16>(256.0f);
+  if (magnitude == 0x7Fu) {
+    h = __builtin_nanf16("");
+  }
+  return __builtin_bit_cast(half_t, h);
+}
+
+// A tile converted by fp4_a_to_half (rows 0-7 of the first DPAS's K, then
+// of the second's) times its rows' scales. Lane l holds K 2l and 2l + 1 of
+// the 32-K step, in 16-K block l / 8; `mine` is the scale of row l % 8 in
+// block l / 8, so lane l takes row r's from lane 8 (l / 8) + r: one load and
+// decode per lane rather than eight.
+TL_DEVICE void fp4_scale_a_half(half_t *a, int a_offset, half_t mine) {
+  typedef _Float16 h2 __attribute__((ext_vector_type(2)));
+  const auto sg = sycl::ext::oneapi::this_work_item::get_sub_group();
+  const bool second = (sg.get_local_linear_id() & 8) != 0;
+  // Broadcasts from fixed lanes (uniform), then a per-lane choice: a
+  // lane-dependent shuffle became indirect register moves (16.4 -> 10.9
+  // TFLOPS).
+  auto row_scale = [&](int r) {
+    const half_t lo = sycl::group_broadcast(sg, mine, r);
+    const half_t hi = sycl::group_broadcast(sg, mine, 8 + r);
+    return second ? hi : lo;
+  };
+  TILELANG_PRAGMA_UNROLL
+  for (int r = 0; r < 8; r += 2) {
+    const h2 scale{row_scale(r), row_scale(r + 1)};
+    TILELANG_PRAGMA_UNROLL
+    for (int pass = 0; pass < 2; ++pass) {
+      h2 v;
+      __builtin_memcpy(&v, a + a_offset + 8 * pass + r, sizeof(v));
+      v *= scale;
+      __builtin_memcpy(a + a_offset + 8 * pass + r, &v, sizeof(v));
+    }
+  }
+}
+
+// A B tile converted by fp4_b_to_half (16 halves per DPAS: VNNI word w holds
+// K 4w + s and 4w + 2 + s of DPAS s) times the lane's column scales of the
+// step's two 16-K blocks: words 0-3 take s0, words 4-7 s1.
+TL_DEVICE void fp4_scale_b_half(half_t *b, int b_offset, half_t s0, half_t s1) {
+  typedef _Float16 h2 __attribute__((ext_vector_type(2)));
+  const _Float16 f0 = s0, f1 = s1;
+  TILELANG_PRAGMA_UNROLL
+  for (int w = 0; w < 16; ++w) {
+    // Word w % 8 of DPAS w / 8.
+    const _Float16 f = (w % 8) < 4 ? f0 : f1;
+    h2 v;
+    __builtin_memcpy(&v, b + b_offset + 2 * w, sizeof(v));
+    v *= h2{f, f};
+    __builtin_memcpy(b + b_offset + 2 * w, &v, sizeof(v));
+  }
+}
+
 // tfloat32: c[0..7] += A[8x8] * B[8x16] with fp32 accumulation. The inputs
 // are fp32 values; the hardware keeps their top 19 bits (sign, exponent and
 // 10 mantissa bits), truncating, as mma.sync does on CUDA. For lane l:

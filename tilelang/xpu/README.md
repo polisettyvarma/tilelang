@@ -175,13 +175,22 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
   the scale that holds `k_start`; `uint32` packs four e8m0 exponents (lowest
   byte first), `uint8` and `float8_e8m0fnu` hold one, `float32`, `float16`
   and `bfloat16` the scale itself. Granularities must be multiples of 32
-  (mx formats' 32, DeepGEMM's 128; not nvfp4's 16) and `k_start` a multiple
-  of their common block. BMG has no scaled DPAS: the DPAS run on the fp8 /
-  fp4 path and their products are scaled into C per scale block, so it runs
-  at about half the dense GEMM's speed (4096^3, 128x128 tiles, 256 threads,
-  scales read from global memory: e5m2 47-49 TFLOPS with 32 K per scale and
-  40 with 128, e4m3 14, fp4 22-24). Larger tiles run out of registers
-  (256x128: 7-16). A GEMM without `T.use_swizzle`
+  (mx formats' 32, DeepGEMM's 128) and `k_start` a multiple of their common
+  block. BMG has no scaled DPAS: the DPAS run on the fp8 / fp4 path and
+  their products are scaled into C per scale block, so it runs at about
+  half the dense GEMM's speed (4096^3, 128x128 tiles, 256 threads, scales
+  read from global memory: e5m2 47-49 TFLOPS with 32 K per scale and 40
+  with 128, e4m3 14, fp4 22-24). Larger tiles run out of registers
+  (256x128: 7-16). nvfp4 (fp4 A and B, an e4m3 scale per 16 K:
+  `sf_*_granularity_k=16`, `k_start` a multiple of 16) takes `uint32`
+  words of four ue4m3 bytes or `uint8` bytes, as CUDA does (bit 7 ignored,
+  0x7F NaN), or `float8_e4m3fn`, in row-major order or in CUTLASS's
+  `sf_layout="blockscaled_chunk_kmajor"` (`uint32`, 128x128 GEMM tiles with
+  128x4-word scale tiles, as `examples/gemm_sm120` runs on XPU). Its scales
+  multiply the converted fp16 operands before the DPAS, which is exact:
+  19 TFLOPS at 4096^3 with 128x128x64 tiles, 21 with 256x128x32 (dense
+  fp4: 36 and 45). The per-tensor fp32 scale stays outside the GEMM, as on
+  CUDA. A GEMM without `T.use_swizzle`
   whose B is over 16 MB runs as with `T.use_swizzle(4)`, so that
   work-groups running together share B's tiles in L2: 4-15% faster for
   fp16, bf16 and int8, and up to 80% with 128x128 tiles. fp8 GEMMs keep the
@@ -316,8 +325,7 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
   nothing: kernels on an XPU queue run one after another, so the wait always
   holds.
 - **Not supported:** Hopper and Blackwell features (TMA, TCGEN05,
-  `gemm_sp`, the `sf_layout="blockscaled_chunk_kmajor"` scale layout;
-  `T.wgmma_gemm` runs as a `T.gemm`), mbarriers
+  `gemm_sp`; `T.wgmma_gemm` runs as a `T.gemm`), mbarriers
   (`T.alloc_barrier`, `T.alloc_cluster_barrier`; use `T.sync_threads`),
   `T.CUDASourceCodeKernel` (its CUDA source cannot be
   compiled for XPU), and the `cupti` and `cudagraph` profiler backends. Use

@@ -1890,6 +1890,27 @@ void CodeGenTileLangXPU::VisitExpr_(const CallNode *op, std::ostream &os) {
     return;
   }
   if (op->op.same_as(builtin::reinterpret()) && op->args.size() == 1U) {
+    // A scalar fp4 is one byte holding its code, as on CUDA
+    // (__nv_fp4_storage_t): reinterpreted as an 8-bit integer it zero-extends
+    // the code, and an 8-bit integer becomes the code of its low nibble.
+    {
+      const DataType to = op->dtype;
+      const DataType from = op->args[0].dtype();
+      auto is_byte_int = [](DataType t) {
+        return t.is_scalar() && t.bits() == 8 && (t.is_int() || t.is_uint());
+      };
+      if (from.is_scalar() && from.is_float4_e2m1fn() && is_byte_int(to)) {
+        os << "((";
+        PrintType(to, os);
+        os << ")(" << PrintExpr(op->args[0]) << ").bits)";
+        return;
+      }
+      if (to.is_scalar() && to.is_float4_e2m1fn() && is_byte_int(from)) {
+        os << "fp4_e2_t::from_bits((uint8_t)(" << PrintExpr(op->args[0])
+           << ") & 0xF)";
+        return;
+      }
+    }
     TVM_FFI_ICHECK_EQ(op->dtype.lanes() * op->dtype.bits(),
                       op->args[0].dtype().lanes() * op->args[0].dtype().bits())
         << "reinterpret expects source and target to have the same number of "

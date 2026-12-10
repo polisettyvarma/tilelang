@@ -980,12 +980,14 @@ def test_quantize_nvfp4_blockscaled_explicit_layout_matches_default():
     assert torch.equal(explicit[1], default[1])
 
 
-@tilelang_testing.requires_cuda
-@tilelang_testing.requires_cuda_compute_version_ge(10, 0)
+@tilelang_testing.requires_cuda_compute_version_or_xpu(10, 0)
 @pytest.mark.parametrize("rows, cols", [(128, 256), (256, 512)])
 def test_tilelang_quantize_nvfp4_blockscaled_matches_reference_layout_and_error_bound(rows, cols):
-    generator = torch.Generator(device="cuda").manual_seed(rows + cols)
-    x = (torch.randn((rows, cols), generator=generator, device="cuda", dtype=torch.float32) * 2.0).to(torch.bfloat16)
+    from tilelang.utils.device import get_current_device
+
+    device = get_current_device()
+    generator = torch.Generator(device=device).manual_seed(rows + cols)
+    x = (torch.randn((rows, cols), generator=generator, device=device, dtype=torch.float32) * 2.0).to(torch.bfloat16)
 
     tilelang_quantize = _load_maint_quantizer()
     packed_tl, scale_source_tl = tilelang_quantize(x)

@@ -1878,7 +1878,22 @@ def test_xpu_fp4_gemm_codegen():
 
 
 def _blockscaled_gemm(
-    M, N, K, bm, bn, bk, dtype, sf_dtype, gran_a, gran_b, trans_B=True, sf_shared=True, threads=128, k_start_offset=0, sf_scope="shared"
+    M,
+    N,
+    K,
+    bm,
+    bn,
+    bk,
+    dtype,
+    sf_dtype,
+    gran_a,
+    gran_b,
+    trans_B=True,
+    sf_shared=True,
+    threads=128,
+    k_start_offset=0,
+    sf_scope="shared",
+    annotations=None,
 ):
     """C = (A * SFA) @ (B * SFB) with T.gemm_blockscaled, A and B copied to
     shared memory (and fed from global by GemmGlobalOperands), SFA / SFB
@@ -1928,6 +1943,7 @@ def _blockscaled_gemm(
                         k_start=ko * bk + k_start_offset,
                         sf_a_granularity_k=gran_a,
                         sf_b_granularity_k=gran_b,
+                        annotations=annotations,
                     )
                 else:
                     T.gemm_blockscaled(
@@ -1940,10 +1956,33 @@ def _blockscaled_gemm(
                         k_start=ko * bk + k_start_offset,
                         sf_a_granularity_k=gran_a,
                         sf_b_granularity_k=gran_b,
+                        annotations=annotations,
                     )
             T.copy(Cl, C[by * bm, bx * bn])
 
     return main
+
+
+def _ue4m3_values(codes, signed=False):
+    """The values of e4m3 scale bytes: CUDA's ue4m3 (bit 7 ignored, 0x7F NaN),
+    or float8_e4m3fn."""
+    magnitude = codes & 0x7F
+    exp, man = magnitude >> 3, (magnitude & 7).double()
+    values = torch.where(exp == 0, man / 8 * 2.0**-6, (1 + man / 8) * torch.pow(2.0, exp.double() - 7)).float()
+    values[magnitude == 0x7F] = float("nan")
+    return torch.where((codes & 0x80) != 0, -values, values) if signed else values
+
+
+def _nvfp4_scales(codes, sf_dtype):
+    """(scale tensor, values) of nvfp4 scale bytes as uint32 words (four per
+    word, the lowest first), uint8 or float8_e4m3fn."""
+    values = _ue4m3_values(codes, signed=sf_dtype == "float8_e4m3fn")
+    if sf_dtype == "uint32":
+        codes = torch.cat([codes, torch.full((codes.shape[0], (-codes.shape[1]) % 4), 0x38)], 1)
+        words = codes[:, 0::4] | (codes[:, 1::4] << 8) | (codes[:, 2::4] << 16) | (codes[:, 3::4] << 24)
+        return words.to(torch.uint32), values
+    sf = codes.to(torch.uint8)
+    return (sf.view(torch.float8_e4m3fn) if sf_dtype == "float8_e4m3fn" else sf), values
 
 
 def _blockscaled_inputs(M, N, K, dtype, sf_dtype, gran_a, gran_b, trans_B):
@@ -1960,6 +1999,13 @@ def _blockscaled_inputs(M, N, K, dtype, sf_dtype, gran_a, gran_b, trans_B):
 
     def scales(rows, gran):
         blocks = K // gran
+        if gran == 16:
+            # nvfp4: ue4m3 bytes (sign ignored, as on CUDA), or float8_e4m3fn
+            # with its sign.
+            codes = torch.randint(0x18, 0x50, (rows, blocks))
+            if sf_dtype == "float8_e4m3fn":
+                codes |= torch.randint(0, 2, (rows, blocks)) << 7
+            return _nvfp4_scales(codes, sf_dtype)
         if sf_dtype in ("float32", "float16", "bfloat16"):
             sf = (torch.rand(rows, blocks) + 0.5).to(getattr(torch, sf_dtype))
             return sf, sf.float()
@@ -2037,7 +2083,17 @@ def test_xpu_gemm_blockscaled_codegen():
     "kwargs,match",
     [
         ({"dtype": "float16"}, "needs A and B of one fp8"),
-        ({"gran_a": 16, "gran_b": 16}, "multiples of 32"),
+        ({"gran_a": 48, "gran_b": 48}, "multiples of 32"),
+        ({"gran_a": 16, "gran_b": 16}, "16 K per scale only for nvfp4"),
+        ({"dtype": "float4_e2m1fn", "gran_a": 16, "gran_b": 32}, "16 K per scale only for nvfp4"),
+        ({"dtype": "float4_e2m1fn", "gran_a": 16, "gran_b": 16, "sf_dtype": "float8_e8m0fnu"}, "nvfp4 T.gemm_blockscaled takes SFA"),
+        ({"dtype": "float4_e2m1fn", "gran_a": 16, "gran_b": 16, "k_start_offset": 8}, "k_start .* multiple of 16"),
+        ({"annotations": {"sf_layout": "blockscaled_chunk_kmajor"}}, "chunk_kmajor' takes nvfp4"),
+        (
+            {"dtype": "float4_e2m1fn", "gran_a": 16, "gran_b": 16, "annotations": {"sf_layout": "blockscaled_chunk_kmajor"}},
+            "128 rows x 4 words",
+        ),
+        ({"annotations": {"sf_layout": "colmajor"}}, "supports sf_layout='rowmajor'"),
         ({"k_start_offset": 32, "gran_a": 64, "gran_b": 64}, "k_start .* multiple of 64"),
         ({"sf_dtype": "int16"}, "takes SFA as uint32"),
         ({"sf_scope": "local.fragment"}, "from shared or global memory"),
@@ -2046,7 +2102,15 @@ def test_xpu_gemm_blockscaled_codegen():
 def test_xpu_gemm_blockscaled_rejects(kwargs, match):
     """Unsupported block-scaled GEMMs fail with the reason; none falls back
     to a GEMM that would drop the scales."""
-    args = {"dtype": "float8_e4m3fn", "sf_dtype": "uint32", "gran_a": 32, "gran_b": 32, "k_start_offset": 0, "sf_scope": "shared"}
+    args = {
+        "dtype": "float8_e4m3fn",
+        "sf_dtype": "uint32",
+        "gran_a": 32,
+        "gran_b": 32,
+        "k_start_offset": 0,
+        "sf_scope": "shared",
+        "annotations": None,
+    }
     args.update(kwargs)
     func = _blockscaled_gemm(
         256,
@@ -2061,9 +2125,102 @@ def test_xpu_gemm_blockscaled_rejects(kwargs, match):
         args["gran_b"],
         k_start_offset=args["k_start_offset"],
         sf_scope=args["sf_scope"],
+        annotations=args["annotations"],
     )
     with pytest.raises(Exception, match=match):
         _lower_source(func)
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize(
+    "sf_dtype,bk,trans_B,sf_shared",
+    [
+        ("uint32", 64, True, True),
+        ("uint32", 128, False, False),
+        ("uint8", 64, False, True),
+        ("uint8", 128, True, False),
+        ("float8_e4m3fn", 64, True, False),
+        ("float8_e4m3fn", 128, False, True),
+    ],
+)
+def test_xpu_gemm_blockscaled_nvfp4(sf_dtype, bk, trans_B, sf_shared):
+    """nvfp4: fp4 with an e4m3 scale per 16 K, in each scale format, B layout
+    and scale location. The scaled fp16 operands are exact."""
+    M, N, K = 256, 256, 512
+    inputs, ref = _blockscaled_inputs(M, N, K, "float4_e2m1fn", sf_dtype, 16, 16, trans_B)
+    func = _blockscaled_gemm(M, N, K, 128, 128, bk, "float4_e2m1fn", sf_dtype, 16, 16, trans_B, sf_shared)
+    kernel = tilelang.compile(func, target="xpu")
+    c = torch.empty(M, N, device="xpu")
+    kernel(*inputs, c)
+    torch.testing.assert_close(c.cpu(), ref, rtol=1e-5, atol=1e-5 * ref.abs().max().item())
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("sf_dtype", ["uint32", "uint8", "float8_e4m3fn"])
+def test_xpu_gemm_blockscaled_nvfp4_codes(sf_dtype):
+    """Special e4m3 scale codes, one row of A each against ones: zero, the
+    smallest subnormal, the largest finite (448), NaN (0x7F, and 0xFF, whose
+    sign ue4m3 ignores), and a negative float8_e4m3fn scale."""
+    M, N, K = 128, 16, 64
+    a = torch.full((M, K // 2), 0x22, dtype=torch.uint8)  # fp4 1.0 pairs
+    b = torch.full((N, K // 2), 0x22, dtype=torch.uint8)
+    codes_a = torch.full((M, K // 16), 0x38)  # 1.0
+    codes_a[1], codes_a[2, 0], codes_a[3, 1], codes_a[4, 2], codes_a[5, 3] = 0, 0x01, 0x7E, 0x7F, 0xFF
+    codes_a[6, 0] = 0xB8  # -1.0 for float8_e4m3fn, 1.0 for ue4m3
+    sfa, va = _nvfp4_scales(codes_a, sf_dtype)
+    sfb, _ = _nvfp4_scales(torch.full((N, K // 16), 0x38), sf_dtype)
+    func = _blockscaled_gemm(M, N, K, 128, 16, 64, "float4_e2m1fn", sf_dtype, 16, 16, sf_shared=False)
+    kernel = tilelang.compile(func, target="xpu")
+    c = torch.empty(M, N, device="xpu")
+    kernel(a.to("xpu"), b.to("xpu"), sfa.to("xpu"), sfb.to("xpu"), c)
+    ref = (va.repeat_interleave(16, 1).sum(1, keepdim=True)).expand(M, N)
+    torch.testing.assert_close(c.cpu(), ref, rtol=0, atol=0, equal_nan=True)
+    assert c[2, 0].item() == 48 + 16 * 2.0**-9 and c[3, 0].item() == 48 + 16 * 448
+    assert c[4].isnan().all() and c[5].isnan().all()
+    assert c[6, 0].item() == (32 if sf_dtype == "float8_e4m3fn" else 64)
+
+
+def test_xpu_gemm_blockscaled_nvfp4_codegen():
+    """nvfp4 scales the converted fp16 operands before the DPAS: no partial
+    products or per-step scaling."""
+    src = _lower_source(_blockscaled_gemm(256, 256, 512, 128, 128, 64, "float4_e2m1fn", "uint32", 16, 16))
+    assert "tl::fp4_scale_a_half(" in src and "tl::fp4_scale_b_half(" in src and "tl::e4m3_scale_half<false>(" in src
+    assert "tl::dpas_scale_accumulate(" not in src and "tl::dpas_m8n16k32_converted_scaled(" not in src
+    src = _lower_source(_blockscaled_gemm(256, 256, 512, 128, 128, 64, "float4_e2m1fn", "float8_e4m3fn", 16, 16))
+    assert "tl::e4m3_scale_half<true>(" in src
+
+
+def _fp4_byte_roundtrip(n=16):
+    """Scalar fp4 to and from a byte, as examples/dequantize_gemm/quantize/
+    nvfp4.py packs fp4 codes: codes[i] = reinterpret(cast(x[i], fp4)), and
+    y[i] = reinterpret(codes[i] & 0xF, fp4) as float32."""
+
+    @T.prim_func
+    def main(X: T.Tensor((n,), T.float32), Codes: T.Tensor((n,), T.uint8), Y: T.Tensor((n,), T.float32)):
+        with T.Kernel(1, threads=n):
+            tx = T.get_thread_binding()
+            Codes[tx] = T.reinterpret(T.cast(X[tx], T.float4_e2m1fn), T.uint8)
+            Y[tx] = T.cast(T.reinterpret(Codes[tx], T.float4_e2m1fn), T.float32)
+
+    return main
+
+
+def test_xpu_fp4_byte_reinterpret_codegen():
+    src = _lower_source(_fp4_byte_roundtrip())
+    assert ".bits)" in src and "fp4_e2_t::from_bits(" in src
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_fp4_byte_reinterpret():
+    """Every fp4 value goes to its e2m1 code and back."""
+    x = E2M1_VALUES.clone()
+    kernel = tilelang.compile(_fp4_byte_roundtrip(), target="xpu")
+    codes = torch.empty(16, dtype=torch.uint8, device="xpu")
+    y = torch.empty(16, device="xpu")
+    kernel(x.to("xpu"), codes, y)
+    assert torch.equal(codes.cpu()[:8], torch.arange(8, dtype=torch.uint8))
+    assert torch.equal(codes.cpu()[9:], torch.arange(9, 16, dtype=torch.uint8))
+    assert torch.equal(y.cpu(), x)
 
 
 def _philox4x32_10(ctr, key):

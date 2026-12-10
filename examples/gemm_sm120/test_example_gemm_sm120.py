@@ -3,9 +3,8 @@ import tilelang.testing
 import sm120_nvfp4_blockscaled_gemm
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_ge(12, 0)
-@tilelang.testing.requires_cuda_compute_version_lt(13, 0)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(12, 0)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(13, 0, mode="lt")
 def test_example_sm120_nvfp4_blockscaled_gemm():
     for out_dtype in ("bfloat16", "float32"):
         sm120_nvfp4_blockscaled_gemm.main(

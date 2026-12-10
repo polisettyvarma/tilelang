@@ -241,10 +241,11 @@ class GemmXPUDpas(GemmBase):
         clear_accum = self.clear_accum
         # Block-scaled: the DPAS accumulate a segment of K steps into P.
         bs = self._block_scale(emitter)
-        # Scales applied per K step to each tile's products, or per segment
-        # to a partial accumulator P of the whole C.
-        per_step = bs is not None and bs.per_step
-        partial = bs is not None and not bs.per_step
+        # Scales applied per K step to each tile's products, per segment to
+        # a partial accumulator P of the whole C, or to the converted
+        # operands (nvfp4).
+        mode = None if bs is None else bs.mode
+        per_step, partial, scaled_operands = mode == "step", mode == "partial", mode == "operands"
         c_size = emitter.warp_rows * emitter.warp_cols * emitter.local_size_out
         # A register operand is indexed by the K step, so unroll the K loop to
         # keep those indices constant; otherwise IGC may move the fragment to
@@ -306,12 +307,16 @@ class GemmXPUDpas(GemmBase):
             emitter.ldmatrix_a(A_local, A_region, ki, block_io=block_io, base_offset=half * a_size)
             if fp8:
                 emitter.fp8_to_half_a(A_local, half * a_size, A_half, half * a_half_size)
+            if scaled_operands:
+                bs.scale_a(A_half, half * a_half_size, ki)
 
         @T.macro
         def load_b(B_local, B_half, ki, j_start, group, block_io, slot):
             emitter.ldmatrix_b(B_local, B_region, ki, j_start, group, block_io=block_io, slot=slot)
             if fp8:
                 emitter.fp8_to_half_b(B_local, slot, group, B_half)
+            if scaled_operands:
+                bs.scale_b(B_half, slot, group, j_start, ki)
 
         def a_base(half):
             return half * (a_half_size if fp8 else a_size)
