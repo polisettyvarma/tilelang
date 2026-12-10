@@ -163,6 +163,12 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
   for large e5m2 GEMMs, 128x128x64 tiles with 256 threads and
   `T.use_swizzle(4)` are fastest (80-85 TFLOPS on a B60, up to 5% over
   the best tile without a swizzle).
+  B's row pitch matters too: with N not a multiple of 128 (fp16/bf16), a
+  128x128 tile runs at about a third of its speed (M = K = 8064, N = 8000:
+  30 TFLOPS against 84 at N = 8064), since the memory system serves B's rows
+  more slowly at such pitches and small tiles read B many times. 256x256
+  tiles with 512 threads read B half as often and stay at 80-85 TFLOPS
+  (oneDNN's speed) on those shapes.
   `tl.xpu_default_swizzle=False` turns the default off. By
   default, a `T.copy` from global to shared memory that only
   feeds a `T.gemm` is removed and the GEMM reads the global tile with 2D
