@@ -36,6 +36,8 @@ GEMM as A without data movement (P @ V in attention).
 
 from __future__ import annotations
 
+import functools
+
 import tilelang.language.common as T
 from tilelang import tvm as tvm
 from tvm import tirx
@@ -178,38 +180,52 @@ class DpasIntrinEmitter:
         return spanned[0] if spanned else ndim - 2
 
     # Set by the GEMM lowering for operands the global-operand pass marked as
-    # possibly reaching past the tensor's rows.
+    # possibly reaching past the tensor's rows or columns.
     zero_fill_rows_a = False
     zero_fill_rows_b = False
+    zero_fill_cols_a = False
+    zero_fill_cols_b = False
 
     @classmethod
-    def _tile_element(cls, region: BufferRegion, row: PrimExpr, col: PrimExpr, zero_fill_rows: bool = False) -> PrimExpr:
+    def _tile_element(
+        cls, region: BufferRegion, row: PrimExpr, col: PrimExpr, zero_fill_rows: bool = False, zero_fill_cols: bool = False
+    ) -> PrimExpr:
         """Element (row, col) of the tile ``region`` selects.
 
-        With ``zero_fill_rows`` (a global operand the global-operand pass
-        could not prove inside the tensor, such as varlen attention's last
-        tile of a sequence), a row outside the tensor reads as zero, as with
-        T.copy and 2D block loads.
+        With ``zero_fill_rows`` (``zero_fill_cols``), for a global operand the
+        global-operand pass could not prove inside the tensor, such as varlen
+        attention's last tile of a sequence or the last tiles of a GEMM of
+        symbolic size, a row (column) outside the tensor reads as zero, as
+        with T.copy and 2D block loads.
         """
         buf = region.buffer
         index = [r.min for r in region.region]
         row_dim = cls._row_dim(region)
         index[row_dim] = index[row_dim] + row
         index[-1] = index[-1] + col
-        if not zero_fill_rows or buf.scope() != "global":
+        if not (zero_fill_rows or zero_fill_cols) or buf.scope() != "global":
             return buf[tuple(index)]
         r, height = index[row_dim], buf.shape[row_dim]
-        in_bounds = tirx.And(r >= 0, r < height)
+        c, cols = index[-1], buf.shape[-1]
         # tl::load_guarded checks the row and addresses the element in
         # 32-bit arithmetic from the surface's base pointer. Indexing the
         # buffer instead, an unbounded row (varlen's cu_seqlens offset) makes
         # the index legalizer widen every address to 64 bits: 14 KB of spill
         # in varlen attention's fallback, and a slower hot path beside it.
+        # A surface of symbolic size may not fit in 32 bits.
         surface = cls._block_io_surface(region)
         if surface is not None:
             esize, _, rows, pitch, base = surface
-            if rows * (pitch // esize) < 1 << 31:
-                return tirx.call_extern(buf.dtype, "tl::load_guarded", base, pitch // esize, rows, r, index[-1])
+            if isinstance(rows, int) and isinstance(pitch, int) and rows * (pitch // esize) < 1 << 31:
+                if zero_fill_cols:
+                    return tirx.call_extern(buf.dtype, "tl::load_guarded_2d", base, pitch // esize, rows, cols, r, c)
+                return tirx.call_extern(buf.dtype, "tl::load_guarded", base, pitch // esize, rows, r, c)
+        conds = []
+        if zero_fill_rows:
+            conds += [r >= 0, r < height]
+        if zero_fill_cols:
+            conds += [c >= 0, c < cols]
+        in_bounds = functools.reduce(tirx.And, conds)
         return tirx.if_then_else(in_bounds, buf[tuple(index)], tirx.const(0, buf.dtype))
 
     @classmethod
@@ -221,28 +237,38 @@ class DpasIntrinEmitter:
         pitch is the row dimension's stride, so dimensions between the two
         (heads in [batch, seq, heads, dim]) just widen it. The indices of the
         other dimensions are folded into the base pointer.
+
+        Width, height and pitch are ints for a static shape and PrimExprs
+        where the shape is symbolic. Only the static ones are checked here;
+        block_io_checks checks the others as the kernel runs.
         """
         buf = region.buffer
         ndim = len(buf.shape)
         if buf.scope() != "global" or ndim < 2 or len(region.region) != ndim:
             return None
-        if not all(isinstance(d, tirx.IntImm) for d in buf.shape):
-            return None
         row_dim = cls._row_dim(region)
         if row_dim is None:
             return None
-        shape = [int(d) for d in buf.shape]
+        shape = [int(d) if isinstance(d, tirx.IntImm) else d for d in buf.shape]
         # Row-major and contiguous: no strides, or exactly the compact ones.
         compact = [1] * ndim
         for d in range(ndim - 2, -1, -1):
             compact[d] = compact[d + 1] * shape[d + 1]
         strides = list(buf.strides)
-        if strides and not (all(isinstance(st, tirx.IntImm) for st in strides) and [int(st) for st in strides] == compact):
-            return None
+        if strides:
+            analyzer = tvm.arith.Analyzer()
+            if not all(analyzer.can_prove_equal(st, c) for st, c in zip(strides, compact)):
+                return None
         esize = tvm.DataType(buf.dtype).bits // 8
         rows, cols = shape[row_dim], shape[-1]
         width, pitch = cols * esize, compact[row_dim] * esize
-        if esize not in (1, 2, 4) or width < 64 or width % 16 != 0 or pitch % 16 != 0 or pitch >= 1 << 24 or rows >= 1 << 24:
+        if esize not in (1, 2, 4):
+            return None
+        if isinstance(width, int) and (width < 64 or width % 16 != 0):
+            return None
+        if isinstance(pitch, int) and (pitch % 16 != 0 or pitch >= 1 << 24):
+            return None
+        if isinstance(rows, int) and rows >= 1 << 24:
             return None
         if ndim == 2:
             base = buf.data
@@ -375,7 +401,7 @@ class DpasIntrinEmitter:
         """Fill this K step's A staging array (see the module docstring).
 
         With ``block_io`` a global operand that qualifies uses 2D block loads,
-        with no alignment check: the caller checks block_io_bases once. The
+        with no alignment check: the caller checks block_io_checks once. The
         tiles go ``base_offset`` elements into the array (the second half of
         a software-pipelined GEMM's double-size array).
         """
@@ -390,8 +416,8 @@ class DpasIntrinEmitter:
 
         def element(row, col):
             if transposed:
-                return self._tile_element(region, col, row, self.zero_fill_rows_a)
-            return self._tile_element(region, row, col, self.zero_fill_rows_a)
+                return self._tile_element(region, col, row, self.zero_fill_rows_a, self.zero_fill_cols_a)
+            return self._tile_element(region, row, col, self.zero_fill_rows_a, self.zero_fill_cols_a)
 
         mode = self._block_io_mode(region, transposed, "A") if block_io else None
         if mode is not None:
@@ -495,20 +521,29 @@ class DpasIntrinEmitter:
         8-bit, 2 of 16-bit or 1 of 32-bit."""
         return self._largest_divisor(n_tiles, {1: (4, 2, 1), 2: (2, 1)}.get(esize, (1,)))
 
-    def block_io_bases(self, A_region, B_region) -> list:
-        """Base pointers of the operands ldmatrix_a/b read with 2D block
-        loads (None for a register operand). Block loads need a 64-byte
-        aligned base, which only the running kernel can check: the surface
-        cannot be widened to absorb a skew, since rows are contiguous and the
-        width must not exceed the pitch."""
-        bases = []
+    def block_io_checks(self, A_region, B_region) -> list:
+        """The runtime checks the operands ldmatrix_a/b read with 2D block
+        loads need (pass None for a register operand).
+
+        Block loads need a 64-byte aligned base, which only the running
+        kernel can check (tl::block_io_aligned): the surface cannot be
+        widened to absorb a skew, since rows are contiguous and the width
+        must not exceed the pitch. A surface of symbolic size also has its
+        sizes checked (tl::block_io_ok).
+        """
+        checks = []
         for which, obj, transposed in (("A", A_region, self.a_transposed), ("B", B_region, self.b_transposed)):
             if obj is None:
                 continue
             region = self._legalize_to_buffer_region(obj)
-            if self._block_io_mode(region, transposed, which) is not None:
-                bases.append(self._block_io_surface(region)[4])
-        return bases
+            if self._block_io_mode(region, transposed, which) is None:
+                continue
+            _, width, height, pitch, base = self._block_io_surface(region)
+            if all(isinstance(v, int) for v in (width, height, pitch)):
+                checks.append(tirx.call_pure_extern("bool", "tl::block_io_aligned", base))
+            else:
+                checks.append(tirx.call_pure_extern("bool", "tl::block_io_ok", base, width, height, pitch))
+        return checks
 
     # Registers (64-byte GRFs) for the accumulator and a staged B slab, of
     # the 256 a thread has with the large register file.
@@ -579,8 +614,8 @@ class DpasIntrinEmitter:
 
         def element(row, col):
             if transposed:
-                return self._tile_element(region, col, row, self.zero_fill_rows_b)
-            return self._tile_element(region, row, col, self.zero_fill_rows_b)
+                return self._tile_element(region, col, row, self.zero_fill_rows_b, self.zero_fill_cols_b)
+            return self._tile_element(region, row, col, self.zero_fill_rows_b, self.zero_fill_cols_b)
 
         mode = self._block_io_mode(region, transposed, "B") if block_io else None
         if mode is not None:
@@ -740,7 +775,9 @@ class DpasIntrinEmitter:
         # One macro per operand, with the base pointer captured by the
         # closure: a macro loop variable bound to a Buffer would rename it.
         def make(which, base, esize, width, height, pitch, base0, base1, k_on_cols, split, rows_each, n_r, n_c, h, w_elems, count):
-            fn = f"tl::block_prefetch_2d<{esize}, {w_elems}, {h}, {count}>"
+            # A surface of symbolic size is checked by the prefetch itself.
+            sized = "" if all(isinstance(v, int) for v in (width, height, pitch)) else "_sized"
+            fn = f"tl::block_prefetch_2d{sized}<{esize}, {w_elems}, {h}, {count}>"
             tile_cols = w_elems * count
 
             @T.macro

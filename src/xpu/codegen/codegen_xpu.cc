@@ -229,9 +229,17 @@ private:
     if (op->op.same_as(builtin::call_extern()) && !op->args.empty()) {
       if (const auto *name = op->args[0].as<StringImmNode>()) {
         static const std::unordered_set<std::string> kReadOnly = {
-            "tl::block_load_2d",           "tl::block_load_2d_vnni",
-            "tl::block_load_2d_transpose", "tl::block_prefetch_2d",
-            "tl::block_io_aligned",        "tl::load_guarded"};
+            "tl::block_load_2d",
+            "tl::block_load_2d_vnni",
+            "tl::block_load_2d_transpose",
+            "tl::block_prefetch_2d",
+            "tl::block_prefetch_2d_sized",
+            "tl::block_io_aligned",
+            "tl::block_io_ok",
+            "tl::load_guarded",
+            "tl::load_guarded_2d",
+            "tl::load_guarded_cold",
+            "tl::load_guarded_2d_cold"};
         if (kReadOnly.count(name->value)) {
           // The pointer arguments are only read.
           PostOrderVisit(
@@ -317,8 +325,9 @@ private:
 // fp16, and over 15 tiles the swizzle moved e5m2 by -11% to +8% with no
 // pattern by tile (it helps the fastest one, 128x128x64 / 256 threads, which
 // the README suggests with T.use_swizzle(4)).
-// Buffer sizes come from the kernel's global decl_buffers; one of unknown
-// size keeps the default order.
+// Buffer sizes come from the kernel's global decl_buffers. When B's size is
+// symbolic, the kernel compares it with 16 MB as it starts (dynamic M, N, K
+// fp16 8192^3: 38 -> 82 TFLOPS).
 class WorkGroupOrderAnalyzer : public StmtExprVisitor {
 public:
   static bool PreferYFirst(const PrimFunc &f) {
@@ -328,24 +337,41 @@ public:
   }
 
   // The row-panel width to rasterize work-groups with when the kernel does
-  // not choose an order itself, or 0 (see above).
-  static int DefaultSwizzlePanel(const PrimFunc &f) {
+  // not choose an order itself, or 0 (see above). With a symbolic size,
+  // *condition is set to when the panels apply.
+  static int DefaultSwizzlePanel(const PrimFunc &f,
+                                 std::optional<PrimExpr> *condition) {
     constexpr int kPanel = 4;
     constexpr int64_t kMinStreamedBytes = int64_t{16} << 20;
+    *condition = std::nullopt;
     const WorkGroupOrderAnalyzer analyzer = Analyze(f);
     if (analyzer.swizzled_ || analyzer.grid_y_ == 1 || analyzer.grid_x_ == 1 ||
         !analyzer.streamed_x_ || !analyzer.streamed_y_) {
       return 0;
     }
-    int64_t bytes = 0;
+    std::optional<PrimExpr> bytes;
     for (const VarNode *var : analyzer.streamed_x_vars_) {
-      auto it = analyzer.bytes_.find(var);
-      if (it == analyzer.bytes_.end() || analyzer.float8_.count(var)) {
+      std::optional<PrimExpr> size;
+      if (auto it = analyzer.bytes_.find(var); it != analyzer.bytes_.end()) {
+        size = it->second;
+      } else if (auto it = analyzer.surface_bytes_.find(var);
+                 it != analyzer.surface_bytes_.end()) {
+        size = it->second;
+      }
+      if (!size || analyzer.float8_.count(var)) {
         return 0;
       }
-      bytes += it->second;
+      bytes = bytes ? bytes.value() + size.value() : size.value();
     }
-    return bytes > kMinStreamedBytes ? kPanel : 0;
+    arith::Analyzer simplifier;
+    if (const auto *imm = simplifier.Simplify(bytes.value()).as<IntImmNode>()) {
+      return imm->value > kMinStreamedBytes ? kPanel : 0;
+    }
+    // The flattened buffer's size is an int32 product (n * k): one that
+    // overflows can only leave the default order.
+    *condition =
+        bytes.value() > make_const(DataType::Int(64), kMinStreamedBytes);
+    return kPanel;
   }
 
 private:
@@ -354,6 +380,15 @@ private:
     for (const tirx::Var &param : f->params) {
       if (param.dtype().is_handle()) {
         analyzer.globals_.insert(param.get());
+        if (const auto *ptr = param->type_annotation.as<PointerTypeNode>()) {
+          if (const auto *prim = ptr->element_type.as<PrimTypeNode>()) {
+            if (prim->dtype.is_float8()) {
+              analyzer.float8_.insert(param.get());
+            }
+          }
+        }
+      } else {
+        analyzer.params_.insert(param.get());
       }
     }
     analyzer(f->body);
@@ -363,13 +398,22 @@ private:
   void VisitStmt_(const DeclBufferNode *op) final {
     const Buffer &buf = op->buffer;
     if (globals_.count(buf->data.get())) {
-      int64_t elems = 1;
+      // Sizes built from kernel parameters only, so that the kernel can
+      // compute them as it starts.
+      PrimExpr bytes = make_const(DataType::Int(64), buf->dtype.bytes());
+      bool known = true;
       for (const PrimExpr &dim : buf->shape) {
-        const auto *imm = dim.as<IntImmNode>();
-        elems = imm != nullptr && elems >= 0 ? elems * imm->value : -1;
+        PostOrderVisit(dim, [&](const ffi::ObjectRef &node) {
+          if (const auto *var = node.as<VarNode>()) {
+            known = known && params_.count(var);
+          } else if (node.as<BufferLoadNode>() || node.as<CallNode>()) {
+            known = false;
+          }
+        });
+        bytes = bytes * cast(DataType::Int(64), dim);
       }
-      if (elems >= 0) {
-        bytes_[buf->data.get()] = elems * buf->dtype.bytes();
+      if (known) {
+        bytes_[buf->data.get()] = bytes;
       }
       if (buf->dtype.is_float8()) {
         float8_.insert(buf->data.get());
@@ -410,6 +454,7 @@ private:
   }
 
   void VisitExpr_(const CallNode *op) final {
+    RecordSurface(op);
     // A call naming a global buffer (a block load's base pointer, an
     // atomic's address) is one access over all of its arguments.
     const VarNode *global = nullptr;
@@ -446,6 +491,53 @@ private:
     StmtExprVisitor::VisitStmt_(op);
   }
 
+  // A 2D block load or prefetch gives the size of its surface, height x
+  // pitch: the size of a global whose decl_buffer is gone (one that only
+  // block I/O and tl::load_guarded read).
+  void RecordSurface(const CallNode *op) {
+    if (!op->op.same_as(builtin::call_extern()) || op->args.empty()) {
+      return;
+    }
+    const auto *name = op->args[0].as<StringImmNode>();
+    if (name == nullptr) {
+      return;
+    }
+    size_t base = 0;
+    const std::string callee = name->value;
+    if (callee.rfind("tl::block_load_2d", 0) == 0) {
+      base = 3;
+    } else if (callee.rfind("tl::block_prefetch_2d", 0) == 0) {
+      base = 1;
+    } else {
+      return;
+    }
+    if (op->args.size() < base + 4) {
+      return;
+    }
+    const VarNode *global = nullptr;
+    PostOrderVisit(op->args[base], [&](const ffi::ObjectRef &node) {
+      const auto *var = node.as<VarNode>();
+      if (global == nullptr && var != nullptr && globals_.count(var)) {
+        global = var;
+      }
+    });
+    bool known = global != nullptr;
+    for (size_t i = base + 2; i <= base + 3; ++i) {
+      PostOrderVisit(op->args[i], [&](const ffi::ObjectRef &node) {
+        if (const auto *var = node.as<VarNode>()) {
+          known = known && params_.count(var);
+        } else if (node.as<BufferLoadNode>() || node.as<CallNode>()) {
+          known = false;
+        }
+      });
+    }
+    if (known) {
+      surface_bytes_.emplace(global,
+                             cast(DataType::Int(64), op->args[base + 2]) *
+                                 cast(DataType::Int(64), op->args[base + 3]));
+    }
+  }
+
   // An access to the global `buffer` at `address`.
   void Record(const PrimExpr &address, const VarNode *buffer) {
     if (loops_.empty()) {
@@ -474,7 +566,9 @@ private:
   std::unordered_set<const VarNode *> loops_;
   // Bytes of each global of static size, and the globals streamed by
   // blockIdx.x.
-  std::unordered_map<const VarNode *, int64_t> bytes_;
+  std::unordered_map<const VarNode *, PrimExpr> bytes_;
+  std::unordered_map<const VarNode *, PrimExpr> surface_bytes_;
+  std::unordered_set<const VarNode *> params_;
   std::unordered_set<const VarNode *> float8_;
   std::unordered_set<const VarNode *> streamed_x_vars_;
   const VarNode *bx_{nullptr};
@@ -695,7 +789,8 @@ void CodeGenTileLangXPU::AddFunction(const GlobalVar &gvar, const PrimFunc &f) {
       tvm::transform::PassContext::Current()
               ->GetConfig<Bool>(tl::kXPUDefaultSwizzle, Bool(true))
               .value()
-          ? WorkGroupOrderAnalyzer::DefaultSwizzlePanel(f)
+          ? WorkGroupOrderAnalyzer::DefaultSwizzlePanel(
+                f, &default_swizzle_condition_)
           : 0;
   default_swizzle_block_.clear();
   linear_group_.clear();
@@ -796,9 +891,21 @@ void CodeGenTileLangXPU::BindThreadIndex(const IterVar &iv) {
       if (default_swizzle_block_.empty()) {
         default_swizzle_block_ = name_supply_->FreshName("__tl_block");
         PrintIndent();
-        stream << "const tl::BlockIndex " << default_swizzle_block_
-               << " = tl::rasterization2DRow<" << default_swizzle_panel_
-               << ">(__tl_item);\n";
+        stream << "const tl::BlockIndex " << default_swizzle_block_ << " = ";
+        if (default_swizzle_condition_) {
+          // Row-major order unless B outgrows L2 (DefaultSwizzlePanel).
+          stream << "(" << PrintExpr(default_swizzle_condition_.value())
+                 << ") ? ";
+        }
+        stream << "tl::rasterization2DRow<" << default_swizzle_panel_
+               << ">(__tl_item)";
+        if (default_swizzle_condition_) {
+          stream << " : tl::BlockIndex{static_cast<unsigned int>("
+                    "__tl_item.get_group(2)), static_cast<unsigned int>("
+                    "__tl_item.get_group(1)), static_cast<unsigned int>("
+                    "__tl_item.get_group(0))}";
+        }
+        stream << ";\n";
       }
       var_idmap_[iv->var.get()] =
           CastFromTo(default_swizzle_block_ + (tag[9] == 'x' ? ".x" : ".y"),

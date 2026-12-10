@@ -11,13 +11,16 @@
  *       if (tl::block_io_aligned(Q) && tl::block_io_aligned(K)) { ... }
  *       else { ... }
  *
+ * (A tensor of symbolic shape is checked with tl::block_io_ok, which also
+ * checks the surface's sizes.)
+ *
  * Even when only the first branch ever runs, IGC allocates registers for
  * both, and the fallback keeps the hot loop from being scheduled as tightly
  * (attention on BMG: 34.8 vs 37.7 TFLOPS). When a kernel has two or more
- * such GEMMs and every checked pointer is uniform over the work-group (built
- * from kernel parameters and work-group indices only), this pass moves all
- * the checks to the top of the kernel body, below its launch attributes and
- * allocations:
+ * such GEMMs, or one of symbolic size, and every checked value is uniform
+ * over the work-group (built from kernel parameters and work-group indices
+ * only), this pass moves all the checks to the top of the kernel body, below
+ * its launch attributes and allocations:
  *
  *     if (all checks) { body, every check true } else { body, every check false
  * }
@@ -48,7 +51,12 @@ using namespace tirx;
 
 namespace {
 
-constexpr const char *kAlignedCheck = "tl::block_io_aligned";
+// tl::block_io_aligned(base) checks a static surface's base;
+// tl::block_io_ok(base, width, height, pitch) also checks the sizes of a
+// symbolic one.
+bool IsCheckName(const std::string &name) {
+  return name == "tl::block_io_aligned" || name == "tl::block_io_ok";
+}
 
 // Appends the leaves of `cond` if it is a conjunction of alignment checks.
 bool CollectChecks(const PrimExpr &cond, std::vector<PrimExpr> *checks) {
@@ -57,11 +65,11 @@ bool CollectChecks(const PrimExpr &cond, std::vector<PrimExpr> *checks) {
   }
   const auto *call = cond.as<CallNode>();
   if (call == nullptr || !call->op.same_as(builtin::call_pure_extern()) ||
-      call->args.size() != 2) {
+      call->args.empty()) {
     return false;
   }
   const auto *name = call->args[0].as<StringImmNode>();
-  if (name == nullptr || name->value != kAlignedCheck) {
+  if (name == nullptr || !IsCheckName(name->value)) {
     return false;
   }
   checks->push_back(cond);
@@ -95,7 +103,7 @@ private:
         if (call->op.same_as(builtin::call_pure_extern()) &&
             !call->args.empty()) {
           if (const auto *name = call->args[0].as<StringImmNode>()) {
-            found = found || name->value == kAlignedCheck;
+            found = found || IsCheckName(name->value);
           }
         }
       }
@@ -124,13 +132,67 @@ private:
   bool aligned_;
 };
 
+// Makes the per-element loads of each alignment check's fallback branch
+// out-of-line calls (tl::load_guarded_cold): for a single GEMM, whose
+// fallback stays in its K loop, the inline guards disturb IGC's schedule of
+// the block-load branch (fp16 8000 x 8064 x 8064: 48 vs 84 TFLOPS). Not for
+// attention's two GEMMs, which the calls slow down (varlen forward: up to
+// 14%).
+class ColdFallback : public StmtExprMutator {
+private:
+  Stmt VisitStmt_(const IfThenElseNode *op) final {
+    std::vector<PrimExpr> leaves;
+    if (!CollectChecks(op->condition, &leaves) || !op->else_case) {
+      return StmtExprMutator::VisitStmt_(op);
+    }
+    in_fallback_ = true;
+    Stmt else_case = VisitStmt(op->else_case.value());
+    in_fallback_ = false;
+    return IfThenElse(op->condition, VisitStmt(op->then_case), else_case,
+                      op->span);
+  }
+
+  PrimExpr VisitExpr_(const CallNode *op) final {
+    PrimExpr expr = StmtExprMutator::VisitExpr_(op);
+    const auto *call = expr.as<CallNode>();
+    if (!in_fallback_ || !call->op.same_as(builtin::call_extern()) ||
+        call->args.empty()) {
+      return expr;
+    }
+    const auto *name = call->args[0].as<StringImmNode>();
+    if (name == nullptr || (name->value != "tl::load_guarded" &&
+                            name->value != "tl::load_guarded_2d")) {
+      return expr;
+    }
+    ffi::Array<PrimExpr> args = call->args;
+    args.Set(0, StringImm(std::string(name->value) + "_cold"));
+    return Call(call->dtype, call->op, args, call->span);
+  }
+
+  bool in_fallback_ = false;
+};
+
 Stmt Version(const Stmt &body,
              const std::unordered_set<const VarNode *> &uniform) {
   CheckCollector collector;
   collector(body);
   // With a single checked GEMM, its own branch is as good: versioning
-  // measured 3-8% slower for int8 A x B and fp16 A^T x B^T at 4096^3.
-  if (collector.conditions.size() < 2 || collector.mixed) {
+  // measured 3-8% slower for int8 A x B and fp16 A^T x B^T at 4096^3, and
+  // 18% (fp16 A x B, 90 vs 74 TFLOPS). Unless a check is a size check: a
+  // GEMM of symbolic size is faster versioned (fp16 4096^3 with M, N and K
+  // symbolic: 86 vs 59 TFLOPS).
+  bool sized = false;
+  for (const PrimExpr &check : collector.checks) {
+    const auto *name = check.as<CallNode>()->args[0].as<StringImmNode>();
+    sized = sized || name->value == "tl::block_io_ok";
+  }
+  if (collector.mixed) {
+    return body;
+  }
+  if (collector.conditions.size() == 1 && !sized) {
+    return ColdFallback()(body);
+  }
+  if (collector.conditions.size() < 2 && !sized) {
     return body;
   }
   std::vector<PrimExpr> unique;

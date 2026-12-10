@@ -1593,6 +1593,10 @@ def test_xpu_default_swizzle_for_large_gemms():
     assert "rasterization2D" not in _lower_source(_softmax())
     assert "rasterization2D" not in _lower_source(_gemm(8192, 8192, 8192, 128, 128, 64, "float8_e5m2"))
     assert raster in _lower_source(_gemm(8192, 8192, 8192, 128, 128, 64, T.int8, accum=T.int32))
+    # B read only by block loads and guarded per-element loads (no buffer
+    # left to give its size): sized from the block loads' surface.
+    src = _lower_source(_gemm(8064, 8000, 8064, 128, 128, 32, T.float16))
+    assert "tl::load_guarded_2d_cold(B" in src and raster in src
 
 
 @tilelang.testing.requires_xpu
@@ -2092,13 +2096,12 @@ def test_xpu_direct_output_copies_partial_tile():
     "case,a_global,b_global",
     [
         ("int8_trans_A", False, True),  # int8 A^T cannot use block loads: keeps its shared buffer
-        ("partial_N", True, False),  # 200 columns: B tiles leave the tensor along its columns
         ("fp32", False, False),  # FMA GEMM
     ],
 )
 def test_xpu_gemm_global_operands_pass_declines(case, a_global, b_global):
     kw = {"int8_trans_A": {"trans_A": True, "accum": T.int32}}.get(case, {})
-    N = 200 if case == "partial_N" else 256
+    N = 256
     dtype = {"fp32": T.float32, "int8_trans_A": T.int8}.get(case, T.float16)
     BK = 64 if dtype == T.int8 else 32
     src = _lower_source(_gemm(256, N, 256, 64, 64, BK, dtype, **kw), GLOBAL_OPERANDS)
@@ -3066,14 +3069,127 @@ def test_xpu_gemm_global_operands_pass_unbounded_rows():
     # Q's tile start is unknown, so its rows may leave the tensor: still
     # rewritten (block loads read such rows as zero), and the per-element
     # fallback guards them. K's tile is in bounds and unguarded.
+    # The GEMM is the kernel's only one, so its fallback stays in the loop
+    # and reads out of line (tl::load_guarded_cold).
     src = _lower_source(_offset_scores(), GLOBAL_OPERANDS)
     assert "group_local_memory" not in src
     assert "tl::block_load_2d<2, 16, 16, 1>(A_local" in src
-    assert "tl::load_guarded(Q, 64, 256," in src
-    assert "tl::load_guarded(K" not in src
-    # Likewise a GEMM whose last row tile is partial (M = 200).
+    assert "tl::load_guarded_cold(Q, 64, 256," in src
+    assert "tl::load_guarded" not in src.replace("tl::load_guarded_cold(Q", "")
+    # Likewise a GEMM whose last row tile is partial (M = 200), and one whose
+    # last column tile is (N = 200): B's columns are guarded too.
     src = _lower_source(_gemm(200, 256, 256, 64, 64, 32, T.float16), GLOBAL_OPERANDS)
-    assert "tl::block_load_2d<" in src and "tl::load_guarded(A, 256, 200," in src
+    assert "tl::block_load_2d<" in src and "tl::load_guarded_cold(A, 256, 200," in src
+    src = _lower_source(_gemm(256, 200, 256, 64, 64, 32, T.float16), GLOBAL_OPERANDS)
+    assert "group_local_memory" not in src and "tl::block_load_2d_vnni<" in src
+    assert "tl::load_guarded_2d_cold(B, 200, 256, 200," in src
+
+
+def _dyn_gemm(dtype=T.float16, accum=T.float32, trans_A=False, trans_B=False, BM=128, BN=128, BK=32, threads=128):
+    """C = A @ B with symbolic M, N and K, as in examples/dynamic_shape."""
+    M, N, K = T.dynamic("m"), T.dynamic("n"), T.dynamic("k")
+    a_shape, a_tile = ((K, M), (BK, BM)) if trans_A else ((M, K), (BM, BK))
+    b_shape, b_tile = ((N, K), (BN, BK)) if trans_B else ((K, N), (BK, BN))
+
+    @T.prim_func
+    def main(A: T.Tensor(a_shape, dtype), B: T.Tensor(b_shape, dtype), C: T.Tensor((M, N), accum)):
+        with T.Kernel(T.ceildiv(N, BN), T.ceildiv(M, BM), threads=threads) as (bx, by):
+            As = T.alloc_shared(a_tile, dtype)
+            Bs = T.alloc_shared(b_tile, dtype)
+            Cl = T.alloc_fragment((BM, BN), accum)
+            T.clear(Cl)
+            for k in T.Pipelined(T.ceildiv(K, BK), num_stages=3):
+                if trans_A:
+                    T.copy(A[k * BK, by * BM], As)
+                else:
+                    T.copy(A[by * BM, k * BK], As)
+                if trans_B:
+                    T.copy(B[bx * BN, k * BK], Bs)
+                else:
+                    T.copy(B[k * BK, bx * BN], Bs)
+                T.gemm(As, Bs, Cl, transpose_A=trans_A, transpose_B=trans_B)
+            T.copy(Cl, C[by * BM, bx * BN])
+
+    return main
+
+
+def test_xpu_gemm_global_operands_pass_symbolic_shapes():
+    # Symbolic M, N and K: the operands still come from global memory. The
+    # kernel checks the surfaces' sizes as it starts (tl::block_io_ok), once,
+    # choosing between a copy of the body with block loads and one with
+    # guarded per-element loads; prefetches check the sizes themselves.
+    src = _lower_source(_dyn_gemm())
+    assert "group_local_memory" not in src
+    check = "if (tl::block_io_ok(A, (k * 2), m, (k * 2)) && tl::block_io_ok(B, (n * 2), k, (n * 2))) {"
+    assert src.count(check) == 1 and src.index(check) < src.index("for (int k_1 = 0;")
+    assert "tl::block_load_2d<2, 16, 16, 1>(A_local, 0, A, (k * 2), m, (k * 2)," in src
+    assert "tl::block_load_2d_vnni<2, 16, 16, 2>(B_local" in src
+    assert "tl::block_prefetch_2d_sized<" in src and "tl::block_prefetch_2d<" not in src
+    # Both rows and columns of each operand may leave the tensor.
+    assert re.search(r"< m\) & \([^;]*< k\)\)\) \{\n\s*condval = A\[", src)
+    assert re.search(r"< k\) & \([^;]*< n\)\)\) \{\n\s*condval_1 = B\[", src)
+    # B's size is symbolic: the kernel rasterizes in row panels only when it
+    # is over 16 MB.
+    assert "> (int64_t)16777216)) ? tl::rasterization2DRow<4>(__tl_item) : tl::BlockIndex{" in src
+    # A transposed operand, and int8.
+    src = _lower_source(_dyn_gemm(trans_A=True, trans_B=True))
+    assert "tl::block_load_2d_transpose<" in src and "tl::block_io_ok(A, (m * 2), k, (m * 2))" in src
+    src = _lower_source(_dyn_gemm(T.int8, T.int32, trans_B=True, BK=64))
+    assert "tl::block_load_2d<1," in src and "tl::block_io_ok(B, k, n, k)" in src
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize(
+    "dtype,accum,trans_A,trans_B",
+    [
+        (T.float16, T.float32, False, False),
+        (T.bfloat16, T.float32, False, False),
+        (T.float16, T.float32, True, False),
+        (T.bfloat16, T.float32, False, True),
+        (T.float16, T.float32, True, True),
+        (T.int8, T.int32, False, True),
+    ],
+)
+def test_xpu_gemm_symbolic_shapes_runs(dtype, accum, trans_A, trans_B):
+    # Block loads where the sizes allow them, per-element loads where they do
+    # not: K = 36 gives a 72-byte pitch, not a multiple of 16; K = 8 rows of
+    # 16 bytes, under 64; skew = 1 misaligns A.
+    int8 = dtype == T.int8
+    kernel = tilelang.compile(_dyn_gemm(dtype, accum, trans_A, trans_B, BK=64 if int8 else 32), target="xpu")
+    tdtype = {T.float16: torch.float16, T.bfloat16: torch.bfloat16, T.int8: torch.int8}[dtype]
+
+    def rand(shape, skew=0):
+        n = shape[0] * shape[1]
+        if int8:
+            flat = torch.randint(-4, 4, (n + skew,), device="xpu", dtype=torch.int8)
+        else:
+            flat = torch.randn(n + skew, device="xpu", dtype=tdtype)
+        return flat[skew:].view(shape)
+
+    for M, N, K, skew in [(256, 256, 256, 0), (1000, 776, 336, 0), (129, 130, 36, 0), (64, 64, 8, 0), (300, 256, 64, 1)]:
+        a = rand((K, M) if trans_A else (M, K), skew)
+        b = rand((N, K) if trans_B else (K, N))
+        c = torch.empty(M, N, device="xpu", dtype=torch.int32 if int8 else torch.float32)
+        kernel(a, b, c)
+        ref = (a.t() if trans_A else a).float() @ (b.t() if trans_B else b).float()
+        torch.testing.assert_close(c.float(), ref, atol=0 if int8 else 0.1, rtol=0 if int8 else 1e-2)
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("skew", [0, 8])
+@pytest.mark.parametrize("trans_B", [False, True])
+def test_xpu_gemm_global_operands_pass_unbounded_cols_runs(skew, trans_B):
+    # N = 200 and K = 72: tiles run past B's (and, with K, A's) columns. skew
+    # = 8 elements moves A and B off the 64-byte alignment of block loads, so
+    # the out-of-line per-element fallback runs.
+    M, N, K = 256, 200, 72
+    kernel = tilelang.compile(_gemm(M, N, K, 64, 64, 32, T.float16, trans_B=trans_B), target="xpu", out_idx=[2])
+    assert "group_local_memory" not in kernel.get_kernel_source()
+    b_shape = (N, K) if trans_B else (K, N)
+    a = torch.randn(M * K + skew, device="xpu", dtype=torch.float16)[skew:].view(M, K)
+    b = torch.randn(b_shape[0] * b_shape[1] + skew, device="xpu", dtype=torch.float16)[skew:].view(b_shape)
+    ref = a.float() @ (b.t() if trans_B else b).float()
+    torch.testing.assert_close(kernel(a, b), ref, atol=0.1, rtol=1e-2)
 
 
 def test_xpu_short_circuit_codegen():

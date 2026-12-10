@@ -194,11 +194,13 @@ class GemmXPUDpas(GemmBase):
                 raise ValueError(f"xpu.dpas needs {name} in global memory, shared memory or registers, got {buf.scope()}")
         emitter = self._make_emitter(target, thread_bounds.extent, thread_var=thread_var)
         # GemmGlobalOperands marks operands whose tile may reach past the
-        # tensor's rows (varlen attention): their per-element fallback must
-        # read those rows as zero, as block loads and T.copy do.
+        # tensor's rows (varlen attention) or columns (symbolic sizes): their
+        # per-element fallback must read those elements as zero, as block
+        # loads and T.copy do.
         annotations = getattr(self.gemm_node, "annotations", None) or {}
-        emitter.zero_fill_rows_a = bool(annotations.get("xpu_unbounded_rows_a", False))
-        emitter.zero_fill_rows_b = bool(annotations.get("xpu_unbounded_rows_b", False))
+        for which in ("a", "b"):
+            for dim in ("rows", "cols"):
+                setattr(emitter, f"zero_fill_{dim}_{which}", bool(annotations.get(f"xpu_unbounded_{dim}_{which}", False)))
         # Block reads only where layout inference kept this GEMM's layout.
         for name, (buf, layout) in self._slm_layouts(emitter).items():
             kept = layout_map.get(buf)
@@ -219,9 +221,9 @@ class GemmXPUDpas(GemmBase):
         # the array has room for all of them.
         a_size = emitter.warp_rows * emitter.stage_size_a
         b_size = emitter.warp_cols * emitter.stage_size_b
-        bases = emitter.block_io_bases(None if a_in_regs else A_region, None if b_in_regs else B_region)
+        checks = emitter.block_io_checks(None if a_in_regs else A_region, None if b_in_regs else B_region)
         # Pure, so LoopUnswitching can lift the check out of enclosing loops.
-        aligned = functools.reduce(tirx.And, [tirx.call_pure_extern("bool", "tl::block_io_aligned", b) for b in bases]) if bases else None
+        aligned = functools.reduce(tirx.And, checks) if checks else None
         k_steps = emitter.k_tiles
         clear_accum = self.clear_accum
         # A register operand is indexed by the K step, so unroll the K loop to

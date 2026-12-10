@@ -166,7 +166,11 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
   `tl.xpu_default_swizzle=False` turns the default off. By
   default, a `T.copy` from global to shared memory that only
   feeds a `T.gemm` is removed and the GEMM reads the global tile with 2D
-  block loads and prefetches (`tl.xpu_gemm_global_operands`). A
+  block loads and prefetches (`tl.xpu_gemm_global_operands`). Tensors of
+  symbolic shape (`T.dynamic`) are read the same way: the kernel checks
+  their sizes as it starts and uses per-element loads where block loads
+  cannot address them (a row under 64 bytes, a pitch not a multiple of
+  16 bytes). A
   `T.Pipelined` loop whose copies were all removed runs unpipelined: XPU has
   no asynchronous copies, and the GEMM prefetches its next tiles instead.
 - **Shared memory** is the work-group's shared local memory (SLM), 128 KB on

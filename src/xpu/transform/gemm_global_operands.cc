@@ -24,14 +24,17 @@
  *    except other copies reading it, and the source indices do not read
  *    memory;
  *  - the source region is provably inside the tensor, except along the
- *    tile's row dimension: a T.copy reads a row outside the tensor as zero,
- *    and so do 2D block loads and the GEMM's per-element fallback (as in
- *    varlen attention, whose last tile of a sequence can run past the end).
- *    A copy given another out-of-bounds value (T.annotate_safe_value) must
- *    stay in bounds;
+ *    tile's rows and columns: a T.copy reads an element outside the tensor
+ *    as zero, and so do 2D block loads and the GEMM's per-element fallback
+ *    (as in varlen attention, whose last tile of a sequence can run past the
+ *    end, or a GEMM of symbolic size, whose last tiles can). A copy given
+ *    another out-of-bounds value (T.annotate_safe_value) must stay in
+ *    bounds;
  *  - each GEMM selects xpu.dpas, and the source tensor qualifies for 2D
- *    block loads (row-major, static shape, 8-, 16- or 32-bit (tfloat32)
- *    elements, rows of at least 64 bytes and a multiple of 16): the copy
+ *    block loads (row-major and contiguous, 8-, 16- or 32-bit (tfloat32)
+ *    elements, rows of at least 64 bytes and a multiple of 16; the sizes
+ *    of a symbolic shape are checked as the kernel runs, falling back to
+ *    per-element loads): the copy
  *    spans the last dimension and at most one other, the tile's rows, and
  *    indexes the rest (batch, head), as in Q[b, s0 : s0 + BM, h, :] of a
  *    [batch, seq, heads, dim] tensor;
@@ -91,54 +94,56 @@ bool ReadsMemory(const PrimExpr &expr) {
 // Mirrors DpasIntrinEmitter._block_io_surface (dpas_macro_generator.py):
 // whether 2D block loads can read the matrices whose rows run along
 // dimension `row_dim` of `buf` and whose columns are its last dimension
-// (row-major, static shape, contiguous). The pitch is the row dimension's
-// stride, so dimensions between the two, such as heads in
-// [batch, seq, heads, dim], are allowed.
+// (row-major, contiguous). The pitch is the row dimension's stride, so
+// dimensions between the two, such as heads in [batch, seq, heads, dim], are
+// allowed. Sizes that are symbolic are checked as the kernel runs
+// (tl::block_io_ok), the GEMM falling back to per-element loads; only the
+// constant ones are checked here.
 bool QualifiesForBlockIO(const Buffer &buf, size_t row_dim) {
   const size_t ndim = buf->shape.size();
   if (ndim < 2 || row_dim + 1 >= ndim || buf->dtype.lanes() != 1) {
     return false;
   }
-  std::vector<int64_t> shape;
-  for (const PrimExpr &dim : buf->shape) {
-    const auto *imm = dim.as<IntImmNode>();
-    if (imm == nullptr) {
-      return false;
-    }
-    shape.push_back(imm->value);
-  }
+  arith::Analyzer analyzer;
   if (!buf->strides.empty()) {
-    int64_t compact = 1;
+    PrimExpr compact = make_const(buf->shape[0].dtype(), 1);
     for (size_t d = ndim; d-- > 0;) {
-      const auto *stride = buf->strides[d].as<IntImmNode>();
-      if (stride == nullptr || stride->value != compact) {
+      if (!analyzer.CanProveEqual(buf->strides[d], compact)) {
         return false;
       }
-      compact *= shape[d];
+      compact = compact * buf->shape[d];
     }
   }
   const int64_t esize = buf->dtype.bytes();
-  const int64_t width = shape[ndim - 1] * esize;
-  int64_t pitch = esize;
+  if (esize != 1 && esize != 2 && esize != 4) {
+    return false;
+  }
+  PrimExpr width =
+      buf->shape[ndim - 1] * make_const(buf->shape[0].dtype(), esize);
+  PrimExpr pitch = make_const(buf->shape[0].dtype(), esize);
   for (size_t d = row_dim + 1; d < ndim; ++d) {
-    pitch *= shape[d];
+    pitch = pitch * buf->shape[d];
   }
   constexpr int64_t kLimit = int64_t{1} << 24;
-  return (esize == 1 || esize == 2 || esize == 4) && width >= 64 &&
-         width % 16 == 0 && pitch % 16 == 0 && pitch < kLimit &&
-         shape[row_dim] < kLimit;
+  const auto *w = analyzer.Simplify(width).as<IntImmNode>();
+  const auto *p = analyzer.Simplify(pitch).as<IntImmNode>();
+  const auto *rows = buf->shape[row_dim].as<IntImmNode>();
+  return (w == nullptr || (w->value >= 64 && w->value % 16 == 0)) &&
+         (p == nullptr || (p->value % 16 == 0 && p->value < kLimit)) &&
+         (rows == nullptr || rows->value < kLimit);
 }
 
 // Replaces operand `slot` of the GEMMs that read `shared` with `region`.
-// With `unbounded_rows`, the region may reach past the tensor's rows; the
-// GEMM is annotated (xpu_unbounded_rows_a / _b) so that its per-element
-// fallback reads those rows as zero, as T.copy and block loads do.
+// With `unbounded_rows` (`unbounded_cols`), the region may reach past the
+// tensor's rows (columns); the GEMM is annotated (xpu_unbounded_rows_a / _b,
+// xpu_unbounded_cols_a / _b) so that its per-element fallback reads those
+// elements as zero, as T.copy and block loads do.
 class GemmOperandReplacer : public StmtExprMutator {
 public:
   GemmOperandReplacer(const Buffer &shared, PrimExpr region,
-                      bool unbounded_rows)
+                      bool unbounded_rows, bool unbounded_cols)
       : shared_(shared), region_(std::move(region)),
-        unbounded_rows_(unbounded_rows) {}
+        unbounded_rows_(unbounded_rows), unbounded_cols_(unbounded_cols) {}
 
 private:
   Stmt VisitStmt_(const EvaluateNode *op) final {
@@ -157,6 +162,11 @@ private:
                                           : "xpu_unbounded_rows_b",
                                 Bool(true));
         }
+        if (unbounded_cols_) {
+          node->annotations.Set(slot == 0 ? "xpu_unbounded_cols_a"
+                                          : "xpu_unbounded_cols_b",
+                                Bool(true));
+        }
       }
     }
     return Evaluate(new_call);
@@ -165,6 +175,7 @@ private:
   const Buffer &shared_;
   PrimExpr region_;
   bool unbounded_rows_;
+  bool unbounded_cols_;
 };
 
 // The GEMM calls anywhere inside a statement.
@@ -297,7 +308,8 @@ private:
     const BufferRegion src = NormalizeToBufferRegion(src_arg);
     const BufferRegion dst = NormalizeToBufferRegion(copy.value()->args[1]);
     bool unbounded_rows = false;
-    if (!SourceQualifies(src, dst, &unbounded_rows)) {
+    bool unbounded_cols = false;
+    if (!SourceQualifies(src, dst, &unbounded_rows, &unbounded_cols)) {
       return false;
     }
     const Buffer &shared = dst->buffer;
@@ -353,7 +365,8 @@ private:
       }
     }
 
-    GemmOperandReplacer replacer(shared, src_arg, unbounded_rows);
+    GemmOperandReplacer replacer(shared, src_arg, unbounded_rows,
+                                 unbounded_cols);
     for (size_t j = i + 1; j <= last; ++j) {
       (*seq)[j] = replacer((*seq)[j]);
     }
@@ -362,9 +375,10 @@ private:
   }
 
   // Whether the copy `src` -> `dst` can be replaced by reading `src` in
-  // the GEMM; *unbounded_rows tells whether its rows may leave the tensor.
+  // the GEMM; *unbounded_rows (*unbounded_cols) tells whether its rows
+  // (columns) may leave the tensor.
   bool SourceQualifies(const BufferRegion &src, const BufferRegion &dst,
-                       bool *unbounded_rows) {
+                       bool *unbounded_rows, bool *unbounded_cols) {
     const Buffer &sbuf = src->buffer;
     const Buffer &dbuf = dst->buffer;
     const size_t ndim = sbuf->shape.size();
@@ -401,11 +415,13 @@ private:
       if (in_bounds) {
         continue;
       }
-      // Rows outside the tensor read as zero either way (see above).
-      if (d != row_dim || custom_oob_.count(sbuf->data.get())) {
+      // Rows and columns outside the tensor read as zero either way (see
+      // above).
+      if ((d != row_dim && d + 1 != ndim) ||
+          custom_oob_.count(sbuf->data.get())) {
         return false;
       }
-      *unbounded_rows = true;
+      *(d == row_dim ? unbounded_rows : unbounded_cols) = true;
     }
     return true;
   }

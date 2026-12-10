@@ -59,6 +59,23 @@ TL_DEVICE bool block_io_aligned(const void *p) {
   return (reinterpret_cast<uintptr_t>(p) & 63) == 0;
 }
 
+// Whether 2D block I/O can address a surface of symbolic size: rows of at
+// least 64 bytes and a multiple of 16, a pitch that is a multiple of 16, and
+// sizes below 2^24.
+TL_DEVICE bool block_io_sizes_ok(int width_bytes, int height, int pitch_bytes) {
+  constexpr int kLimit = 1 << 24;
+  return width_bytes >= 64 && width_bytes % 16 == 0 &&
+         width_bytes <= pitch_bytes && pitch_bytes % 16 == 0 &&
+         pitch_bytes < kLimit && height > 0 && height < kLimit;
+}
+
+// block_io_sizes_ok, and an aligned base.
+TL_DEVICE bool block_io_ok(const void *p, int width_bytes, int height,
+                           int pitch_bytes) {
+  return block_io_aligned(p) &&
+         block_io_sizes_ok(width_bytes, height, pitch_bytes);
+}
+
 // Load into dst[dst_offset ...]. width_bytes / pitch_bytes describe the whole
 // matrix; x is in elements, y in rows.
 template <int ESIZE, int W, int H, int C, typename T>
@@ -117,6 +134,20 @@ TL_DEVICE void block_prefetch_2d(const void *base, int width_bytes, int height,
       reinterpret_cast<uintptr_t>(base) & ~static_cast<uintptr_t>(63));
   __spirv_Subgroup2DBlockPrefetchINTEL(ESIZE, W, H, C, aligned, width_bytes,
                                        height, pitch_bytes, int2{x, y});
+}
+
+// block_prefetch_2d of a surface of symbolic size. Sizes block I/O cannot
+// address prefetch the first 64 bytes instead (one row, already in the
+// matrix), so the prefetch needs no branch on the sizes and stays outside
+// the GEMM's check, as a static surface's does.
+template <int ESIZE, int W, int H, int C>
+TL_DEVICE void block_prefetch_2d_sized(const void *base, int width_bytes,
+                                       int height, int pitch_bytes, int x,
+                                       int y) {
+  const bool ok = block_io_sizes_ok(width_bytes, height, pitch_bytes);
+  block_prefetch_2d<ESIZE, W, H, C>(base, ok ? width_bytes : 64,
+                                    ok ? height : 1, ok ? pitch_bytes : 64,
+                                    ok ? x : 0, ok ? y : 0);
 }
 
 // Reads of DPAS operand tiles from shared local memory (SLM), one message
@@ -198,6 +229,37 @@ TL_DEVICE T load_guarded(const T *base, int pitch, int height, int y, int x) {
   const T value = base[row * pitch + x];
   return static_cast<unsigned>(y) < static_cast<unsigned>(height) ? value
                                                                   : T(0);
+}
+
+// load_guarded that also reads columns outside [0, width) as zero.
+template <typename T>
+TL_DEVICE T load_guarded_2d(const T *base, int pitch, int height, int width,
+                            int y, int x) {
+  const int row = y < 0 ? 0 : (y < height ? y : height - 1);
+  const int col = x < 0 ? 0 : (x < width ? x : width - 1);
+  const T value = base[row * pitch + col];
+  return static_cast<unsigned>(y) < static_cast<unsigned>(height) &&
+                 static_cast<unsigned>(x) < static_cast<unsigned>(width)
+             ? value
+             : T(0);
+}
+
+// load_guarded and load_guarded_2d out of line, for a per-element fallback
+// that stays beside the block loads of a GEMM's K loop
+// (src/xpu/transform/unswitch_block_io_alignment.cc): inline, its guards
+// disturb IGC's schedule of the block-load branch (fp16 8000 x 8064 x 8064:
+// 48 vs 84 TFLOPS).
+template <typename T>
+__attribute__((noinline)) T load_guarded_cold(const T *base, int pitch,
+                                              int height, int y, int x) {
+  return load_guarded(base, pitch, height, y, x);
+}
+
+template <typename T>
+__attribute__((noinline)) T load_guarded_2d_cold(const T *base, int pitch,
+                                                 int height, int width, int y,
+                                                 int x) {
+  return load_guarded_2d(base, pitch, height, width, y, x);
 }
 
 } // namespace tl
