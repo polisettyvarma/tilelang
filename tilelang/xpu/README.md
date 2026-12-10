@@ -164,7 +164,11 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
   GEMMs with an fp32 accumulator run on fp16 DPAS: BMG has no fp8 DPAS, so
   each tile is converted to fp16 after loading, exactly. e5m2 runs at fp16
   speed; e4m3's conversion costs ALU time, at about a quarter of it. Both A
-  and B take the same fp8 type, as on CUDA. A GEMM without `T.use_swizzle`
+  and B take the same fp8 type, as on CUDA. fp4 (`float4_e2m1fn`, packed
+  two per byte) GEMMs with an fp32 accumulator are converted the same way,
+  exactly: A·Bᵀ runs at 36-45 TFLOPS at 4096^3 (256x128x32 tiles with 256
+  threads fastest), bound by the conversion; with a row-major B, whose
+  nibbles are gathered from shared memory one by one, at 15-21. A GEMM without `T.use_swizzle`
   whose B is over 16 MB runs as with `T.use_swizzle(4)`, so that
   work-groups running together share B's tiles in L2: 4-15% faster for
   fp16, bf16 and int8, and up to 80% with 128x128 tiles. fp8 GEMMs keep the

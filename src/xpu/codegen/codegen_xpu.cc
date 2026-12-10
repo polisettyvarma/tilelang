@@ -1170,8 +1170,38 @@ std::string NibbleValue(const std::string &bits, DataType t) {
 
 } // namespace
 
+// A unit-stride ramp's base, for a vector access of a local fp4 array.
+// Those hold one fp4_e2_t per byte, but CodeGenC accesses fp4 vectors element
+// by element through an index vector, which for 32 lanes is an int32x32 the
+// XPU backend cannot declare.
+static bool LocalFp4VectorBase(const DataType &t, const PrimExpr &index,
+                               PrimExpr *base) {
+  if (!t.is_float4_e2m1fn() || t.lanes() == 1) {
+    return false;
+  }
+  const auto *ramp = index.as<RampNode>();
+  if (ramp == nullptr || !is_one(ramp->stride)) {
+    return false;
+  }
+  *base = ramp->base;
+  return true;
+}
+
 void CodeGenTileLangXPU::VisitExpr_(const BufferLoadNode *op,
                                     std::ostream &os) { // NOLINT(*)
+  PrimExpr fp4_base;
+  if (!IsPackedInt4(op->buffer.get()) && op->indices.size() == 1 &&
+      LocalFp4VectorBase(op->dtype, op->indices[0], &fp4_base)) {
+    const std::string vid = GetVarID(op->buffer->data.get());
+    const std::string b = SSAGetID(PrintExpr(fp4_base), fp4_base.dtype());
+    PrintType(op->dtype, os);
+    os << "{{";
+    for (int i = 0; i < op->dtype.lanes(); ++i) {
+      os << (i ? ", " : "") << vid << "[" << b << " + " << i << "]";
+    }
+    os << "}}";
+    return;
+  }
   if (!IsPackedInt4(op->buffer.get())) {
     CodeGenC::VisitExpr_(op, os);
     return;
@@ -1253,6 +1283,19 @@ void CodeGenTileLangXPU::VisitStmt_(const BufferStoreNode *op) {
         << "Store to non-flat memory not supported.";
     PrintPackedInt4Store(op->buffer.get(), op->value.dtype(), op->indices[0],
                          op->value);
+    return;
+  }
+  PrimExpr fp4_base;
+  if (op->indices.size() == 1 &&
+      LocalFp4VectorBase(op->value.dtype(), op->indices[0], &fp4_base)) {
+    const std::string vid = GetVarID(op->buffer->data.get());
+    const std::string b = SSAGetID(PrintExpr(fp4_base), fp4_base.dtype());
+    const std::string v = SSAGetID(PrintExpr(op->value), op->value.dtype());
+    for (int i = 0; i < op->value.dtype().lanes(); ++i) {
+      PrintIndent();
+      stream << vid << "[" << b << " + " << i << "] = " << v << "[" << i
+             << "];\n";
+    }
     return;
   }
   const auto *load = op->value.as<BufferLoadNode>();

@@ -282,7 +282,8 @@ class GemmXPUDpas(GemmBase):
             return 1 if fallback else emitter.b_group_tiles(B_region, block_io=block_io)
 
         warp_cols = emitter.warp_cols
-        fp8 = emitter.fp8
+        # fp8 and fp4 operands are converted to fp16 once loaded.
+        fp8 = emitter.converted
         # fp8 tiles are converted to fp16 DPAS operands once loaded, into
         # these arrays (the same tile slots, two fp16 operands per tile).
         a_half_size = emitter.warp_rows * emitter.half_size_a

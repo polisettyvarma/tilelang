@@ -1835,6 +1835,48 @@ def test_xpu_fp8_gemm_codegen():
     assert "tl::dpas_" not in _lower_source(_gemm(256, 256, 256, 128, 128, 64, "float8_e4m3fn", a_regs=True))
 
 
+E2M1_VALUES = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6])
+
+
+def _pack_fp4(codes):
+    """fp4 codes packed two per byte along the last dim, the even one low."""
+    return (codes[..., ::2] | (codes[..., 1::2] << 4)).to(torch.uint8)
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("operands", ["global", "shared"])
+@pytest.mark.parametrize("trans_A,trans_B", [(False, False), (False, True), (True, False), (True, True)])
+def test_xpu_fp4_gemm(trans_A, trans_B, operands):
+    """fp4 (e2m1) T.gemm with an fp32 accumulator runs on fp16 DPAS, exactly,
+    from global and from shared memory, for every code."""
+    M, N, K = 256, 256, 512
+    ca = torch.randint(0, 16, (K, M) if trans_A else (M, K))
+    cb = torch.randint(0, 16, (N, K) if trans_B else (K, N))
+    a = E2M1_VALUES[ca].T if trans_A else E2M1_VALUES[ca]
+    b = E2M1_VALUES[cb].T if trans_B else E2M1_VALUES[cb]
+    kernel = tilelang.compile(
+        _gemm(M, N, K, 64, 64, 64, T.float4_e2m1fn, trans_A=trans_A, trans_B=trans_B),
+        target="xpu",
+        pass_configs=SHARED_OPERANDS if operands == "shared" else None,
+    )
+    assert "tl::fp4_a_to_half(" in kernel.get_kernel_source()
+    c = torch.empty(M, N, device="xpu")
+    kernel(_pack_fp4(ca).to("xpu"), _pack_fp4(cb).to("xpu"), c)
+    torch.testing.assert_close(c.cpu(), a @ b, rtol=0, atol=0)
+
+
+def test_xpu_fp4_gemm_codegen():
+    """fp4 tiles are staged packed, block loaded from global and read from
+    shared memory with sub-group reads, and converted once per tile to fp16
+    operands; fp4 with an fp16 accumulator keeps FMA."""
+    src = _lower_source(_gemm(256, 256, 256, 128, 128, 64, T.float4_e2m1fn, trans_B=True))
+    assert "tl::fp4_a_to_half(" in src and "tl::fp4_b_to_half(" in src and "tl::dpas_m8n16k16(" in src
+    assert "tl::block_load_2d<1, 16, 32, 1>(" in src and "tl::block_load_2d_transpose<4, 16>(" in src
+    src = _lower_source(_gemm(256, 256, 256, 128, 128, 64, T.float4_e2m1fn, trans_B=True), SHARED_OPERANDS)
+    assert "tl::slm_block_read<" in src and "tl::slm_lane_read<" in src
+    assert "tl::dpas_" not in _lower_source(_gemm(256, 256, 256, 128, 128, 64, T.float4_e2m1fn, accum=T.float16))
+
+
 def _philox4x32_10(ctr, key):
     """Philox4x32-10 of four 32-bit counter words and two key words."""
     mask = 0xFFFFFFFF

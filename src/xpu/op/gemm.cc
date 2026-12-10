@@ -7,7 +7,9 @@
  * and tl::dpas_m8n16k8 for tfloat32). It needs fp16/bf16 operands with an
  * fp32 (or same-type) fragment accumulator, int8 or int4 with int32 or
  * tfloat32 with fp32, each operand in global memory, shared memory or
- * (untransposed) registers; int4 not in registers. Everything else uses
+ * (untransposed) registers; int4 not in registers. fp8 and fp4 with fp32
+ * run on fp16 DPAS, each tile converted after loading, operands not in
+ * registers. Everything else uses
  * scalar FMA on the vector engines
  * ("xpu.fma").
  */
@@ -71,8 +73,10 @@ std::string DpasRejection(const GemmNode &op, int block_size, Target target) {
   // fp8 (e4m3 or e5m2) is staged like int8 and each tile converted to fp16
   // (tl::fp8_a_to_half / tl::fp8_b_to_half): two tl::dpas_m8n16k16 per 32 K,
   // with fp32 accumulation.
-  auto is_fp8 = [](DataType t) {
-    return t.is_float8_e4m3fn() || t.is_float8_e4m3() || t.is_float8_e5m2();
+  // fp4 (e2m1) is converted the same way, 32 K per step.
+  auto is_fp8 = [](DataType t) { // fp8 or fp4
+    return t.is_float8_e4m3fn() || t.is_float8_e4m3() || t.is_float8_e5m2() ||
+           t.is_float4_e2m1fn();
   };
   auto has_dpas_form = [&](DataType t) {
     return t == DataType::Float(16) || t == DataType::BFloat(16) ||
@@ -98,7 +102,7 @@ std::string DpasRejection(const GemmNode &op, int block_size, Target target) {
     k_dim = kDpasKInt8;
     // Register fp8 operands would need their own fragment layout.
     if (IsFragmentBuffer(op.a_) || IsFragmentBuffer(op.b_)) {
-      return "fp8 operands are in registers (fragments)";
+      return "fp8 / fp4 operands are in registers (fragments)";
     }
   } else if ((in == DataType::Float(16) || in == DataType::BFloat(16)) &&
              (c == DataType::Float(32) || c == in)) {

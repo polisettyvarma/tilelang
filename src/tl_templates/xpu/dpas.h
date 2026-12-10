@@ -221,6 +221,74 @@ TL_DEVICE void fp8_b_to_half(half_t *dst, int dst_offset, const int *src,
   __builtin_memcpy(dst + dst_offset, h, sizeof(h));
 }
 
+namespace detail {
+
+typedef _Float16 fp4_half2 __attribute__((ext_vector_type(2)));
+
+// Two fp16 values from the e2m1 codes in bits 12-15 and 28-31 of `w` (the
+// other bits are ignored). An arithmetic shift right by 3 of each 16-bit half
+// keeps the sign at bit 15 and moves the exponent / mantissa bits to bits
+// 9-11; masking gives fp16 values 2^-14 times the e2m1 ones (codes 0 and 1
+// subnormal), which one multiply by 2^14 makes exact.
+TL_DEVICE fp4_half2 fp4_top_codes_to_half2(uint32_t w) {
+  typedef short short2v __attribute__((ext_vector_type(2)));
+  const short2v bits =
+      (__builtin_bit_cast(short2v, w) >> 3) & static_cast<short>(0x8E00);
+  return __builtin_bit_cast(fp4_half2, bits) * static_cast<_Float16>(16384.0f);
+}
+
+// The 4 values of nibble j and nibble k of both 16-bit halves of `w`, as
+// (low j, low k) and (high j, high k).
+template <int J, int K>
+TL_DEVICE void fp4_nibble_pairs(uint32_t w, uint32_t *lo, uint32_t *hi) {
+  const fp4_half2 a = fp4_top_codes_to_half2(w << (12 - 4 * J));
+  const fp4_half2 b = fp4_top_codes_to_half2(w << (12 - 4 * K));
+  *lo = __builtin_bit_cast(uint32_t, __builtin_shufflevector(a, b, 0, 2));
+  *hi = __builtin_bit_cast(uint32_t, __builtin_shufflevector(a, b, 1, 3));
+}
+
+} // namespace detail
+
+// The 4-bit code of an fp4 (e2m1) value, for packing staged operands.
+template <typename T> TL_DEVICE uint32_t small_float_code(T v) {
+  return v.bits;
+}
+
+// fp4 (e2m1) operands for two fp16 DPAS per 32 K, as for fp8 with half the
+// bytes. They are loaded packed, two values per byte with the even K low:
+// an A tile as a[m] = A[m][2l] | A[m][2l + 1] << 4 (8 bytes), a B tile as
+// b[u] = B[8u][l] | ... | B[8u + 7][l] << 28 (4 x int32). The first DPAS
+// takes the even K, the second the odd ones, as for fp8: A's operands are
+// the low and high nibble of every a[m]; B's VNNI word w of DPAS s holds
+// K 4w + s and 4w + 2 + s, nibbles 4 (w % 2) + s and that + 2 of b[w / 2].
+// Every e2m1 value is exact in fp16.
+TL_DEVICE void fp4_a_to_half(half_t *dst, int dst_offset, const uint8_t *src,
+                             int src_offset) {
+  uint32_t w[2], h[8];
+  __builtin_memcpy(w, src + src_offset, sizeof(w));
+  TILELANG_PRAGMA_UNROLL
+  for (int i = 0; i < 2; ++i) {
+    // Rows 4i .. 4i + 3 are bytes 0 .. 3 of w[i]: in each 16-bit half the
+    // even row's nibbles are nibbles 0 (even K) and 1, the odd row's 2 and 3.
+    detail::fp4_nibble_pairs<0, 2>(w[i], &h[2 * i], &h[2 * i + 1]);
+    detail::fp4_nibble_pairs<1, 3>(w[i], &h[4 + 2 * i], &h[5 + 2 * i]);
+  }
+  __builtin_memcpy(dst + dst_offset, h, sizeof(h));
+}
+TL_DEVICE void fp4_b_to_half(half_t *dst, int dst_offset, const int *src,
+                             int src_offset) {
+  uint32_t w[4], h[16];
+  __builtin_memcpy(w, src + src_offset, sizeof(w));
+  TILELANG_PRAGMA_UNROLL
+  for (int u = 0; u < 4; ++u) {
+    // VNNI words 2u and 2u + 1 of DPAS s are nibbles s and s + 2 of the low
+    // and the high half of w[u].
+    detail::fp4_nibble_pairs<0, 2>(w[u], &h[2 * u], &h[2 * u + 1]);
+    detail::fp4_nibble_pairs<1, 3>(w[u], &h[8 + 2 * u], &h[9 + 2 * u]);
+  }
+  __builtin_memcpy(dst + dst_offset, h, sizeof(h));
+}
+
 // tfloat32: c[0..7] += A[8x8] * B[8x16] with fp32 accumulation. The inputs
 // are fp32 values; the hardware keeps their top 19 bits (sign, exponent and
 // 10 mantissa bits), truncating, as mma.sync does on CUDA. For lane l:

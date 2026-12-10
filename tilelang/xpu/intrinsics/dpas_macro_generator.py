@@ -73,6 +73,9 @@ class DpasIntrinEmitter:
         "float8_e4m3fn": (("float32",), 32, "tl::dpas_m8n16k16"),
         "float8_e4m3": (("float32",), 32, "tl::dpas_m8n16k16"),
         "float8_e5m2": (("float32",), 32, "tl::dpas_m8n16k16"),
+        # fp4 (e2m1) likewise, packed two per byte (tl::fp4_a_to_half /
+        # tl::fp4_b_to_half).
+        "float4_e2m1fn": (("float32",), 32, "tl::dpas_m8n16k16"),
     }
     FP8 = ("float8_e4m3fn", "float8_e4m3", "float8_e5m2")
 
@@ -124,6 +127,9 @@ class DpasIntrinEmitter:
         self.thread_var = thread_var
 
         self.fp8 = str(a_dtype) in self.FP8
+        self.fp4 = str(a_dtype) == "float4_e2m1fn"
+        # Operands converted to fp16 DPAS operands once loaded.
+        self.converted = self.fp8 or self.fp4
         self.fp8_e4m3 = "true" if str(a_dtype) != "float8_e5m2" else "false"
         # fp16 values per tile and lane of the converted fp8 operands: two
         # fp16 DPAS operands of 8 (A) and 16 (B) values.
@@ -147,11 +153,13 @@ class DpasIntrinEmitter:
         # fp8 is loaded and staged exactly like int8, int4 with twice the
         # values per word.
         self.int4 = str(a_dtype) == "int4"
-        self.packed = str(a_dtype) == "int8" or self.fp8 or self.int4
-        self.value_bits = 4 if self.int4 else 8
-        self.stage_a_dtype = "int16" if self.packed else str(a_dtype)
+        self.packed = str(a_dtype) == "int8" or self.fp8 or self.int4 or self.fp4
+        self.value_bits = 4 if self.int4 or self.fp4 else 8
+        # fp4 A holds one byte (two K) per row and lane: 32 K per step.
+        self.stage_a_dtype = ("uint8" if self.fp4 else "int16") if self.packed else str(a_dtype)
         self.stage_b_dtype = "int32" if self.packed else str(b_dtype)
-        self.stage_size_a = self.local_size_a * self.value_bits // 16 if self.packed else self.local_size_a
+        a_word_bits = 8 if self.fp4 else 16
+        self.stage_size_a = self.local_size_a * self.value_bits // a_word_bits if self.packed else self.local_size_a
         self.stage_size_b = k_dim * self.value_bits // 32 if self.packed else k_dim
 
     # Thread binding -----------------------------------------------------
@@ -366,7 +374,11 @@ class DpasIntrinEmitter:
         int4 with `bits` 4) into one `dtype` word."""
         word = None
         for t, v in enumerate(values):
-            if str(v.dtype) not in ("int8", "int4"):
+            if str(v.dtype) == "float4_e2m1fn":
+                # Not pure, so that loop vectorization keeps it scalar: a
+                # 32-lane uint32 code vector has no XPU type.
+                v = tirx.call_extern("uint32", "tl::small_float_code", v)
+            elif str(v.dtype) not in ("int8", "int4"):
                 v = tirx.reinterpret("uint8", v)
             part = tirx.Cast("uint32", v) & tirx.const((1 << bits) - 1, "uint32")
             if t:
@@ -421,7 +433,7 @@ class DpasIntrinEmitter:
             return None
         # A block read packs B into VNNI words byte by byte; int4 B needs
         # nibbles of eight rows per word.
-        if matrix == "B" and not transposed and self.int4:
+        if matrix == "B" and not transposed and self.value_bits == 4:
             return None
         rows, cols = (int(d) for d in buf.shape[-2:])
         k_extent, other = (rows, cols) if (matrix == "A") == transposed else (cols, rows)
@@ -487,8 +499,9 @@ class DpasIntrinEmitter:
             # the DPAS register of each 8-row tile in turn.
             rows_per_load = self._largest_divisor(warp_row_tiles, (32, 16, 8))
             loads = warp_row_tiles // rows_per_load
-            # (int4: 64 K are 32 bytes, as int8's 32.)
-            row_width = micro_k if self.tf32 else 32 if self.int4 else 16 * a_pack
+            # (int4: 64 K are 32 bytes, as int8's 32; fp4: 32 K, 16 bytes,
+            # one per lane.)
+            row_width = micro_k if self.tf32 else 32 if self.int4 else 16 if self.fp4 else 16 * a_pack
             dst_per_load = rows_per_load * stage_a // m_dim
             load = f"tl::block_load_2d<{esize}, {row_width}, {rows_per_load}, 1>"
         elif mode == "transpose" and tf32:
@@ -559,7 +572,7 @@ class DpasIntrinEmitter:
         if transposed and not tf32:
             slm_a = f"tl::slm_lane_read<{2 * m_dim}>"
         else:
-            slm_a = f"tl::slm_block_read<{'uint32_t' if tf32 else 'uint16_t'}, {stage_a}>"
+            slm_a = f"tl::slm_block_read<{'uint32_t' if tf32 else 'uint8_t' if self.fp4 else 'uint16_t'}, {stage_a}>"
 
         @T.macro
         def _slm_a(A_local_buf, thread_binding, ki):
@@ -690,8 +703,10 @@ class DpasIntrinEmitter:
         elif mode == "transpose":
             # B^T is N x K: lane l reads row n = l, all K of one DPAS step as
             # 8 words (the VNNI form), one tile per load.
-            words_per_k = 8 if self.int4 else 4 // esize
-            load = "tl::block_load_2d_transpose<8, 16>"
+            words_per_k = 8 if self.value_bits == 4 else 4 // esize
+            # Lane l gets the micro_k values of row l: 8 words (4 for fp4).
+            b_bits = self.value_bits if packed else tvm.DataType(self.b_dtype).bits
+            load = f"tl::block_load_2d_transpose<{micro_k * b_bits // 32}, 16>"
 
         @T.macro
         def _scalar_b(B_local_buf, thread_binding, ki):
@@ -894,7 +909,7 @@ class DpasIntrinEmitter:
         warp_rows, warp_cols, k_tiles = self.warp_rows, self.warp_cols, self.k_tiles
         group = warp_cols if n_tiles is None else n_tiles
         la, lb, lc = self.local_size_a, self.local_size_b, self.local_size_out
-        if self.fp8:
+        if self.converted:
             return self._dpas_fp8(A_buf, B_buf, C_local_buf, j_start, group, b_slot, a_offset_base)
         sa, sb = self.stage_size_a, self.stage_size_b
         a_is_fragment, b_is_fragment = is_fragment(A_buf), is_fragment(B_buf)
@@ -929,7 +944,7 @@ class DpasIntrinEmitter:
         """Convert the staged fp8 A tiles (ldmatrix_a at ``a_base``) to fp16
         DPAS operands in ``A_half`` from ``half_base`` on."""
         warp_rows, sa, ha = self.warp_rows, self.stage_size_a, self.half_size_a
-        fn = f"tl::fp8_a_to_half<{self.fp8_e4m3}>"
+        fn = "tl::fp4_a_to_half" if self.fp4 else f"tl::fp8_a_to_half<{self.fp8_e4m3}>"
 
         @T.macro
         def _convert(A_local, A_half):
@@ -942,7 +957,7 @@ class DpasIntrinEmitter:
         """Convert staged fp8 B tiles ``slot .. slot + n_tiles`` to fp16 DPAS
         operands in the same tile slots of ``B_half``."""
         sb, hb = self.stage_size_b, self.half_size_b
-        fn = f"tl::fp8_b_to_half<{self.fp8_e4m3}>"
+        fn = "tl::fp4_b_to_half" if self.fp4 else f"tl::fp8_b_to_half<{self.fp8_e4m3}>"
 
         @T.macro
         def _convert(B_local, B_half):
