@@ -1018,11 +1018,13 @@ void TVMFFIABIBuilder::BindDLTensors(
           make_zero(DataType::Handle()));
       if (host_mapped) {
         const auto *type = device_type.as<IntImmNode>();
-        ICHECK(type && (type->value == kDLCUDA || type->value == kDLExtDev))
-            << "Host-mapped buffers require a CUDA or Ascend device";
+        ICHECK(type && (type->value == kDLCUDA || type->value == kDLExtDev ||
+                        type->value == kDLOneAPI))
+            << "Host-mapped buffers require a CUDA, Ascend or XPU device";
         const char *host_mapped_pointer_func =
-            type->value == kDLCUDA ? "tl.cuda.get_host_mapped_pointer"
-                                   : "tl.ascend.get_host_mapped_pointer";
+            type->value == kDLCUDA     ? "tl.cuda.get_host_mapped_pointer"
+            : type->value == kDLOneAPI ? "tl.xpu.get_host_mapped_pointer"
+                                       : "tl.ascend.get_host_mapped_pointer";
         data_ptr = Call(DataType::Handle(), builtin::tvm_call_packed(),
                         {StringImm(host_mapped_pointer_func), data_ptr});
       }

@@ -450,8 +450,9 @@ MakePackedAPI(PrimFunc func,
 
   std::unordered_set<const VarNode *> host_mapped_buffers;
   if (auto indices = func->GetAttr<Array<Integer>>("tl.host_mapped_params")) {
-    ICHECK(target_device_type == kDLCUDA || TargetIsAscend(target))
-        << "Host-mapped buffers require a CUDA or Ascend target";
+    ICHECK(target_device_type == kDLCUDA || target_device_type == kDLOneAPI ||
+           TargetIsAscend(target))
+        << "Host-mapped buffers require a CUDA, Ascend or XPU target";
     for (Integer index : indices.value()) {
       int i = index.IntValue();
       ICHECK(i >= 0 && i < static_cast<int>(func->params.size()));
@@ -464,12 +465,14 @@ MakePackedAPI(PrimFunc func,
     // The current context owns the launch stream and the host mappings. Bind
     // it before processing tensors, including signatures with host buffers
     // first or with no device-resident tensor at all.
-    binder.Bind(device_id,
-                Call(DataType::Int(32), builtin::tvm_call_packed(),
-                     {StringImm(target_device_type == kDLCUDA
-                                    ? "tl.cuda.current_device"
-                                    : "tl.ascend.current_device")}),
-                name_hint + ".device_id", true);
+    binder.Bind(
+        device_id,
+        Call(DataType::Int(32), builtin::tvm_call_packed(),
+             {StringImm(target_device_type == kDLCUDA ? "tl.cuda.current_device"
+                        : target_device_type == kDLOneAPI
+                            ? "tl.xpu.current_device"
+                            : "tl.ascend.current_device")}),
+        name_hint + ".device_id", true);
   }
 
   // ---------------------------

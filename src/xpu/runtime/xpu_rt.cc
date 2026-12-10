@@ -268,6 +268,24 @@ TL_XPU_RT_EXPORT int tl_xpu_rt_default_queue(int device_id, void **out_queue) {
   }
 }
 
+TL_XPU_RT_EXPORT int tl_xpu_rt_check_host_pointer(const void *ptr) {
+  try {
+    // All GPUs share their platform's default context.
+    const sycl::context ctx = XPUContext(XPUDevice(0));
+    const sycl::usm::alloc kind = sycl::get_pointer_type(ptr, ctx);
+    if (kind == sycl::usm::alloc::host) {
+      return 0;
+    }
+    return Fail(kind == sycl::usm::alloc::unknown
+                    ? "not USM host memory of PyTorch's XPU context (ordinary "
+                      "pageable CPU memory, or memory pinned for another "
+                      "device)"
+                    : "a device or shared USM allocation, not host memory");
+  } catch (const std::exception &e) {
+    return Fail(e.what());
+  }
+}
+
 TL_XPU_RT_EXPORT int tl_xpu_rt_alloc_device(int device_id, size_t nbytes,
                                             size_t alignment, void **out_ptr) {
   try {

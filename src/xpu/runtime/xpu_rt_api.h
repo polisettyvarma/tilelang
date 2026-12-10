@@ -23,7 +23,7 @@ extern "C" {
 #endif
 
 /*! \brief Bumped whenever a signature below changes. */
-#define TL_XPU_RT_ABI_VERSION 3
+#define TL_XPU_RT_ABI_VERSION 4
 
 /*! \brief Device binary formats accepted by tl_xpu_rt_program_create. */
 enum TLXPUBinaryFormat {
@@ -94,6 +94,15 @@ typedef int (*tl_xpu_rt_launch_t)(void *queue, void *kernel,
                                   const size_t *arg_sizes,
                                   const int *arg_is_pointer,
                                   size_t dyn_local_bytes);
+
+/*!
+ * \brief Check that \p ptr points into USM host memory of the GPUs' default
+ * context, PyTorch's (a pinned CPU tensor: torch.empty(..., pin_memory=True)
+ * on XPU). Kernels on any device of that context read and write such memory
+ * at the address the host uses, so it is passed to them unchanged
+ * (T.annotate_host_mapped_buffers). Fails for any other pointer.
+ */
+typedef int (*tl_xpu_rt_check_host_pointer_t)(const void *ptr);
 
 #ifdef __cplusplus
 } // extern "C"

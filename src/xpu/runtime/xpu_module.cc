@@ -60,6 +60,7 @@ struct XPURuntimeLib {
   tl_xpu_rt_default_queue_t default_queue{nullptr};
   tl_xpu_rt_alloc_device_t alloc_device{nullptr};
   tl_xpu_rt_free_device_t free_device{nullptr};
+  tl_xpu_rt_check_host_pointer_t check_host_pointer{nullptr};
 
   std::string Error() const {
     const char *msg = last_error ? last_error() : nullptr;
@@ -140,6 +141,8 @@ const XPURuntimeLib &GetXPURuntimeLib() {
         LoadSymbol<tl_xpu_rt_alloc_device_t>(handle, "tl_xpu_rt_alloc_device");
     lib.free_device =
         LoadSymbol<tl_xpu_rt_free_device_t>(handle, "tl_xpu_rt_free_device");
+    lib.check_host_pointer = LoadSymbol<tl_xpu_rt_check_host_pointer_t>(
+        handle, "tl_xpu_rt_check_host_pointer");
   });
   TVM_FFI_CHECK(load_error.empty(), RuntimeError) << load_error;
   return lib;
@@ -439,6 +442,24 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;
   refl::GlobalDef()
       .def("ffi.Module.load_from_bytes.xpu", XPUModuleLoadFromBytes)
+      // A host-mapped buffer (T.annotate_host_mapped_buffers) is a pinned CPU
+      // tensor: USM host memory, which XPU kernels address as the host does.
+      .def("tl.xpu.get_host_mapped_pointer",
+           [](void *host_ptr) -> void * {
+             // Empty buffers have no storage to check.
+             if (host_ptr == nullptr) {
+               return nullptr;
+             }
+             const XPURuntimeLib &lib = GetXPURuntimeLib();
+             if (lib.check_host_pointer(host_ptr) != 0) {
+               TVM_FFI_THROW(ValueError)
+                   << "Host-mapped buffer requires pinned host memory of the "
+                      "XPU (torch.empty(..., pin_memory=True) with XPU as "
+                      "the accelerator): "
+                   << lib.last_error();
+             }
+             return host_ptr;
+           })
       .def_packed("device_api.oneapi", [](ffi::PackedArgs, ffi::Any *rv) {
         *rv = static_cast<void *>(XPUDeviceAPI::Global());
       });

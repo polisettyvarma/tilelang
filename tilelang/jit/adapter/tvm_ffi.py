@@ -383,7 +383,9 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
             if has_host_mapped_params and out_device is None:
                 # CPU tensors do not propagate an accelerator stream through
                 # DLPack. All-host signatures still follow Torch's capture.
-                if self.target.kind.name == "ascend":
+                if self.target.kind.name in ("ascend", "xpu"):
+                    # Torch's current queue (XPU) or stream (Ascend), installed
+                    # by hand: use_torch_stream is CUDA's.
                     if current_device_functor is None:
                         current_device_functor = self.get_current_device_functor()
                     device = current_device_functor()

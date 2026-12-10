@@ -283,6 +283,14 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
 - **Tensor memory.** `T.alloc_tmem` buffers become fragments: a kernel that
   accumulates `T.gemm` into tensor memory and moves it with `T.copy` runs as
   if written with `T.alloc_fragment`.
+- **Host-mapped buffers.** A parameter marked with
+  `T.annotate_host_mapped_buffers` takes a pinned CPU tensor
+  (`torch.empty(..., pin_memory=True)`), which the kernel reads and writes in
+  place over PCIe, as on CUDA. On XPU that memory is USM host memory of
+  PyTorch's context, which every GPU addresses as the host does, so the
+  pointer is passed unchanged. Pageable CPU memory and device tensors raise
+  a `ValueError`. The kernel runs on PyTorch's current XPU device and queue,
+  also when all its tensors are host-mapped, and XPU graphs capture it.
 - **Programmatic dependent launch.** `T.pdl_trigger` and `T.pdl_sync` emit
   nothing: kernels on an XPU queue run one after another, so the wait always
   holds.
