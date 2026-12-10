@@ -676,7 +676,13 @@ branches.
 - Barriers / fences: `tvm_storage_sync("shared")` → `group_barrier`;
   `"warp"` → `sub_group` barrier; a partial `tvm_storage_sync("shared", id,
   threads)` → an Xe2 named barrier over `threads` (see the Phase 3 notes on
-  named barriers).
+  named barriers). `T.sync_grid()` → `group_barrier` over the root group
+  (`this_work_item::get_root_group<3>()`, `sycl_ext_oneapi_root_group`):
+  `rt_mod_xpu.cc` tags such kernels with TVM's cooperative-launch parameter,
+  and `tl_xpu_rt_launch` (`kTLXPULaunchRootSync`) launches them with
+  `nd_launch(..., launch_config(range, properties{use_root_sync}), kernel)`
+  after checking the grid against `max_num_work_groups`, which fails a grid
+  that cannot be resident at once instead of letting it deadlock.
 - Builtins: `tl.xpu_dpas` → `__spirv_SubgroupMatrixMultiplyAccumulateINTEL`
   (or `joint_matrix` in a first cut); block I/O builtins → SPIR-V 2D block
   intrinsics; math via `intrin_rule_xpu.cc` (`sycl::` / `sycl::native::`).

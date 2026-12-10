@@ -23,7 +23,7 @@ extern "C" {
 #endif
 
 /*! \brief Bumped whenever a signature below changes. */
-#define TL_XPU_RT_ABI_VERSION 4
+#define TL_XPU_RT_ABI_VERSION 5
 
 /*! \brief Device binary formats accepted by tl_xpu_rt_program_create. */
 enum TLXPUBinaryFormat {
@@ -87,13 +87,22 @@ typedef int (*tl_xpu_rt_free_device_t)(int device_id, void *queue, void *ptr);
  * \param dyn_local_bytes Size of the work-group local memory argument that
  * follows the \p num_args arguments in a kernel whose shared memory size is
  * only known at launch. Ignored for kernels without that argument.
+ * \param flags kTLXPULaunchRootSync for a kernel that synchronizes its whole
+ * grid (T.sync_grid): every work-group must be resident at once, so the
+ * launch fails if the grid is larger than the device can hold, as CUDA's
+ * cooperative launch does.
  */
 typedef int (*tl_xpu_rt_launch_t)(void *queue, void *kernel,
                                   const size_t global[3], const size_t local[3],
                                   int num_args, void *const *arg_values,
                                   const size_t *arg_sizes,
                                   const int *arg_is_pointer,
-                                  size_t dyn_local_bytes);
+                                  size_t dyn_local_bytes, int flags);
+
+/*! \brief tl_xpu_rt_launch flags. */
+enum TLXPULaunchFlags {
+  kTLXPULaunchRootSync = 1,
+};
 
 /*!
  * \brief Check that \p ptr points into USM host memory of the GPUs' default

@@ -324,6 +324,12 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
 - **Programmatic dependent launch.** `T.pdl_trigger` and `T.pdl_sync` emit
   nothing: kernels on an XPU queue run one after another, so the wait always
   holds.
+- **Grid synchronization.** `T.sync_grid()` is a barrier over the SYCL root
+  group, the whole grid, with device-scope memory ordering. The kernel is
+  launched with `use_root_sync`, the counterpart of CUDA's cooperative
+  launch: all its work-groups must be resident at once, and a larger grid
+  raises an error naming the device's limit (on a B60, 160 work-groups of
+  128 or 256 threads) rather than hanging.
 - **Not supported:** Hopper and Blackwell features (TMA, TCGEN05,
   `gemm_sp`; `T.wgmma_gemm` runs as a `T.gemm`), mbarriers
   (`T.alloc_barrier`, `T.alloc_cluster_barrier`; use `T.sync_threads`),

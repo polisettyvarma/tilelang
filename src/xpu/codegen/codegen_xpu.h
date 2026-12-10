@@ -146,6 +146,8 @@ private:
   std::unordered_map<const VarNode *, int64_t> unroll_factor_;
   std::string rng_state_;
   bool any_rng_{false};
+  // T.sync_grid: a barrier over the root group (the whole grid).
+  bool any_grid_sync_{false};
   // Whether the module uses an fp8 / fp4 type (the preamble then includes
   // tl_templates/xpu/fp8.h).
   bool any_small_float_{false};

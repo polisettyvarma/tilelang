@@ -353,10 +353,13 @@ public:
           << "), block=(" << wl.block_dim(0) << ", " << wl.block_dim(1) << ", "
           << wl.block_dim(2) << "); every dimension must be at least 1";
     }
+    const int flags = launch_param_config_.use_cooperative_launch()
+                          ? kTLXPULaunchRootSync
+                          : 0;
     if (lib.launch(queue, kernel, global.data(), local.data(),
                    static_cast<int>(arg_sizes_.size()), void_args,
-                   arg_sizes_.data(), arg_is_pointer_.data(),
-                   wl.dyn_shmem_size) != 0) {
+                   arg_sizes_.data(), arg_is_pointer_.data(), wl.dyn_shmem_size,
+                   flags) != 0) {
       TVM_FFI_THROW(RuntimeError)
           << "Failed to launch XPU kernel " << name_ << " with grid=("
           << wl.grid_dim(0) << ", " << wl.grid_dim(1) << ", " << wl.grid_dim(2)

@@ -2,6 +2,7 @@ import tilelang
 import tilelang.language as T
 import torch
 import tilelang.testing
+from tilelang.utils.device import IS_CUDA, get_current_device
 
 
 @tilelang.jit
@@ -24,13 +25,13 @@ def grid_sync(N=1024):
     return kernel
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_ge(6, 0)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(6, 0)
 def test_grid_sync():
     N = 1024
     kernel = grid_sync(N)
-    assert "cooperative_groups::this_grid().sync()" in kernel.get_kernel_source()
-    tensor = torch.rand((N), dtype=torch.float32, device="cuda")
+    expected = "cooperative_groups::this_grid().sync()" if IS_CUDA else "get_root_group<3>()"
+    assert expected in kernel.get_kernel_source()
+    tensor = torch.rand((N), dtype=torch.float32, device=get_current_device())
     kernel(tensor)
     target = torch.full_like(tensor, tensor[0])
     torch.testing.assert_close(tensor, target)

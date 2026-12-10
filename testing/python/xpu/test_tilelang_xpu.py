@@ -2244,6 +2244,56 @@ def test_xpu_fp4_byte_reinterpret():
     assert torch.equal(y.cpu(), x)
 
 
+def _grid_sync_rounds(groups, threads=128, rounds=8):
+    """Each round, every work-group adds the value the next work-group
+    wrote in the previous round: wrong unless T.sync_grid orders all of
+    the grid's global memory."""
+
+    @T.prim_func
+    def main(X: T.Tensor((2, groups * threads), T.int32)):
+        with T.Kernel(groups, threads=threads) as bx:
+            tx = T.get_thread_binding()
+            i = bx * threads + tx
+            X[0, i] = i
+            T.sync_grid()
+            for r in T.serial(rounds):
+                src = r % 2
+                X[1 - src, i] = X[src, i] + X[src, ((bx + 1) % groups) * threads + tx]
+                T.sync_grid()
+
+    return main
+
+
+def _grid_sync_reference(groups, threads=128, rounds=8):
+    x = torch.arange(groups * threads, dtype=torch.int64)
+    for _ in range(rounds):
+        x = x + x.view(groups, threads).roll(-1, 0).reshape(-1)
+    return x
+
+
+def test_xpu_sync_grid_codegen():
+    """T.sync_grid is a barrier over the root group, the whole grid."""
+    src = _lower_source(_grid_sync_rounds(4))
+    assert "sycl::group_barrier(sycl::ext::oneapi::experimental::this_work_item::get_root_group<3>());" in src
+    assert "#include <sycl/ext/oneapi/experimental/root_group.hpp>" in src
+    assert "root_group" not in _lower_source(_softmax())
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_sync_grid():
+    """A root-sync launch keeps the whole grid resident: a grid that fills
+    the device exchanges data across work-groups at every barrier, and a
+    grid larger than the device holds is rejected rather than hanging."""
+    groups = 64
+    kernel = tilelang.compile(_grid_sync_rounds(groups), target="xpu")
+    x = torch.zeros(2, groups * 128, dtype=torch.int32, device="xpu")
+    kernel(x)
+    assert torch.equal(x[0].cpu().long(), _grid_sync_reference(groups))
+    big = tilelang.compile(_grid_sync_rounds(100000, rounds=1), target="xpu")
+    with pytest.raises(RuntimeError, match="must be resident at once"):
+        big(torch.zeros(2, 100000 * 128, dtype=torch.int32, device="xpu"))
+
+
 def _philox4x32_10(ctr, key):
     """Philox4x32-10 of four 32-bit counter words and two key words."""
     mask = 0xFFFFFFFF

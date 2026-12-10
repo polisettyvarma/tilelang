@@ -731,6 +731,9 @@ void CodeGenTileLangXPU::EmitPreamble_(std::ostream &os) const {
   os << "#include <tl_templates/xpu/block_io.h>\n";
   os << "#include <tl_templates/xpu/threadblock_swizzle.h>\n";
   os << "#include <tl_templates/xpu/debug.h>\n";
+  if (any_grid_sync_) {
+    os << "#include <sycl/ext/oneapi/experimental/root_group.hpp>\n";
+  }
   if (any_rng_) {
     os << "#include <tl_templates/xpu/random.h>\n";
   }
@@ -1974,8 +1977,14 @@ void CodeGenTileLangXPU::VisitExpr_(const CallNode *op, std::ostream &os) {
     PrintIndent();
     stream << "sycl::group_barrier(__tl_item.get_sub_group());\n";
   } else if (op->op.same_as(tl::sync_grid())) {
-    TVM_FFI_THROW(ValueError)
-        << "T.sync_grid() is not supported by the XPU backend";
+    // A barrier over the whole grid, with device-scope memory ordering, as
+    // CUDA's cooperative_groups::this_grid().sync(). The kernel is launched
+    // with use_root_sync (rt_mod_xpu.cc tags it), which keeps every
+    // work-group resident.
+    any_grid_sync_ = true;
+    PrintIndent();
+    stream << "sycl::group_barrier(sycl::ext::oneapi::experimental::"
+              "this_work_item::get_root_group<3>());\n";
   } else if (op->op.same_as(tl::shfl_sync())) {
     CheckShuffleFitsSubGroup(op, "T.shfl_sync");
     print_call("tl::shfl", 1);

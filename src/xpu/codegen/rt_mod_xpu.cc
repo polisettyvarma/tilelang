@@ -16,6 +16,7 @@
 
 #include "codegen_xpu.h"
 #include "config.h"
+#include "op/builtin.h"
 #include "runtime/metadata.h"
 #include "support/check.h"
 #include "xpu/runtime/xpu_module.h"
@@ -47,6 +48,17 @@ Map<String, runtime::FunctionInfo> ExtractFuncInfo(const IRModule &mod) {
       for (const auto &tag : opt.value()) {
         launch_param_tags.push_back(tag);
       }
+    }
+    // T.sync_grid needs every work-group resident: a root-sync launch, the
+    // SYCL counterpart of CUDA's cooperative launch.
+    bool grid_sync = false;
+    tirx::PostOrderVisit(f->body, [&](const ObjectRef &node) {
+      if (const auto *call = node.as<tirx::CallNode>()) {
+        grid_sync = grid_sync || call->op.same_as(tl::sync_grid());
+      }
+    });
+    if (grid_sync) {
+      launch_param_tags.push_back(runtime::launch_param::kUseCooperativeLaunch);
     }
     auto global_symbol = f->GetAttr<String>(tvm::attr::kGlobalSymbol);
     TVM_FFI_ICHECK(global_symbol.has_value());

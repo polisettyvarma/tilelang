@@ -332,7 +332,7 @@ TL_XPU_RT_EXPORT int
 tl_xpu_rt_launch(void *queue, void *kernel, const size_t global[3],
                  const size_t local[3], int num_args, void *const *arg_values,
                  const size_t *arg_sizes, const int *arg_is_pointer,
-                 size_t dyn_local_bytes) {
+                 size_t dyn_local_bytes, int flags) {
   try {
     auto *q = static_cast<sycl::queue *>(queue);
     auto *kern = static_cast<Kernel *>(kernel);
@@ -346,6 +346,24 @@ tl_xpu_rt_launch(void *queue, void *kernel, const size_t global[3],
     }
     sycl::nd_range<3> range(sycl::range<3>(global[0], global[1], global[2]),
                             sycl::range<3>(local[0], local[1], local[2]));
+    const bool root_sync = (flags & kTLXPULaunchRootSync) != 0;
+    if (root_sync) {
+      // A grid-wide barrier needs every work-group resident at once.
+      namespace syclex = sycl::ext::oneapi::experimental;
+      const size_t groups = range.get_group_range().size();
+      const size_t max_groups = k->ext_oneapi_get_info<
+          syclex::info::kernel_queue_specific::max_num_work_groups>(
+          *q, range.get_local_range(), dyn_local ? dyn_local_bytes : 0);
+      if (groups > max_groups) {
+        return Fail("the kernel synchronizes its whole grid (T.sync_grid), "
+                    "so all its work-groups must be resident at once, but " +
+                    std::to_string(groups) +
+                    " work-groups were launched and "
+                    "the device holds at most " +
+                    std::to_string(max_groups) +
+                    " of this kernel's work-groups");
+      }
+    }
     q->submit([&](sycl::handler &h) {
       for (int i = 0; i < num_args; ++i) {
         if (arg_is_pointer[i]) {
@@ -376,7 +394,15 @@ tl_xpu_rt_launch(void *queue, void *kernel, const size_t global[3],
                   sycl::local_accessor<unsigned char, 1>(
                       sycl::range<1>(std::max<size_t>(dyn_local_bytes, 1)), h));
       }
-      h.parallel_for(range, *k);
+      if (root_sync) {
+        namespace syclex = sycl::ext::oneapi::experimental;
+        syclex::nd_launch(h,
+                          syclex::launch_config(
+                              range, syclex::properties{syclex::use_root_sync}),
+                          *k);
+      } else {
+        h.parallel_for(range, *k);
+      }
     });
     return 0;
   } catch (const std::exception &e) {
