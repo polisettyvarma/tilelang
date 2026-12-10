@@ -3,7 +3,7 @@
 import tilelang
 import tilelang.testing
 import tilelang.language as T
-from tilelang.utils.device import get_current_device
+from tilelang.utils.device import get_current_device, get_max_dynamic_shared_memory
 import torch
 
 
@@ -109,8 +109,11 @@ def _smem_optin_bytes() -> int:
         sm_100 (B100)        : 228 KB
         sm_120 (consumer Blackwell, RTX 50-series): 99 KB
     """
-    props = torch.cuda.get_device_properties(torch.cuda.current_device())
-    return getattr(props, "shared_memory_per_block_optin", 0)
+    if torch.cuda.is_available():
+        props = torch.cuda.get_device_properties(torch.cuda.current_device())
+        return getattr(props, "shared_memory_per_block_optin", 0)
+    # XPU: the work-group's shared local memory (128 KB on BMG).
+    return get_max_dynamic_shared_memory()
 
 
 # Transpose test tiers. Each entry is (label, M, N, block_M, block_N).
@@ -130,7 +133,7 @@ _TRANSPOSE_TIERS = [
 ]
 
 
-@tilelang.testing.requires_cuda
+@tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_tilelang_transpose():
     import warnings
 
