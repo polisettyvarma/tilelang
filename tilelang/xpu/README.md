@@ -171,6 +171,18 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
   no asynchronous copies, and the GEMM prefetches its next tiles instead.
 - **Shared memory** is the work-group's shared local memory (SLM), 128 KB on
   BMG. `T.alloc_shared` buffers of symbolic size are sized at launch.
+- **Device queries.** The `tilelang.cuda.driver` helpers call the CUDA
+  runtime and do not work on XPU. Use
+  `tilelang.utils.device.get_max_dynamic_shared_memory()` for the
+  shared-memory limit, and `torch.xpu.get_device_properties()` for the rest:
+  `name`, `max_compute_units` (EUs), `gpu_subslice_count` (Xe-cores, the
+  closest match to SMs), `local_mem_size` and `last_level_cache_size` (L2).
+  Two CUDA queries have no XPU counterpart. Registers per block: registers
+  belong to each hardware thread (one sub-group), not to the work-group, at
+  128 64-byte GRF registers per thread (256 in large-GRF mode, which halves
+  the threads per EU), so the register budget limits occupancy rather than
+  the work-group size. Persisting L2 cache size: Level Zero and SYCL have no
+  way to reserve L2 for a range of memory.
 - **Tensor alignment.** A kernel that reads or writes a tensor with vector
   accesses needs its data aligned to the vector width (16 bytes for 8 fp16
   values). A misaligned tensor, such as the view `x[1:]`, is rejected at
