@@ -94,9 +94,10 @@ bool ReadsMemory(const PrimExpr &expr) {
 // Mirrors DpasIntrinEmitter._block_io_surface (dpas_macro_generator.py):
 // whether 2D block loads can read the matrices whose rows run along
 // dimension `row_dim` of `buf` and whose columns are its last dimension
-// (row-major, contiguous). The pitch is the row dimension's stride, so
-// dimensions between the two, such as heads in [batch, seq, heads, dim], are
-// allowed. Sizes that are symbolic are checked as the kernel runs
+// (row-major, the last dimension contiguous). The pitch is the row
+// dimension's stride, so dimensions between the two, such as heads in
+// [batch, seq, heads, dim], and padded rows (explicit strides) are allowed.
+// Sizes that are symbolic are checked as the kernel runs
 // (tl::block_io_ok), the GEMM falling back to per-element loads; only the
 // constant ones are checked here.
 bool QualifiesForBlockIO(const Buffer &buf, size_t row_dim) {
@@ -105,14 +106,9 @@ bool QualifiesForBlockIO(const Buffer &buf, size_t row_dim) {
     return false;
   }
   arith::Analyzer analyzer;
-  if (!buf->strides.empty()) {
-    PrimExpr compact = make_const(buf->shape[0].dtype(), 1);
-    for (size_t d = ndim; d-- > 0;) {
-      if (!analyzer.CanProveEqual(buf->strides[d], compact)) {
-        return false;
-      }
-      compact = compact * buf->shape[d];
-    }
+  if (!buf->strides.empty() &&
+      !analyzer.CanProveEqual(buf->strides[ndim - 1], 1)) {
+    return false;
   }
   const int64_t esize = buf->dtype.bytes();
   if (esize != 1 && esize != 2 && esize != 4) {
@@ -121,13 +117,20 @@ bool QualifiesForBlockIO(const Buffer &buf, size_t row_dim) {
   PrimExpr width =
       buf->shape[ndim - 1] * make_const(buf->shape[0].dtype(), esize);
   PrimExpr pitch = make_const(buf->shape[0].dtype(), esize);
-  for (size_t d = row_dim + 1; d < ndim; ++d) {
-    pitch = pitch * buf->shape[d];
+  if (!buf->strides.empty()) {
+    pitch = pitch * buf->strides[row_dim];
+  } else {
+    for (size_t d = row_dim + 1; d < ndim; ++d) {
+      pitch = pitch * buf->shape[d];
+    }
   }
   constexpr int64_t kLimit = int64_t{1} << 24;
   const auto *w = analyzer.Simplify(width).as<IntImmNode>();
   const auto *p = analyzer.Simplify(pitch).as<IntImmNode>();
   const auto *rows = buf->shape[row_dim].as<IntImmNode>();
+  if (w != nullptr && p != nullptr && p->value < w->value) {
+    return false;
+  }
   return (w == nullptr || (w->value >= 64 && w->value % 16 == 0)) &&
          (p == nullptr || (p->value % 16 == 0 && p->value < kLimit)) &&
          (rows == nullptr || rows->value < kLimit);

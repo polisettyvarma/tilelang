@@ -1866,9 +1866,30 @@ def test_xpu_gemm_global_operands_transposed_codegen(dtype, accum, BK, trans_A, 
     assert len(_prefetches(src)) == prefetches
 
 
-def test_xpu_gemm_rejects_negative_prefetch_distance():
-    with pytest.raises(Exception, match="tl.xpu_prefetch_distance must be >= 0"):
-        _lower_source(_gemm_global(256, 256, 256, 64, 64, 32, T.float16, T.float32), {"tl.xpu_prefetch_distance": -1})
+def test_xpu_gemm_prefetch_distance_per_operand_codegen():
+    func = _gemm_global(256, 256, 256, 64, 64, 64, T.float16, T.float32)
+
+    def prefetched(configs):
+        lines = _prefetches(_lower_source(func, configs))
+        return {which: [line for line in lines if f"({which}," in line] for which in "AB"}
+
+    # tl.xpu_prefetch_distance_b moves B's prefetches 3 K tiles ahead; A's
+    # stay at the common distance (1).
+    p = prefetched({"tl.xpu_prefetch_distance_b": 3})
+    assert p["A"] and all("+ 64)" in line and "+ 192)" not in line for line in p["A"])
+    assert p["B"] and all("+ 192)" in line for line in p["B"])
+    # 0 drops that operand's prefetches only.
+    p = prefetched({"tl.xpu_prefetch_distance_b": 0})
+    assert p["A"] and not p["B"]
+    # A per-operand distance overrides the common one, also when it is 0.
+    p = prefetched({"tl.xpu_prefetch_distance": 0, "tl.xpu_prefetch_distance_a": 2})
+    assert p["A"] and all("+ 128)" in line for line in p["A"]) and not p["B"]
+
+
+@pytest.mark.parametrize("key", ["tl.xpu_prefetch_distance", "tl.xpu_prefetch_distance_a", "tl.xpu_prefetch_distance_b"])
+def test_xpu_gemm_rejects_negative_prefetch_distance(key):
+    with pytest.raises(Exception, match=f"{key} must be >= 0"):
+        _lower_source(_gemm_global(256, 256, 256, 64, 64, 32, T.float16, T.float32), {key: -1})
 
 
 @tilelang.testing.requires_xpu
@@ -1889,13 +1910,17 @@ def test_xpu_gemm_rejects_negative_prefetch_distance():
         {"misaligned": 1, "trans_B": True},
         {"misaligned": 2, "trans_A": True, "trans_B": True},
         {"prefetch": 0},
+        {"tl.xpu_prefetch_distance_b": 3},
+        {"tl.xpu_prefetch_distance_a": 0, "tl.xpu_prefetch_distance_b": 2},
     ],
 )
 def test_xpu_gemm_global_operands(dtype, accum, tdtype, kw):
     M, N, K = 256, 256, 256
     trans_A, trans_B = kw.get("trans_A", False), kw.get("trans_B", False)
     BK = 64 if tdtype == torch.int8 else 32
-    pass_configs = {"tl.xpu_prefetch_distance": kw["prefetch"]} if "prefetch" in kw else None
+    pass_configs = {key: value for key, value in kw.items() if key.startswith("tl.")}
+    if "prefetch" in kw:
+        pass_configs["tl.xpu_prefetch_distance"] = kw["prefetch"]
     func = _gemm_global(M, N, K, 64, 64, BK, dtype, accum, trans_A=trans_A, trans_B=trans_B)
     kernel = tilelang.compile(func, target="xpu", out_idx=[2], pass_configs=pass_configs)
     shape_a = (K, M) if trans_A else (M, K)
@@ -3284,6 +3309,57 @@ def test_xpu_gemm_global_operands_pass_unbounded_cols_runs(skew, trans_B):
     b = torch.randn(b_shape[0] * b_shape[1] + skew, device="xpu", dtype=torch.float16)[skew:].view(b_shape)
     ref = a.float() @ (b.t() if trans_B else b).float()
     torch.testing.assert_close(kernel(a, b), ref, atol=0.1, rtol=1e-2)
+
+
+def _gemm_strided_b(M, N, K, ldb, dtype, b_last_stride=1):
+    """128x128x32 GEMM whose B rows are `ldb` elements apart (padded rows)."""
+
+    @T.prim_func
+    def main(A: T.Tensor((M, K), dtype), B: T.StridedTensor((K, N), (ldb, b_last_stride), dtype), C: T.Tensor((M, N), T.float32)):
+        with T.Kernel(T.ceildiv(N, 128), T.ceildiv(M, 128), threads=128) as (bx, by):
+            As = T.alloc_shared((128, 32), dtype)
+            Bs = T.alloc_shared((32, 128), dtype)
+            Cl = T.alloc_fragment((128, 128), T.float32)
+            T.clear(Cl)
+            for k in T.Pipelined(T.ceildiv(K, 32), num_stages=2):
+                T.copy(A[by * 128, k * 32], As)
+                T.copy(B[k * 32, bx * 128], Bs)
+                T.gemm(As, Bs, Cl)
+            T.copy(Cl, C[by * 128, bx * 128])
+
+    return main
+
+
+def test_xpu_gemm_global_operands_strided_codegen():
+    # Padded rows: B is block-loaded with the padded pitch (B60: a B of 6144
+    # columns with rows 6208 apart runs at 85 TFLOPS, 46 unpadded).
+    src = _lower_source(_gemm_strided_b(512, 384, 256, 448, T.float16))
+    assert "group_local_memory" not in src
+    assert re.search(r"tl::block_load_2d_vnni<[^>]*>\(B_local, [^;]*B, 768, 256, 896,", src)
+    # A symbolic row stride is checked as the kernel runs.
+    src = _lower_source(_gemm_strided_b(512, 384, 256, T.dynamic("ldb"), T.float16))
+    assert "tl::block_io_ok(B, 768, 256, (ldb * 2))" in src
+    # Rows closer than their width overlap, and a strided last dimension is
+    # not a row: B goes through shared memory.
+    for ldb, last in ((256, 1), (384 * 2, 2)):
+        src = _lower_source(_gemm_strided_b(512, 384, 256, ldb, T.float16, last))
+        assert not re.search(r"tl::block_load_2d\w*<[^>]*>\(B_local", src)
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("dtype,tdtype", [(T.float16, torch.float16), (T.bfloat16, torch.bfloat16)])
+@pytest.mark.parametrize("symbolic", [False, True])
+def test_xpu_gemm_global_operands_strided_runs(dtype, tdtype, symbolic):
+    M, N, K, pad = 512, 384, 256, 64
+    kernel = tilelang.compile(_gemm_strided_b(M, N, K, T.dynamic("ldb") if symbolic else N + pad, dtype), target="xpu")
+    a = torch.randn(M, K, device="xpu", dtype=tdtype)
+    # A symbolic stride takes any padding; one that breaks the 16-byte pitch
+    # rule (3 elements) runs the per-element fallback.
+    for p in (pad, 8, 3, 0) if symbolic else (pad,):
+        b = torch.randn(K, N + p, device="xpu", dtype=tdtype)[:, :N]
+        c = torch.empty(M, N, device="xpu", dtype=torch.float32)
+        kernel(a, b, c)
+        torch.testing.assert_close(c, a.float() @ b.float(), atol=0.1, rtol=1e-2)
 
 
 def test_xpu_short_circuit_codegen():

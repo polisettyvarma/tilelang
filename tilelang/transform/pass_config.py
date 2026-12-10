@@ -290,6 +290,24 @@ class PassConfigKey(str, Enum):
     prefetching.
     """
 
+    TL_XPU_PREFETCH_DISTANCE_A = "tl.xpu_prefetch_distance_a"
+    """``tl.xpu_prefetch_distance`` for a DPAS GEMM's A operand alone.
+
+    Overrides ``tl.xpu_prefetch_distance`` for A; unset, A uses that value.
+    """
+
+    TL_XPU_PREFETCH_DISTANCE_B = "tl.xpu_prefetch_distance_b"
+    """``tl.xpu_prefetch_distance`` for a DPAS GEMM's B operand alone.
+
+    Overrides ``tl.xpu_prefetch_distance`` for B; unset, B uses that value.
+    Some B row pitches are slow on BMG and their best distance depends on
+    the shape: at 4096 x 6144 x 6000 fp16 (B rows of 12288 bytes) with
+    256x256 tiles, 3 runs at 81 TFLOPS against 46 for the default, while
+    other shapes lose up to 11% at 3; with 128x128 tiles, 0 runs 22-31 ->
+    43-50 at such pitches and loses a third at others. Worth autotuning for
+    GEMMs whose N is not a multiple of 128.
+    """
+
     TL_XPU_DPAS_SOFTWARE_PIPELINE = "tl.xpu_dpas_software_pipeline"
     """Software-pipeline the K steps of Intel XPU DPAS GEMMs on memory operands.
 

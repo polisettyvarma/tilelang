@@ -242,6 +242,12 @@ class GemmXPUDpas(GemmBase):
         prefetch_distance = int(config.get(PassConfigKey.TL_XPU_PREFETCH_DISTANCE, DEFAULT_PREFETCH_DISTANCE))
         if prefetch_distance < 0:
             raise ValueError(f"{PassConfigKey.TL_XPU_PREFETCH_DISTANCE.value} must be >= 0, got {prefetch_distance}")
+        # Per-operand distances override the common one.
+        prefetch_distances = {}
+        for which, key in (("A", PassConfigKey.TL_XPU_PREFETCH_DISTANCE_A), ("B", PassConfigKey.TL_XPU_PREFETCH_DISTANCE_B)):
+            prefetch_distances[which] = int(config.get(key, prefetch_distance))
+            if prefetch_distances[which] < 0:
+                raise ValueError(f"{key.value} must be >= 0, got {prefetch_distances[which]}")
 
         # LowerTileOp derives mbar_phase_expr from the variable of the nearest
         # enclosing serial loop; prefetches target that loop's next iteration.
@@ -357,8 +363,8 @@ class GemmXPUDpas(GemmBase):
             B_half = T.alloc_local((stages * b_half_size,), "float16")
             if clear_accum:
                 T.clear(C_buf)
-            if prefetch_distance > 0:
-                emitter.prefetch(A_region, B_region, prefetch_distance, loop_var)
+            if any(prefetch_distances.values()):
+                emitter.prefetch(A_region, B_region, prefetch_distances, loop_var)
             # Any runtime check runs once, choosing between two whole K loops:
             # a check per load splits the loop into basic blocks, and IGC
             # then waits for each load before its DPAS (fp16 4096^3: 77 vs

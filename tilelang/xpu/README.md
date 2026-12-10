@@ -168,7 +168,15 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
   30 TFLOPS against 84 at N = 8064), since the memory system serves B's rows
   more slowly at such pitches and small tiles read B many times. 256x256
   tiles with 512 threads read B half as often and stay at 80-85 TFLOPS
-  (oneDNN's speed) on those shapes.
+  (oneDNN's speed) on most such shapes. Two remedies for the rest:
+  autotune `tl.xpu_prefetch_distance_b` (4096 x 6144 x 6000 with 256x256
+  tiles: 46 TFLOPS at the default 1, 81 at 3; 128x128 tiles at N = 8000:
+  30 at 1, 51 at 0), or allocate B with padded rows, as a column slice of
+  a wider tensor (`torch.empty(K, N + 64)[:, :N]`), declared as
+  `T.StridedTensor((K, N), (ldb, 1), dtype)` with `ldb` a constant or
+  `T.dynamic("ldb")`: N = 6144 with rows of 6208 elements runs at 85
+  (fp16 and bf16). Block loads take any row stride that is a multiple of
+  16 bytes, with a contiguous last dimension.
   `tl.xpu_default_swizzle=False` turns the default off. By
   default, a `T.copy` from global to shared memory that only
   feeds a `T.gemm` is removed and the GEMM reads the global tile with 2D
@@ -291,6 +299,7 @@ the measurements behind the defaults.
 | --- | --- | --- |
 | `tl.xpu_gemm_global_operands` | `True` | GEMMs read global tiles directly instead of through shared memory, where that is exact. |
 | `tl.xpu_prefetch_distance` | `1` | K tiles ahead that a GEMM prefetches its global operands; `0` turns prefetching off. |
+| `tl.xpu_prefetch_distance_a`, `tl.xpu_prefetch_distance_b` | unset | The same for A or B alone, overriding `tl.xpu_prefetch_distance` for that operand; worth autotuning for B when N is not a multiple of 128. |
 | `tl.xpu_dpas_software_pipeline` | unset | Overlap each GEMM's loads with the previous K step's DPAS. Unset chooses by the loop's L1 footprint. |
 | `tl.xpu_grf_mode` | `"auto"` | Registers per hardware thread: `"auto"`, `"128"` or `"256"`. `"auto"` rebuilds with 256 when a build spills and the work-group has at most 512 work-items. |
 | `tl.xpu_longest_work_groups_first` | `True` | Launch the work-groups with the most loop iterations first, as in causal attention. |

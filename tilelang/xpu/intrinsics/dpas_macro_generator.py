@@ -251,10 +251,11 @@ class DpasIntrinEmitter:
         """(element bytes, width bytes, height, pitch bytes, base pointer) of a global operand, or None.
 
         The surface is the matrix whose rows are the region's row dimension
-        (_row_dim) and whose columns are the buffer's last dimension; its
-        pitch is the row dimension's stride, so dimensions between the two
-        (heads in [batch, seq, heads, dim]) just widen it. The indices of the
-        other dimensions are folded into the base pointer.
+        (_row_dim) and whose columns are the buffer's last dimension, which
+        must be contiguous; its pitch is the row dimension's stride, so
+        dimensions between the two (heads in [batch, seq, heads, dim]) and
+        padded rows (a tensor with explicit strides) just widen it. The
+        indices of the other dimensions are folded into the base pointer.
 
         Width, height and pitch are ints for a static shape and PrimExprs
         where the shape is symbolic. Only the static ones are checked here;
@@ -268,18 +269,20 @@ class DpasIntrinEmitter:
         if row_dim is None:
             return None
         shape = [int(d) if isinstance(d, tirx.IntImm) else d for d in buf.shape]
-        # Row-major and contiguous: no strides, or exactly the compact ones.
-        compact = [1] * ndim
+        # Row-major: the compact strides, or explicit ones with a contiguous
+        # last dimension.
+        strides = [1] * ndim
         for d in range(ndim - 2, -1, -1):
-            compact[d] = compact[d + 1] * shape[d + 1]
-        strides = list(buf.strides)
-        if strides:
-            analyzer = tvm.arith.Analyzer()
-            if not all(analyzer.can_prove_equal(st, c) for st, c in zip(strides, compact)):
+            strides[d] = strides[d + 1] * shape[d + 1]
+        if buf.strides:
+            if not tvm.arith.Analyzer().can_prove_equal(buf.strides[-1], 1):
                 return None
+            strides = [int(st) if isinstance(st, tirx.IntImm) else st for st in buf.strides]
         esize = tvm.DataType(buf.dtype).bits // 8
         rows, cols = shape[row_dim], shape[-1]
-        width, pitch = cols * esize, compact[row_dim] * esize
+        width, pitch = cols * esize, strides[row_dim] * esize
+        if isinstance(width, int) and isinstance(pitch, int) and pitch < width:
+            return None
         if esize not in (1, 2, 4):
             return None
         if isinstance(width, int) and (width < 64 or width % 16 != 0):
@@ -296,8 +299,8 @@ class DpasIntrinEmitter:
             offset = 0
             for d in range(ndim - 1):
                 if d != row_dim:
-                    offset = offset + region.region[d].min * compact[d]
-            base = buf.access_ptr("r", offset=offset, extent=(rows - 1) * compact[row_dim] + cols)
+                    offset = offset + region.region[d].min * strides[d]
+            base = buf.access_ptr("r", offset=offset, extent=(rows - 1) * strides[row_dim] + cols)
         return esize, width, rows, pitch, base
 
     @classmethod
@@ -723,9 +726,10 @@ class DpasIntrinEmitter:
             return _transposed_b(B_local_buf, thread_binding, ki)
         return _scalar_b(B_local_buf, thread_binding, ki)
 
-    def prefetch(self, A_region, B_region, distance: int, loop_var: Var | None):
-        """Prefetch the A and B tiles that iteration ``loop_var + distance``
-        of the enclosing loop will read.
+    def prefetch(self, A_region, B_region, distance: dict[str, int], loop_var: Var | None):
+        """Prefetch the A and B tiles that iteration ``loop_var +
+        distance[operand]`` of the enclosing loop will read ("A" and "B";
+        0 skips that operand).
 
         Only operands read with 2D block loads whose region depends on
         ``loop_var`` are prefetched: in a tiled GEMM that is the next K tile
@@ -735,11 +739,13 @@ class DpasIntrinEmitter:
         prefetch a slice of it. Without an enclosing loop nothing is
         prefetched.
         """
-        if loop_var is None or distance <= 0:
+        if loop_var is None:
             return
-        shift = {loop_var: loop_var + distance}
         calls = []
         for which, obj, transposed in (("A", A_region, self.a_transposed), ("B", B_region, self.b_transposed)):
+            if distance[which] <= 0:
+                continue
+            shift = {loop_var: loop_var + distance[which]}
             region = self._legalize_to_buffer_region(obj)
             if self._block_io_mode(region, transposed, which) is None:
                 continue
