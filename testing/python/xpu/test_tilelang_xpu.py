@@ -1877,6 +1877,195 @@ def test_xpu_fp4_gemm_codegen():
     assert "tl::dpas_" not in _lower_source(_gemm(256, 256, 256, 128, 128, 64, T.float4_e2m1fn, accum=T.float16))
 
 
+def _blockscaled_gemm(
+    M, N, K, bm, bn, bk, dtype, sf_dtype, gran_a, gran_b, trans_B=True, sf_shared=True, threads=128, k_start_offset=0, sf_scope="shared"
+):
+    """C = (A * SFA) @ (B * SFB) with T.gemm_blockscaled, A and B copied to
+    shared memory (and fed from global by GemmGlobalOperands), SFA / SFB
+    copied to shared memory or passed as global regions starting at the
+    scale of the tile's k_start (CUDA's row-major contract)."""
+    per = 4 if sf_dtype == "uint32" else 1
+
+    def cols(g):
+        return (K // g + per - 1) // per
+
+    def words(g):
+        return max(1, bk // (g * per))
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, K), dtype),
+        B: T.Tensor((N, K) if trans_B else (K, N), dtype),
+        SFA: T.Tensor((M, cols(gran_a)), sf_dtype),
+        SFB: T.Tensor((N, cols(gran_b)), sf_dtype),
+        C: T.Tensor((M, N), T.float32),
+    ):
+        with T.Kernel(N // bn, M // bm, threads=threads) as (bx, by):
+            As = T.alloc_shared((bm, bk), dtype)
+            Bs = T.alloc_shared((bn, bk) if trans_B else (bk, bn), dtype)
+            SAs = T.alloc_shared((bm, words(gran_a)), sf_dtype, scope=sf_scope)
+            SBs = T.alloc_shared((bn, words(gran_b)), sf_dtype, scope=sf_scope)
+            Cl = T.alloc_fragment((bm, bn), T.float32)
+            T.clear(Cl)
+            for ko in T.Pipelined(K // bk, num_stages=2):
+                T.copy(A[by * bm, ko * bk], As)
+                if trans_B:
+                    T.copy(B[bx * bn, ko * bk], Bs)
+                else:
+                    T.copy(B[ko * bk, bx * bn], Bs)
+                wa = (ko * bk) // (gran_a * per)
+                wb = (ko * bk) // (gran_b * per)
+                if sf_shared:
+                    T.copy(SFA[by * bm, wa], SAs)
+                    T.copy(SFB[bx * bn, wb], SBs)
+                    T.gemm_blockscaled(
+                        As,
+                        Bs,
+                        Cl,
+                        SAs,
+                        SBs,
+                        transpose_B=trans_B,
+                        k_start=ko * bk + k_start_offset,
+                        sf_a_granularity_k=gran_a,
+                        sf_b_granularity_k=gran_b,
+                    )
+                else:
+                    T.gemm_blockscaled(
+                        As,
+                        Bs,
+                        Cl,
+                        SFA[by * bm : (by + 1) * bm, wa : wa + words(gran_a)],
+                        SFB[bx * bn : (bx + 1) * bn, wb : wb + words(gran_b)],
+                        transpose_B=trans_B,
+                        k_start=ko * bk + k_start_offset,
+                        sf_a_granularity_k=gran_a,
+                        sf_b_granularity_k=gran_b,
+                    )
+            T.copy(Cl, C[by * bm, bx * bn])
+
+    return main
+
+
+def _blockscaled_inputs(M, N, K, dtype, sf_dtype, gran_a, gran_b, trans_B):
+    """Device inputs and the fp32 reference of a block-scaled GEMM."""
+    if dtype == "float4_e2m1fn":
+        ca, cb = torch.randint(0, 16, (M, K)), torch.randint(0, 16, (N, K))
+        a, bt = E2M1_VALUES[ca], E2M1_VALUES[cb]
+        a_in, b_in = _pack_fp4(ca), _pack_fp4(cb if trans_B else cb.T.contiguous())
+    else:
+        tdt = getattr(torch, dtype)
+        a8, b8 = (torch.randn(M, K) * 2).to(tdt), (torch.randn(N, K) * 2).to(tdt)
+        a, bt = a8.float(), b8.float()
+        a_in, b_in = a8, (b8 if trans_B else b8.T.contiguous())
+
+    def scales(rows, gran):
+        blocks = K // gran
+        if sf_dtype in ("float32", "float16", "bfloat16"):
+            sf = (torch.rand(rows, blocks) + 0.5).to(getattr(torch, sf_dtype))
+            return sf, sf.float()
+        codes = torch.randint(120, 134, (rows, blocks))
+        values = torch.pow(2.0, codes - 127.0)
+        if sf_dtype == "uint32":
+            codes = torch.cat([codes, torch.full((rows, (-blocks) % 4), 127)], 1)
+            words = codes[:, 0::4] | (codes[:, 1::4] << 8) | (codes[:, 2::4] << 16) | (codes[:, 3::4] << 24)
+            return words.to(torch.uint32), values
+        sf = codes.to(torch.uint8)
+        return (sf.view(torch.float8_e8m0fnu) if sf_dtype == "float8_e8m0fnu" else sf), values
+
+    sfa, sa = scales(M, gran_a)
+    sfb, sb = scales(N, gran_b)
+    a_scaled = a * sa.repeat_interleave(gran_a, 1)
+    b_scaled = bt * sb.repeat_interleave(gran_b, 1)
+    return [x.to("xpu") for x in (a_in, b_in, sfa, sfb)], a_scaled @ b_scaled.T
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize(
+    "dtype,sf_dtype,gran_a,gran_b,bk,trans_B,sf_shared",
+    [
+        ("float8_e4m3fn", "uint32", 32, 32, 64, True, True),
+        ("float8_e5m2", "uint8", 32, 32, 64, False, False),
+        ("float4_e2m1fn", "float8_e8m0fnu", 32, 32, 128, True, False),
+        ("float4_e2m1fn", "uint32", 32, 32, 64, False, True),
+        ("float8_e4m3fn", "float32", 128, 128, 128, True, True),
+        ("float8_e5m2", "bfloat16", 128, 128, 64, True, False),
+        ("float4_e2m1fn", "float32", 64, 64, 128, False, True),
+        ("float8_e4m3fn", "uint8", 32, 128, 128, True, False),
+    ],
+)
+def test_xpu_gemm_blockscaled(dtype, sf_dtype, gran_a, gran_b, bk, trans_B, sf_shared):
+    """T.gemm_blockscaled on fp8 / fp4 DPAS: each scale format, granularity
+    (one DPAS step per scale block, several, different for A and B), B
+    layout and scale location."""
+    M, N, K = 256, 256, 512
+    inputs, ref = _blockscaled_inputs(M, N, K, dtype, sf_dtype, gran_a, gran_b, trans_B)
+    kernel = tilelang.compile(_blockscaled_gemm(M, N, K, 128, 128, bk, dtype, sf_dtype, gran_a, gran_b, trans_B, sf_shared), target="xpu")
+    c = torch.empty(M, N, device="xpu")
+    kernel(*inputs, c)
+    torch.testing.assert_close(c.cpu(), ref, rtol=1e-5, atol=1e-5 * ref.abs().max().item())
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_gemm_blockscaled_e8m0_codes():
+    """e8m0 code 0 scales by 2^-127 and 0xFF is NaN, as on CUDA: one row of A
+    each against ones."""
+    M, N, K = 128, 16, 64
+    a = torch.ones(M, K).to(torch.float8_e4m3fn)
+    b = torch.ones(N, K).to(torch.float8_e4m3fn)
+    sfa = torch.full((M, K // 32), 127, dtype=torch.uint8)
+    sfa[1], sfa[2], sfa[3, 1] = 0, 255, 128
+    sfb = torch.full((N, K // 32), 127, dtype=torch.uint8)
+    kernel = tilelang.compile(_blockscaled_gemm(M, N, K, 128, 16, 64, "float8_e4m3fn", "uint8", 32, 32, sf_shared=False), target="xpu")
+    c = torch.empty(M, N, device="xpu")
+    kernel(a.to("xpu"), b.to("xpu"), sfa.to("xpu"), sfb.to("xpu"), c)
+    c = c.cpu()
+    assert (c[0] == 64).all() and (c[1] == 64 * 2.0**-127).all() and c[2].isnan().all() and (c[3] == 32 + 64).all()
+
+
+def test_xpu_gemm_blockscaled_codegen():
+    """One DPAS step per scale block scales each tile's products into C at
+    once; longer blocks accumulate a partial of C per block. A and B come
+    from global memory (GemmGlobalOperands)."""
+    src = _lower_source(_blockscaled_gemm(256, 256, 512, 128, 128, 64, "float8_e4m3fn", "uint32", 32, 32))
+    assert "tl::dpas_m8n16k32_converted_scaled(" in src and "tl::e8m0_scale(" in src
+    assert "tl::dpas_scale_accumulate(" not in src and "tl::block_load_2d_transpose<" in src
+    src = _lower_source(_blockscaled_gemm(256, 256, 512, 128, 128, 128, "float4_e2m1fn", "float32", 128, 128))
+    assert "tl::dpas_scale_accumulate(" in src and "tl::dpas_m8n16k32_converted_scaled(" not in src
+
+
+@pytest.mark.parametrize(
+    "kwargs,match",
+    [
+        ({"dtype": "float16"}, "needs A and B of one fp8"),
+        ({"gran_a": 16, "gran_b": 16}, "multiples of 32"),
+        ({"k_start_offset": 32, "gran_a": 64, "gran_b": 64}, "k_start .* multiple of 64"),
+        ({"sf_dtype": "int16"}, "takes SFA as uint32"),
+        ({"sf_scope": "local.fragment"}, "from shared or global memory"),
+    ],
+)
+def test_xpu_gemm_blockscaled_rejects(kwargs, match):
+    """Unsupported block-scaled GEMMs fail with the reason; none falls back
+    to a GEMM that would drop the scales."""
+    args = {"dtype": "float8_e4m3fn", "sf_dtype": "uint32", "gran_a": 32, "gran_b": 32, "k_start_offset": 0, "sf_scope": "shared"}
+    args.update(kwargs)
+    func = _blockscaled_gemm(
+        256,
+        256,
+        512,
+        128,
+        128,
+        64,
+        args["dtype"],
+        args["sf_dtype"],
+        args["gran_a"],
+        args["gran_b"],
+        k_start_offset=args["k_start_offset"],
+        sf_scope=args["sf_scope"],
+    )
+    with pytest.raises(Exception, match=match):
+        _lower_source(func)
+
+
 def _philox4x32_10(ctr, key):
     """Philox4x32-10 of four 32-bit counter words and two key words."""
     mask = 0xFFFFFFFF

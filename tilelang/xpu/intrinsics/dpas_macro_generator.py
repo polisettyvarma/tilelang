@@ -896,6 +896,7 @@ class DpasIntrinEmitter:
         n_tiles: int | None = None,
         b_slot: PrimExpr = 0,
         a_offset_base: PrimExpr = 0,
+        scales: tuple[Buffer, Buffer] | None = None,
     ):
         """C tile (i, j) += A tile i * B tile j for the sub-group's tiles.
 
@@ -905,12 +906,17 @@ class DpasIntrinEmitter:
         by default) are used; a staged B holds just those, from tile slot
         ``b_slot`` on (the ``slot`` given to ldmatrix_b), and a staged A from
         element ``a_offset_base`` on (ldmatrix_a's ``base_offset``).
+
+        ``scales`` (fp8 / fp4 only), the local arrays SA (each tile row's A
+        scale, warp_rows * 8) and SB (each lane's B scale per tile column),
+        scales each tile's products: C += SA[row] * SB[col] * (A * B).
         """
         warp_rows, warp_cols, k_tiles = self.warp_rows, self.warp_cols, self.k_tiles
         group = warp_cols if n_tiles is None else n_tiles
         la, lb, lc = self.local_size_a, self.local_size_b, self.local_size_out
         if self.converted:
-            return self._dpas_fp8(A_buf, B_buf, C_local_buf, j_start, group, b_slot, a_offset_base)
+            return self._dpas_fp8(A_buf, B_buf, C_local_buf, j_start, group, b_slot, a_offset_base, scales)
+        assert scales is None, "block scales need fp8 / fp4 operands"
         sa, sb = self.stage_size_a, self.stage_size_b
         a_is_fragment, b_is_fragment = is_fragment(A_buf), is_fragment(B_buf)
         intrin = self.intrin
@@ -966,12 +972,37 @@ class DpasIntrinEmitter:
 
         return _convert(B_local, B_half)
 
-    def _dpas_fp8(self, A_half, B_half, C_local_buf, j_start, group, b_slot, a_offset_base):
+    def _dpas_fp8(self, A_half, B_half, C_local_buf, j_start, group, b_slot, a_offset_base, scales=None):
         """dpas for fp8: two fp16 DPAS per tile pair on the converted
         operands (fp8_to_half_a / fp8_to_half_b); ``a_offset_base`` is in
         ``A_half`` elements."""
         warp_rows, warp_cols, lc = self.warp_rows, self.warp_cols, self.local_size_out
         ha, hb = self.half_size_a, self.half_size_b
+
+        if scales is not None:
+            SA, SB = scales
+
+            @T.macro
+            def _scaled(A_half, B_half, C_local_buf):
+                for i in T.unroll(warp_rows):
+                    for j in T.unroll(group):
+                        T.call_extern(
+                            "handle",
+                            "tl::dpas_m8n16k32_converted_scaled",
+                            C_local_buf.data,
+                            (i * warp_cols + j_start + j) * lc,
+                            A_half.data,
+                            a_offset_base + i * ha,
+                            ha // 2,
+                            B_half.data,
+                            (b_slot + j) * hb,
+                            hb // 2,
+                            SA.data,
+                            i * self.M_DIM,
+                            SB[j_start + j],
+                        )
+
+            return _scaled(A_half, B_half, C_local_buf)
 
         @T.macro
         def _dpas(A_half, B_half, C_local_buf):

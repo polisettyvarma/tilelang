@@ -173,6 +173,11 @@ class GemmXPUDpas(GemmBase):
                     layouts[name] = (buf, layout)
         return layouts
 
+    def _block_scale(self, emitter: DpasIntrinEmitter):
+        """None for a dense GEMM; a BlockScale for T.gemm_blockscaled
+        (GemmXPUDpasBlockScaled)."""
+        return None
+
     def infer_layout(self, target: Target, thread_nums: int):
         # A shared operand already laid out (an annotation, or another GEMM
         # that reads it as the other operand) keeps its layout: see
@@ -234,6 +239,13 @@ class GemmXPUDpas(GemmBase):
         aligned = functools.reduce(tirx.And, checks) if checks else None
         k_steps = emitter.k_tiles
         clear_accum = self.clear_accum
+        # Block-scaled: the DPAS accumulate a segment of K steps into P.
+        bs = self._block_scale(emitter)
+        # Scales applied per K step to each tile's products, or per segment
+        # to a partial accumulator P of the whole C.
+        per_step = bs is not None and bs.per_step
+        partial = bs is not None and not bs.per_step
+        c_size = emitter.warp_rows * emitter.warp_cols * emitter.local_size_out
         # A register operand is indexed by the K step, so unroll the K loop to
         # keep those indices constant; otherwise IGC may move the fragment to
         # private memory.
@@ -318,12 +330,40 @@ class GemmXPUDpas(GemmBase):
                 load_b(B_local, B_half, ki, g * group, group, block_io, half * warp_cols + g * group)
 
         @T.macro
-        def multiply(A_mma, B_mma, ki, half, group):
-            for g in T.unroll(warp_cols // group):
-                emitter.dpas(A_mma, B_mma, C_buf, ki, g * group, group, b_slot=half * warp_cols + g * group, a_offset_base=a_base(half))
+        def multiply(A_mma, B_mma, acc, ki, half, group, scales):
+            if scales is not None:
+                # One call over all tile columns, rows outermost: per tile
+                # row, the 8 row scales broadcast from SA are live only for
+                # its columns (column groups outermost kept all of them live:
+                # 10 KB of spill at 256x128 tiles).
+                emitter.dpas(A_mma, B_mma, acc, ki, 0, warp_cols, b_slot=half * warp_cols, a_offset_base=a_base(half), scales=scales)
+            else:
+                for g in T.unroll(warp_cols // group):
+                    emitter.dpas(A_mma, B_mma, acc, ki, g * group, group, b_slot=half * warp_cols + g * group, a_offset_base=a_base(half))
+
+        # Block-scaled: SA / SB hold the scales of the segment of step ki.
+        @T.macro
+        def start_of_step(SA, SB, ki):
+            # A Python flag, then a TIR condition: kept apart.
+            if per_step:  # noqa: SIM102
+                if ki % bs.segment_steps == 0:
+                    bs.load(SA, SB, ki)
 
         @T.macro
-        def k_steps_loop(A_local, B_local, A_half, B_half, block_io, fallback):
+        def end_of_step(P, SA, SB, ki):
+            if partial:  # noqa: SIM102
+                if (ki + 1) % bs.segment_steps == 0:
+                    bs.load(SA, SB, ki + 1 - bs.segment_steps)
+                    bs.flush(C_buf, P, SA, SB)
+
+        def acc_buf(P):
+            return P if partial else C_buf
+
+        def scales(SA, SB):
+            return (SA, SB) if per_step else None
+
+        @T.macro
+        def k_steps_loop(A_local, B_local, A_half, B_half, P, SA, SB, block_io, fallback):
             group = b_group(block_io, fallback)
             # Block loads stage each group in its own slots, so a group's
             # loads need not wait for the previous group's DPAS to read the
@@ -337,11 +377,14 @@ class GemmXPUDpas(GemmBase):
                 for ki in T.unroll(k_steps):
                     if ki + 1 < k_steps:
                         stage(A_local, B_local, A_half, B_half, ki + 1, (ki + 1) % 2, block_io, group)
-                    multiply(mma(A_local, A_half), mma(B_local, B_half), ki, ki % 2, group)
+                    start_of_step(SA, SB, ki)
+                    multiply(mma(A_local, A_half), mma(B_local, B_half), acc_buf(P), ki, ki % 2, group, scales(SA, SB))
+                    end_of_step(P, SA, SB, ki)
             else:
                 for ki in k_loop(k_steps):
                     if not a_in_regs:
                         load_a(A_local, A_half, ki, 0, block_io)
+                    start_of_step(SA, SB, ki)
                     for g in T.unroll(emitter.warp_cols // group):
                         slot = g * group if distinct else 0
                         if not b_in_regs:
@@ -349,12 +392,14 @@ class GemmXPUDpas(GemmBase):
                         emitter.dpas(
                             A_buf if a_in_regs else mma(A_local, A_half),
                             B_buf if b_in_regs else mma(B_local, B_half),
-                            C_buf,
+                            acc_buf(P),
                             ki,
                             g * group,
                             group,
                             b_slot=slot,
+                            scales=scales(SA, SB),
                         )
+                    end_of_step(P, SA, SB, ki)
 
         @T.prim_func
         def _gemm() -> None:
@@ -363,8 +408,16 @@ class GemmXPUDpas(GemmBase):
             # Unused, and removed, unless the operands are fp8.
             A_half = T.alloc_local((stages * a_half_size,), "float16")
             B_half = T.alloc_local((stages * b_half_size,), "float16")
+            # Unused, and removed, unless the GEMM is block-scaled: the
+            # partial accumulator and the A (row) and B (column) scales.
+            P = T.alloc_local((c_size,), "float32")
+            SA = T.alloc_local(((emitter.warp_rows * emitter.M_DIM + 15) // 16,), "float32")
+            SB = T.alloc_local((emitter.warp_cols,), "float32")
             if clear_accum:
                 T.clear(C_buf)
+            if partial:
+                for x in T.unroll(c_size):
+                    P[x] = T.float32(0)
             if any(prefetch_distances.values()):
                 emitter.prefetch(A_region, B_region, prefetch_distances, loop_var)
             # Any runtime check runs once, choosing between two whole K loops:
@@ -372,10 +425,10 @@ class GemmXPUDpas(GemmBase):
             # then waits for each load before its DPAS (fp16 4096^3: 77 vs
             # 84 TFLOPS).
             if aligned is None:
-                k_steps_loop(A_local, B_local, A_half, B_half, False, False)
+                k_steps_loop(A_local, B_local, A_half, B_half, P, SA, SB, False, False)
             elif aligned:
-                k_steps_loop(A_local, B_local, A_half, B_half, True, False)
+                k_steps_loop(A_local, B_local, A_half, B_half, P, SA, SB, True, False)
             else:
-                k_steps_loop(A_local, B_local, A_half, B_half, False, True)
+                k_steps_loop(A_local, B_local, A_half, B_half, P, SA, SB, False, True)
 
         return _Simplify(_gemm, inline_let=True)

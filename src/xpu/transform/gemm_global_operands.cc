@@ -13,8 +13,9 @@
  *     T.gemm(A_shared, B_shared, C_local)
  *
  * into T.gemm(A[i0 : i0 + BM, k0 : k0 + BK], ..., C_local), drops the copy and,
- * once nothing uses it, the shared buffer. It only fires when the result is
- * the same:
+ * once nothing uses it, the shared buffer. T.gemm_blockscaled is rewritten
+ * the same way (its scale operands stay where they are). It only fires when the
+ * result is the same:
  *
  *  - the shared buffer is written by that one copy and read only by GEMMs that
  *    follow it in the same statement sequence, directly or nested in a later
@@ -55,6 +56,7 @@
 #include "op/builtin.h"
 #include "op/copy.h"
 #include "op/gemm.h"
+#include "op/gemm_blockscaled.h"
 #include "op/operator.h"
 #include "op/utils.h"
 #include "xpu/op/gemm.h"
@@ -151,6 +153,15 @@ bool QualifiesForBlockIO(const Buffer &buf, size_t row_dim) {
          (rows == nullptr || rows->value < kLimit);
 }
 
+// The tl.gemm or tl.gemm_blockscaled call of `stmt`, whose A and B are
+// arguments 0 and 1 alike.
+std::optional<Call> AsGemmCall(const Stmt &stmt) {
+  if (auto call = AsTileCall(stmt, Gemm::Get())) {
+    return call;
+  }
+  return AsTileCall(stmt, GemmBlockScaled::Get());
+}
+
 // Replaces operand `slot` of the GEMMs that read `shared` with `region`.
 // With `unbounded_rows` (`unbounded_cols`), the region may reach past the
 // tensor's rows (columns); the GEMM is annotated (xpu_unbounded_rows_a / _b,
@@ -165,7 +176,7 @@ public:
 
 private:
   Stmt VisitStmt_(const EvaluateNode *op) final {
-    auto call = AsTileCall(GetRef<Stmt>(op), Gemm::Get());
+    auto call = AsGemmCall(GetRef<Stmt>(op));
     if (!call) {
       return StmtExprMutator::VisitStmt_(op);
     }
@@ -201,7 +212,7 @@ std::vector<Call> CollectGemms(const Stmt &stmt) {
   std::vector<Call> gemms;
   PostOrderVisit(stmt, [&](const ObjectRef &node) {
     if (const auto *eval = node.as<EvaluateNode>()) {
-      if (auto call = AsTileCall(GetRef<Stmt>(eval), Gemm::Get())) {
+      if (auto call = AsGemmCall(GetRef<Stmt>(eval))) {
         gemms.push_back(call.value());
       }
     }
@@ -342,7 +353,7 @@ private:
     size_t last = i;
     bool nested = false;
     for (size_t j = i + 1; j < seq->size(); ++j) {
-      const bool direct = AsTileCall((*seq)[j], Gemm::Get()).has_value();
+      const bool direct = AsGemmCall((*seq)[j]).has_value();
       int hits = 0;
       for (const Call &gemm_call : CollectGemms((*seq)[j])) {
         TileOperator tile_op = ParseOperator(gemm_call);

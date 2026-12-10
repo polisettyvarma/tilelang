@@ -20,6 +20,12 @@ namespace xpu {
  */
 bool CanUseDpas(const GemmNode &op, int block_size, Target target);
 
+/*! \brief tl.gemm_blockscaled on DPAS (src/xpu/op/gemm_blockscaled.cc); it
+ * splits the tile among sub-groups as xpu.dpas does. Must match
+ * GEMM_INST_XPU_DPAS_BLOCK_SCALED in
+ * tilelang/xpu/op/gemm/gemm_dpas_blockscaled.py. */
+constexpr const char *kXPUDPASBlockScaled = "xpu.dpas.blockscaled";
+
 /*! \brief DpasRejection's answer for inputs DPAS never takes (fp32, fp64,
  * integers other than int8 / int4). */
 constexpr const char *kNoDpasForm = "no DPAS form";

@@ -292,7 +292,7 @@ struct Gemm {
     if (num_warps < 1) {
       num_warps = 1;
     }
-    if (gemm_inst == kXPUDPAS) {
+    if (gemm_inst == kXPUDPAS || gemm_inst == kXPUDPASBlockScaled) {
       return ComputeDpasWarpPartition(policy, M, N, num_warps);
     }
     // FMA distributes the output round-robin over all threads.

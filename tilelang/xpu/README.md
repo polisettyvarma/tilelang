@@ -168,7 +168,20 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
   two per byte) GEMMs with an fp32 accumulator are converted the same way,
   exactly: A·Bᵀ runs at 36-45 TFLOPS at 4096^3 (256x128x32 tiles with 256
   threads fastest), bound by the conversion; with a row-major B, whose
-  nibbles are gathered from shared memory one by one, at 15-21. A GEMM without `T.use_swizzle`
+  nibbles are gathered from shared memory one by one, at 15-21.
+  `T.gemm_blockscaled` takes fp8 or fp4 A and B with an fp32 fragment C,
+  with CUDA's row-major scale contract: SFA (rows of A) and SFB (columns of
+  C) by scale columns, in shared or global memory, each region starting at
+  the scale that holds `k_start`; `uint32` packs four e8m0 exponents (lowest
+  byte first), `uint8` and `float8_e8m0fnu` hold one, `float32`, `float16`
+  and `bfloat16` the scale itself. Granularities must be multiples of 32
+  (mx formats' 32, DeepGEMM's 128; not nvfp4's 16) and `k_start` a multiple
+  of their common block. BMG has no scaled DPAS: the DPAS run on the fp8 /
+  fp4 path and their products are scaled into C per scale block, so it runs
+  at about half the dense GEMM's speed (4096^3, 128x128 tiles, 256 threads,
+  scales read from global memory: e5m2 47-49 TFLOPS with 32 K per scale and
+  40 with 128, e4m3 14, fp4 22-24). Larger tiles run out of registers
+  (256x128: 7-16). A GEMM without `T.use_swizzle`
   whose B is over 16 MB runs as with `T.use_swizzle(4)`, so that
   work-groups running together share B's tiles in L2: 4-15% faster for
   fp16, bf16 and int8, and up to 80% with 128x128 tiles. fp8 GEMMs keep the
@@ -303,9 +316,10 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
   nothing: kernels on an XPU queue run one after another, so the wait always
   holds.
 - **Not supported:** Hopper and Blackwell features (TMA, TCGEN05,
-  `gemm_sp`, block-scaled GEMMs; `T.wgmma_gemm` runs as a `T.gemm`), mbarriers
+  `gemm_sp`, the `sf_layout="blockscaled_chunk_kmajor"` scale layout;
+  `T.wgmma_gemm` runs as a `T.gemm`), mbarriers
   (`T.alloc_barrier`, `T.alloc_cluster_barrier`; use `T.sync_threads`),
-  host-mapped tensors, `T.CUDASourceCodeKernel` (its CUDA source cannot be
+  `T.CUDASourceCodeKernel` (its CUDA source cannot be
   compiled for XPU), and the `cupti` and `cudagraph` profiler backends. Use
   `backend="event"` or `backend="wall"` with `do_bench`. nvcc-only compile
   flags passed in `compile_flags` are dropped with a warning.

@@ -289,6 +289,48 @@ TL_DEVICE void fp4_b_to_half(half_t *dst, int dst_offset, const int *src,
   __builtin_memcpy(dst + dst_offset, h, sizeof(h));
 }
 
+// Block-scaled GEMM (tl.gemm_blockscaled): the value of an e8m0 scale code,
+// 2^(code - 127), NaN for 0xFF, as CUDA's block-scaled MMA reads it.
+TL_DEVICE float e8m0_scale(uint32_t code) {
+  code &= 0xFFu;
+  const uint32_t bits =
+      code == 0xFFu ? 0x7FC00000u : (code == 0u ? 0x00400000u : code << 23);
+  return __builtin_bit_cast(float, bits);
+}
+
+// c[m] += sa(row0 + m) * sb * p[m] for a DPAS C tile, and p[m] = 0: one
+// scale segment's fp32 partial products, times the rows' A scales and the
+// lane's column B scale. The sub-group's row scales are spread over its
+// lanes, sa(r) = sa[r / 16] of lane r % 16, and broadcast as needed: every
+// lane holding all of them took registers that made large tiles spill.
+TL_DEVICE void dpas_scale_accumulate(float *c, int c_offset, float *p,
+                                     int p_offset, const float *sa, int row0,
+                                     float sb) {
+  const auto sg = sycl::ext::oneapi::this_work_item::get_sub_group();
+  TILELANG_PRAGMA_UNROLL
+  for (int m = 0; m < 8; ++m) {
+    const float s =
+        sycl::group_broadcast(sg, sa[(row0 + m) / 16], (row0 + m) % 16);
+    c[c_offset + m] += (s * sb) * p[p_offset + m];
+    p[p_offset + m] = 0.0f;
+  }
+}
+
+// One fp8 / fp4 DPAS tile pair of a block-scaled GEMM: the two fp16 DPAS of
+// a 32-K step (operands a + a_step and b + b_step for the second) into a
+// fresh accumulator, then c[m] += sa(row0 + m) * sb * that.
+TL_DEVICE void dpas_m8n16k32_converted_scaled(float *c, int c_offset,
+                                              const half_t *a, int a_offset,
+                                              int a_step, const half_t *b,
+                                              int b_offset, int b_step,
+                                              const float *sa, int row0,
+                                              float sb) {
+  float p[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  dpas_m8n16k16(p, 0, a, a_offset, b, b_offset);
+  dpas_m8n16k16(p, 0, a, a_offset + a_step, b, b_offset + b_step);
+  dpas_scale_accumulate(c, c_offset, p, 0, sa, row0, sb);
+}
+
 // tfloat32: c[0..7] += A[8x8] * B[8x16] with fp32 accumulation. The inputs
 // are fp32 values; the hardware keeps their top 19 bits (sign, exponent and
 // 10 mantissa bits), truncating, as mma.sync does on CUDA. For lane l:
