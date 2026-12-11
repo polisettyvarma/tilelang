@@ -773,8 +773,7 @@ def test_e2e_fp8_manual_decouple():
     )
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_ge(9)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(9)
 def test_e2e_scalar_load_no_cast_buffer():
     """Test that scalar memory load (b[0]) is not decoupled into a cast buffer.
 

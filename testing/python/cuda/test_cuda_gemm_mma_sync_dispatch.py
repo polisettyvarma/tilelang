@@ -4,6 +4,9 @@ import tilelang
 import tilelang.language as T
 import tilelang.testing
 from tilelang import tvm
+from tilelang.utils.device import IS_CUDA
+
+DEV = "cuda" if IS_CUDA else "xpu"
 
 
 def _make_gemm_kernel(dtype, accum_dtype, K=64):
@@ -69,19 +72,18 @@ def test_gemm_mma_sync_supported_dtype_combo_lowers_on_ampere(dtype, accum_dtype
         ("bfloat16", "float32"),
     ],
 )
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version(8)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(8)
 def test_gemm_mma_sync_supported_dtype_combo_runs(dtype, accum_dtype):
     import torch
 
     kernel = tilelang.compile(
         _make_gemm_kernel(dtype, accum_dtype),
         out_idx=[2],
-        target="cuda",
+        target=DEV,
     )
     torch.manual_seed(0)
-    a = torch.randn(64, 64, device="cuda", dtype=getattr(torch, dtype))
-    b = torch.randn(64, 64, device="cuda", dtype=getattr(torch, dtype))
+    a = torch.randn(64, 64, device=DEV, dtype=getattr(torch, dtype))
+    b = torch.randn(64, 64, device=DEV, dtype=getattr(torch, dtype))
     out = kernel(a, b)
     ref = (a.float() @ b.float()).to(getattr(torch, accum_dtype))
     torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-2)
