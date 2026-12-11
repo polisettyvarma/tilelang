@@ -1,3 +1,6 @@
+import re
+
+import pytest
 import torch
 import tilelang.testing
 from tilelang import language as T
@@ -23,6 +26,24 @@ block_DK = 64
 block_DV = 32
 threads = 128
 num_stages = 0
+
+
+def _version(module):
+    try:
+        mod = __import__(module)
+    except ImportError:
+        return None
+    return tuple(int(x) for x in re.findall(r"\d+", mod.__version__.split("+")[0])[:3])
+
+
+# flash-linear-attention, the reference for these examples, used Triton block
+# pointers until 0.6.1; Triton releases after 3.8 removed them.
+_triton = _version("triton")
+_fla = _version("fla")
+skip_old_fla_on_new_triton = pytest.mark.skipif(
+    _triton is not None and _triton[:2] > (3, 8) and _fla is not None and _fla < (0, 6, 1),
+    reason="flash-linear-attention before 0.6.1 uses Triton block pointers, removed after Triton 3.8",
+)
 
 
 def test_example_wy_fast_compilation():
@@ -240,6 +261,7 @@ def test_example_cumsum_compilation():
     G_new_tilelang = kernel(G)  # noqa: F841
 
 
+@skip_old_fla_on_new_triton
 def test_example_chunk_delta_h_compilation():
     from example_chunk_delta_h import tilelang_chunk_gated_delta_rule_fwd_h, prepare_input
 
@@ -280,6 +302,7 @@ def test_example_chunk_delta_h_compilation():
 
 
 # tfloat32 has no CDNA lowering; NVIDIA and Intel XPU (DPAS) run it.
+@skip_old_fla_on_new_triton
 @tilelang.testing.requires_any(tilelang.testing.requires_cuda, tilelang.testing.requires_xpu)
 def test_example_chunk_delta_bwd_compilation():
     from example_chunk_delta_bwd import tilelang_chunk_gated_delta_rule_bwd_dhu, prepare_input
