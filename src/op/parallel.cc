@@ -287,11 +287,17 @@ bool ParallelOpNode::IsBufferCompletelyReplicated(
   if (!IsFragmentBuffer(buffer))
     return false;
   auto frag = layout_map[buffer].as<Fragment>().value();
-  // buffer indices should be IntImm
-  for (const auto &index : GetAccessInfo(buffer).indices) {
+  // Only a scalar access (every index constant) can read a replicated
+  // fragment. An access with a loop variable, such as mask[1, i] on a
+  // multi-versioned pipeline fragment, is an ordinary indexed access.
+  const auto &indices = GetAccessInfo(buffer).indices;
+  for (const auto &index : indices) {
     if (!index.as<IntImmNode>()) {
       return false;
-    } else if (index.as<IntImmNode>()->value != 0) {
+    }
+  }
+  for (const auto &index : indices) {
+    if (index.as<IntImmNode>()->value != 0) {
       LOG(FATAL) << "buffer " << buffer << " is not completed replicated";
     }
   }
@@ -369,21 +375,27 @@ LayoutMap ParallelOpNode::InferLayout(const LayoutInferArgs &layout_args,
       if (!IsFragmentBuffer(buffer))
         continue;
 
-      // Check if all indices are zero
-      bool all_indices_zero = true;
+      // A scalar access (every index constant) must be fragment[0, ...]: the
+      // fragment is then replicated on all threads. An access with a loop
+      // variable, such as mask[1, i] on a fragment the software pipeline
+      // multi-versioned, is left to the other inference levels.
+      bool all_indices_constant = true;
       for (const auto &index : access.indices) {
-        if (const auto *imm = index.as<IntImmNode>()) {
-          if (imm->value != 0) {
-            all_indices_zero = false;
+        if (!index.as<IntImmNode>()) {
+          all_indices_constant = false;
+        }
+      }
+      bool all_indices_zero = all_indices_constant;
+      if (all_indices_constant) {
+        for (const auto &index : access.indices) {
+          const int64_t value = index.as<IntImmNode>()->value;
+          if (value != 0) {
             LOG(FATAL)
-                << "Fragment buffer access with non-zero index [" << imm->value
+                << "Fragment buffer access with non-zero index [" << value
                 << "] is not supported. "
                 << "Only fragment[0] access is allowed within T.Parallel loop."
                 << SpanHintSuffix(buffer->span);
           }
-        } else {
-          // Non-constant index, not all zero
-          all_indices_zero = false;
         }
       }
 

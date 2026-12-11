@@ -238,5 +238,44 @@ def test_pipeline_multi_versions_shared_buffer_read_through_view(num_stages):
     torch.testing.assert_close(out, x + 1, rtol=0, atol=0)
 
 
+@tilelang.jit
+def pipelined_fragment_mask(num_stages, iters=2, width=32):
+    @T.prim_func
+    def main(idx: T.Tensor((iters, width), T.int32), x: T.Tensor((64, 4), T.float32), out: T.Tensor((iters, width, 4), T.float32)):
+        with T.Kernel(1, threads=128):
+            mask = T.alloc_fragment((width,), T.bool)
+            idx_s = T.alloc_shared((width,), T.int32)
+            vals = T.alloc_shared((width, 4), T.float32)
+            acc = T.alloc_fragment((width, 4), T.float32)
+            for k in T.Pipelined(iters, num_stages=num_stages):
+                for i in T.Parallel(width):
+                    idx_s[i] = T.max(idx[k, i], 0)
+                    mask[i] = idx[k, i] >= 0
+                for i, j in T.Parallel(width, 4):
+                    vals[i, j] = x[idx_s[i], j]
+                for i, j in T.Parallel(width, 4):
+                    acc[i, j] = T.if_then_else(mask[i], vals[i, j], -1.0)
+                T.copy(acc, out[k, 0, 0])
+
+    return main
+
+
+@pytest.mark.parametrize("num_stages", [1, 2])
+def test_pipeline_multi_versioned_fragment_read_with_constant_version(num_stages):
+    # With 2 stages the mask fragment, written with the gather indices and
+    # read a stage later, gets a version dimension; over a constant trip
+    # count the versions are constant indices (mask[1, i]), which layout
+    # inference must accept.
+    import torch
+
+    device = get_current_device()
+    idx = torch.randint(-8, 64, (2, 32), dtype=torch.int32, device=device)
+    x = torch.randn(64, 4, device=device)
+    out = torch.zeros(2, 32, 4, device=device)
+    pipelined_fragment_mask(num_stages)(idx, x, out)
+    ref = torch.where((idx >= 0)[..., None], x[idx.clamp(min=0)], -1.0)
+    torch.testing.assert_close(out, ref, rtol=0, atol=0)
+
+
 if __name__ == "__main__":
     tilelang.testing.main()
