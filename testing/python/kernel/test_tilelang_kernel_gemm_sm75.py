@@ -4,8 +4,11 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+from tilelang.utils.device import IS_CUDA
 from tilelang import tvm
 from tvm.tirx.stmt_functor import post_order_visit
+
+DEV = "cuda" if IS_CUDA else "xpu"
 
 
 def _make_gemm_kernel(M, N, K, block_M, block_N, block_K, in_dtype, out_dtype, accum_dtype):
@@ -167,19 +170,18 @@ def _make_pipelined_gemm_kernel(
     return main
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_eq(7, 5)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(7, 5, mode="eq")
 @pytest.mark.parametrize("transpose_B", [True, False])
 def test_sm75_f16_gemm_pipelined_multi_stage_matches_torch(transpose_B):
     M = N = K = 128
     kernel = tilelang.compile(
         _make_pipelined_gemm_kernel(M, N, K, 64, 64, 32, 2, transpose_B),
-        target="cuda",
+        target=DEV,
         out_idx=[2],
     )
-    a = torch.randn((M, K), device="cuda", dtype=torch.float16)
+    a = torch.randn((M, K), device=DEV, dtype=torch.float16)
     b_shape = (N, K) if transpose_B else (K, N)
-    b = torch.randn(b_shape, device="cuda", dtype=torch.float16)
+    b = torch.randn(b_shape, device=DEV, dtype=torch.float16)
     c = kernel(a, b)
     ref = a.float() @ (b.float().T if transpose_B else b.float())
 

@@ -3,6 +3,9 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+from tilelang.utils.device import IS_CUDA
+
+DEV = "cuda" if IS_CUDA else "xpu"
 
 
 def _make_fragment_cast_into_rs_gemm():
@@ -33,15 +36,14 @@ def _make_fragment_cast_into_rs_gemm():
     return main
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_eq(7, 0)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(7, 0, mode="eq")
 def test_sm70_fragment_cast_copy_feeds_rs_gemm():
-    kernel = tilelang.compile(_make_fragment_cast_into_rs_gemm(), target="cuda", out_idx=[2])
+    kernel = tilelang.compile(_make_fragment_cast_into_rs_gemm(), target=DEV, out_idx=[2])
     source = kernel.get_kernel_source()
     assert "tl_frag_copy" not in source
 
-    a = torch.randn((64, 16), device="cuda", dtype=torch.float16)
-    b = torch.randn((16, 16), device="cuda", dtype=torch.float16)
+    a = torch.randn((64, 16), device=DEV, dtype=torch.float16)
+    b = torch.randn((16, 16), device=DEV, dtype=torch.float16)
     c = kernel(a, b)
     ref = a.float() @ b.float()
 

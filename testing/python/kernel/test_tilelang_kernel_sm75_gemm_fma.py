@@ -3,6 +3,10 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+from tilelang.utils.device import IS_CUDA
+
+DEV = "cuda" if IS_CUDA else "xpu"
+
 
 _SM75 = {"kind": "cuda", "arch": "sm_75"}
 
@@ -67,32 +71,29 @@ def test_sm75_fp16_gemm_keeps_mma_path():
 # ---------------------------------------------------------------------------
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_eq(7, 5)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(7, 5, mode="eq")
 def test_sm75_fp32_gemm_fma_matches_torch():
-    kernel = tilelang.compile(_make_ss_gemm(64, 64, 32, T.float32, T.float32), target="cuda", out_idx=[2])
-    a = torch.randn((64, 32), device="cuda", dtype=torch.float32)
-    b = torch.randn((32, 64), device="cuda", dtype=torch.float32)
+    kernel = tilelang.compile(_make_ss_gemm(64, 64, 32, T.float32, T.float32), target=DEV, out_idx=[2])
+    a = torch.randn((64, 32), device=DEV, dtype=torch.float32)
+    b = torch.randn((32, 64), device=DEV, dtype=torch.float32)
     c = kernel(a, b)
     tilelang.testing.torch_assert_close(c, a @ b, rtol=1e-4, atol=1e-4)
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_eq(7, 5)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(7, 5, mode="eq")
 def test_sm75_fp64_gemm_fma_matches_torch():
-    kernel = tilelang.compile(_make_ss_gemm(32, 32, 32, T.float64, T.float64), target="cuda", out_idx=[2])
-    a = torch.randn((32, 32), device="cuda", dtype=torch.float64)
-    b = torch.randn((32, 32), device="cuda", dtype=torch.float64)
+    kernel = tilelang.compile(_make_ss_gemm(32, 32, 32, T.float64, T.float64), target=DEV, out_idx=[2])
+    a = torch.randn((32, 32), device=DEV, dtype=torch.float64)
+    b = torch.randn((32, 32), device=DEV, dtype=torch.float64)
     c = kernel(a, b)
     tilelang.testing.torch_assert_close(c, a @ b, rtol=1e-8, atol=1e-8)
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_eq(7, 5)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(7, 5, mode="eq")
 def test_sm75_bf16_gemm_fma_matches_torch():
-    kernel = tilelang.compile(_make_ss_gemm(64, 64, 32, T.bfloat16, T.float32), target="cuda", out_idx=[2])
-    a = torch.randn((64, 32), device="cuda", dtype=torch.bfloat16)
-    b = torch.randn((32, 64), device="cuda", dtype=torch.bfloat16)
+    kernel = tilelang.compile(_make_ss_gemm(64, 64, 32, T.bfloat16, T.float32), target=DEV, out_idx=[2])
+    a = torch.randn((64, 32), device=DEV, dtype=torch.bfloat16)
+    b = torch.randn((32, 64), device=DEV, dtype=torch.bfloat16)
     c = kernel(a, b)
     ref = a.float() @ b.float()
     tilelang.testing.torch_assert_close(c, ref, rtol=1e-2, atol=1e-2, max_mismatched_ratio=0.01)

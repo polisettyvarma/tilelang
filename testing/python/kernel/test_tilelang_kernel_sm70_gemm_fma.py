@@ -3,6 +3,9 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+from tilelang.utils.device import IS_CUDA
+
+DEV = "cuda" if IS_CUDA else "xpu"
 
 
 def _make_bf16_ss_gemm():
@@ -75,30 +78,28 @@ def _make_fp16_transposed_a_ss_gemm():
     return main
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_eq(7, 0)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(7, 0, mode="eq")
 def test_sm70_bf16_ss_gemm_uses_fma_fallback():
-    kernel = tilelang.compile(_make_bf16_ss_gemm(), target="cuda", out_idx=[2])
+    kernel = tilelang.compile(_make_bf16_ss_gemm(), target=DEV, out_idx=[2])
     source = kernel.get_kernel_source()
     assert "mma_sync_sm70<tl::DataType::kBFloat16" not in source
 
-    a = torch.randn((64, 16), device="cuda", dtype=torch.bfloat16)
-    b = torch.randn((16, 16), device="cuda", dtype=torch.bfloat16)
+    a = torch.randn((64, 16), device=DEV, dtype=torch.bfloat16)
+    b = torch.randn((16, 16), device=DEV, dtype=torch.bfloat16)
     c = kernel(a, b)
     ref = a.float() @ b.float()
 
     tilelang.testing.torch_assert_close(c, ref, rtol=1e-2, atol=1e-2, max_mismatched_ratio=0.01)
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_eq(7, 0)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(7, 0, mode="eq")
 def test_sm70_bf16_rs_gemm_uses_fma_fallback():
-    kernel = tilelang.compile(_make_bf16_ss_and_rs_gemm(), target="cuda", out_idx=[2])
+    kernel = tilelang.compile(_make_bf16_ss_and_rs_gemm(), target=DEV, out_idx=[2])
     source = kernel.get_kernel_source()
     assert "mma_sync_sm70<tl::DataType::kBFloat16" not in source
 
-    a = torch.randn((64, 16), device="cuda", dtype=torch.bfloat16) * 0.25
-    b = torch.randn((16, 16), device="cuda", dtype=torch.bfloat16) * 0.25
+    a = torch.randn((64, 16), device=DEV, dtype=torch.bfloat16) * 0.25
+    b = torch.randn((16, 16), device=DEV, dtype=torch.bfloat16) * 0.25
     c = kernel(a, b)
     p = (a.float() @ b.float()).to(torch.bfloat16)
     ref = p.float() @ b.float()
@@ -106,15 +107,14 @@ def test_sm70_bf16_rs_gemm_uses_fma_fallback():
     tilelang.testing.torch_assert_close(c, ref, rtol=2e-2, atol=2e-2, max_mismatched_ratio=0.01)
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_eq(7, 0)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(7, 0, mode="eq")
 def test_sm70_fp16_transposed_a_uses_fma_fallback():
-    kernel = tilelang.compile(_make_fp16_transposed_a_ss_gemm(), target="cuda", out_idx=[2])
+    kernel = tilelang.compile(_make_fp16_transposed_a_ss_gemm(), target=DEV, out_idx=[2])
     source = kernel.get_kernel_source()
     assert "mma_sync_sm70" not in source
 
-    a = torch.randn((16, 64), device="cuda", dtype=torch.float16) * 0.25
-    b = torch.randn((16, 16), device="cuda", dtype=torch.float16) * 0.25
+    a = torch.randn((16, 64), device=DEV, dtype=torch.float16) * 0.25
+    b = torch.randn((16, 16), device=DEV, dtype=torch.float16) * 0.25
     c = kernel(a, b)
     ref = a.t().float() @ b.float()
 
