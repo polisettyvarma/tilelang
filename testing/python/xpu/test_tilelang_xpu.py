@@ -2411,6 +2411,20 @@ def test_xpu_sync_grid():
         big(torch.zeros(2, 100000 * 128, dtype=torch.int32, device="xpu"))
 
 
+@tilelang.testing.requires_xpu
+def test_xpu_sync_grid_rejects_graph_capture():
+    """Level Zero graphs cannot hold a root-sync launch, so capturing one is
+    rejected at the launch; the kernel still runs outside the graph."""
+    groups = 16
+    kernel = tilelang.compile(_grid_sync_rounds(groups), target="xpu")
+    x = torch.zeros(2, groups * 128, dtype=torch.int32, device="xpu")
+    graph = torch.xpu.XPUGraph()
+    with pytest.raises(Exception, match=r"T.sync_grid\) cannot be captured in an XPU graph"), torch.xpu.graph(graph):
+        kernel(x)
+    kernel(x)
+    assert torch.equal(x[0].cpu().long(), _grid_sync_reference(groups))
+
+
 def _philox4x32_10(ctr, key):
     """Philox4x32-10 of four 32-bit counter words and two key words."""
     mask = 0xFFFFFFFF

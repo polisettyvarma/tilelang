@@ -682,7 +682,11 @@ branches.
   and `tl_xpu_rt_launch` (`kTLXPULaunchRootSync`) launches them with
   `nd_launch(..., launch_config(range, properties{use_root_sync}), kernel)`
   after checking the grid against `max_num_work_groups`, which fails a grid
-  that cannot be resident at once instead of letting it deadlock.
+  that cannot be resident at once instead of letting it deadlock. On a
+  recording queue it fails instead: Level Zero records the launch, but
+  `urGraphInstantiateGraphExp` returns `UR_RESULT_ERROR_UNSUPPORTED_FEATURE`
+  for a graph holding it, which torch reports only as "Failed to instantiate
+  native UR executable graph" at the end of the capture.
 - Builtins: `tl.xpu_dpas` → `__spirv_SubgroupMatrixMultiplyAccumulateINTEL`
   (or `joint_matrix` in a first cut); block I/O builtins → SPIR-V 2D block
   intrinsics; math via `intrin_rule_xpu.cc` (`sycl::` / `sycl::native::`).

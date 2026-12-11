@@ -348,8 +348,17 @@ tl_xpu_rt_launch(void *queue, void *kernel, const size_t global[3],
                             sycl::range<3>(local[0], local[1], local[2]));
     const bool root_sync = (flags & kTLXPULaunchRootSync) != 0;
     if (root_sync) {
-      // A grid-wide barrier needs every work-group resident at once.
       namespace syclex = sycl::ext::oneapi::experimental;
+      // Level Zero records a root-sync (cooperative) launch, but cannot
+      // instantiate a graph holding one (urGraphInstantiateGraphExp returns
+      // UR_RESULT_ERROR_UNSUPPORTED_FEATURE); say so at the launch instead.
+      if (q->ext_oneapi_get_state() == syclex::queue_state::recording) {
+        return Fail("a kernel that synchronizes its whole grid (T.sync_grid) "
+                    "cannot be captured in an XPU graph (torch.xpu.graph): "
+                    "Level Zero graphs do not support root-sync launches; "
+                    "launch it outside the graph");
+      }
+      // A grid-wide barrier needs every work-group resident at once.
       const size_t groups = range.get_group_range().size();
       const size_t max_groups = k->ext_oneapi_get_info<
           syclex::info::kernel_queue_specific::max_num_work_groups>(

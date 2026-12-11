@@ -335,7 +335,9 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
   launched with `use_root_sync`, the counterpart of CUDA's cooperative
   launch: all its work-groups must be resident at once, and a larger grid
   raises an error naming the device's limit (on a B60, 160 work-groups of
-  128 or 256 threads) rather than hanging.
+  128 or 256 threads) rather than hanging. Such a kernel cannot be captured
+  in an XPU graph (`torch.xpu.graph`). Level Zero graphs do not support
+  root-sync launches, so capturing one raises an error at the launch.
 - **Not supported:** Hopper and Blackwell features (TMA, TCGEN05,
   `gemm_sp`; `T.wgmma_gemm` runs as a `T.gemm`), mbarriers
   (`T.alloc_barrier`, `T.alloc_cluster_barrier`; use `T.sync_threads`),
