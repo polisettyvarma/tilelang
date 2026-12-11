@@ -40,6 +40,8 @@ CODEGENS = [
         marks=tilelang.testing.requires_metal.marks(support_required="optional"),
         id="metal",
     ),
+    # XPU source codegen is always built and needs no device.
+    pytest.param("xpu_without_compile", {"kind": "xpu", "arch": "bmg"}, "TL_DEVICE", id="xpu"),
     pytest.param(
         "ascend_without_compile",
         "ascend",
