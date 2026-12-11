@@ -18,10 +18,37 @@ _XPU_VECTORIZED_CAST = {
 }
 
 
-def _uses_vectorized_cast(code, check_str, lanes):
+# XPU converts fp8 / fp4 / e8m0 lane by lane in software (BMG has no
+# conversion instructions); a vectorized cast builds the destination vector
+# from the lanes of the source vector: (vector type, element type).
+_XPU_VECTOR_TYPES = {
+    "float32": ("float", "float"),
+    "float64": ("double", "double"),
+    "float16": ("half", "half_t"),
+    "bfloat16": ("bfloat16x", "bfloat16_t"),
+    "float8_e4m3fn": ("fp8_e4x", "fp8_e4_t"),
+    "float8_e5m2": ("fp8_e5x", "fp8_e5_t"),
+    "float8_e8m0fnu": ("fp8_e8x", "fp8_e8_t"),
+    "float4_e2m1fn": ("fp4_e2x", "fp4_e2_t"),
+}
+
+
+def _xpu_lane_cast(dst_dtype, lanes):
+    """A regex for a lanes-wide XPU vector built from per-lane conversions
+    of the lanes of one source vector."""
+    vector, element = _XPU_VECTOR_TYPES[str(dst_dtype)]
+    width = r"\d+" if lanes is None else str(lanes)
+    elems = r", ".join(rf"\(\({element}\)\(float\)\((\w+)\[{i}\]\)\)" for i in range(2))
+    return rf"{vector}{width}\{{\{{?{elems}"
+
+
+def _uses_vectorized_cast(code, check_str, lanes, dst_dtype=None):
     if "__tl_item" in code:
-        assert check_str in _XPU_VECTORIZED_CAST, f"no XPU spelling for {check_str}"
-        return re.search(_XPU_VECTORIZED_CAST[check_str].format(lanes=lanes), code) is not None
+        if check_str in _XPU_VECTORIZED_CAST:
+            return re.search(_XPU_VECTORIZED_CAST[check_str].format(lanes=lanes), code) is not None
+        assert str(dst_dtype) in _XPU_VECTOR_TYPES, f"no XPU spelling for {check_str}"
+        m = re.search(_xpu_lane_cast(dst_dtype, lanes), code)
+        return m is not None and m.group(1) == m.group(2)
     return check_str in code
 
 
@@ -76,7 +103,7 @@ def run_vectorized_cast(src_dtype: T.dtype, dst_dtype: T.dtype, check_str: str, 
 
     code = kernel.get_kernel_source()
     code_parallel = kernel_parallel.get_kernel_source()
-    assert _uses_vectorized_cast(code, check_str, lanes) and _uses_vectorized_cast(code_parallel, check_str, lanes), (
+    assert _uses_vectorized_cast(code, check_str, lanes, dst_dtype) and _uses_vectorized_cast(code_parallel, check_str, lanes, dst_dtype), (
         f"Cast {src_dtype} to {dst_dtype} with {lanes=} is not vectorized!"
     )
 
@@ -119,8 +146,7 @@ def test_vectorized_cast(src_dtype, dst_dtype, check_str, lanes):
     run_vectorized_cast(src_dtype, dst_dtype, check_str, lanes)
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_ge(8, 9)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(8, 9)
 @pytest.mark.parametrize(
     "src_dtype, dst_dtype, check_str, lanes",
     [
@@ -153,8 +179,7 @@ def test_vectorized_cast_fp8(src_dtype, dst_dtype, check_str, lanes):
     run_vectorized_cast(src_dtype, dst_dtype, check_str, lanes)
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_ge(10, 0)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(10, 0)
 @pytest.mark.parametrize(
     "src_dtype, dst_dtype, check_str, lanes",
     [
@@ -176,8 +201,7 @@ def test_vectorized_cast_fp4(src_dtype, dst_dtype, check_str, lanes):
     run_vectorized_cast(src_dtype, dst_dtype, check_str, lanes)
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_ge(10, 0)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(10, 0)
 @pytest.mark.parametrize(
     "src_dtype, dst_dtype, check_str, lanes",
     [
@@ -253,8 +277,7 @@ def fp4_fp8_kernel(elements, lanes, via_fp32):
     return main
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_ge(8, 9)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(8, 9)
 @pytest.mark.skipif(not hasattr(torch, "float4_e2m1fn_x2"), reason="PyTorch packed FP4 dtype is unavailable")
 @pytest.mark.parametrize("lanes", [1, 2, 4, 8])
 @pytest.mark.parametrize("via_fp32", [False, True])
@@ -262,8 +285,14 @@ def test_fp4_fp8_exact(lanes, via_fp32):
     # Every four-nibble word exercises magnitude, sign, and lane ordering.
     elements = 65536 * 4
     kernel = tilelang.compile(fp4_fp8_kernel(elements, lanes, via_fp32), pass_configs={"tirx.disable_vectorize": lanes == 1})
-    # The vectorizer splits wider casts into four-lane chunks.
-    assert fp4_to_fp8_helper(min(lanes, 4)) in kernel.get_kernel_source()
+    source = kernel.get_kernel_source()
+    if "__tl_item" in source:
+        # XPU converts each e2m1 lane exactly through float.
+        if lanes > 1:
+            assert re.search(_xpu_lane_cast("float8_e4m3fn", None), source), source
+    else:
+        # The vectorizer splits wider casts into four-lane chunks.
+        assert fp4_to_fp8_helper(min(lanes, 4)) in source
     words = torch.arange(65536, dtype=torch.int32, device=get_current_device())[:, None]
     packed = ((words >> torch.tensor([0, 8], device=get_current_device())) & 255).to(torch.uint8).flatten()
     nibbles = ((words >> torch.tensor([0, 4, 8, 12], device=get_current_device())) & 15).flatten().long()
