@@ -1515,18 +1515,31 @@ void CodeGenTileLangXPU::VisitExpr_(const FloatImmNode *op,
 // cvt.rs.satfinite.{f16x2,bf16x2}.f32: one rbits word feeds a pair of
 // lanes, its low half the even lane and its high half the odd one, and a
 // wider vector reuses it for every pair (the vectorizer only widens a cast
-// whose rbits is the same for all its lanes).
+// whose rbits is the same for all its lanes). To float8_e4m3fn / float8_e5m2
+// / float4_e2m1fn, as cvt.rs.satfinite.{e4m3x4,e5m2x4,e2m1x4}.f32: the word
+// feeds four lanes, lanes 0 and 1 of each four taking its e / f bits and
+// lanes 2 and 3 its a / b bits (tl::f32_to_*_rs in fp8.h).
 void CodeGenTileLangXPU::PrintStochasticRoundCast(const CastNode *op,
                                                   std::ostream &os) {
   const DataType from = op->value.dtype();
   const DataType to = op->dtype;
-  const char *name = to.is_float16() ? "fp16" : "bf16";
+  const bool half = to.is_float16() || to.is_bfloat16();
+  const std::string name = to.is_float16()    ? "fp16"
+                           : to.is_bfloat16() ? "bf16"
+                                              : SmallFloatTypeName(to);
   bool sat = true;
   if (auto it = op->annotations.find("sat"); it != op->annotations.end()) {
     sat = Downcast<IntImm>((*it).second)->value != 0;
   }
+  std::ostringstream dst;
+  if (half) {
+    dst << name;
+  } else {
+    dst << to.element_of();
+  }
   TVM_FFI_CHECK(sat, ValueError)
-      << "sat=false is not supported for stochastic rounding f32 -> " << name
+      << "sat=false is not supported for stochastic rounding f32 -> "
+      << dst.str()
       << ": the conversion saturates, as CUDA's cvt.rs.satfinite does";
   auto it = op->annotations.find("rbits");
   TVM_FFI_CHECK(it != op->annotations.end(), ValueError)
@@ -1539,11 +1552,29 @@ void CodeGenTileLangXPU::PrintStochasticRoundCast(const CastNode *op,
       << "rbits for a stochastically rounded cast must be a 32-bit integer "
          "scalar, got "
       << rbits.dtype();
-  const std::string cvt = std::string("tl::cvt_f32_to_") +
-                          (to.is_float16() ? "f16" : "bf16") + "_rs";
   const std::string bits = "((uint)(" + PrintExpr(rbits) + "))";
+  // The conversion of lane i of `lanes`, given the source and the word.
+  std::string small;
+  if (!half) {
+    small = to.is_float4_e2m1fn() ? "e2m1"
+            : to.is_float8_e5m2() ? "e5m2"
+                                  : "e4m3";
+  }
+  auto convert = [&](int i, int lanes, const std::string &value,
+                     const std::string &word) {
+    std::ostringstream e;
+    if (half) {
+      e << "tl::cvt_f32_to_" << (to.is_float16() ? "f16" : "bf16") << "_rs("
+        << value << ", " << word << (i % 2 ? " >> 16" : "") << ")";
+    } else {
+      const bool high = lanes >= 4 && i % 4 >= 2;
+      e << name << "_t::from_bits(tl::f32_to_" << small << "_rs<"
+        << (high ? "true" : "false") << ">(" << value << ", " << word << "))";
+    }
+    return e.str();
+  };
   if (to.lanes() == 1) {
-    os << cvt << "(" << PrintExpr(op->value) << ", " << bits << ")";
+    os << convert(0, 1, PrintExpr(op->value), bits);
     return;
   }
   std::string src = SSAGetID(PrintExpr(op->value), from);
@@ -1553,11 +1584,9 @@ void CodeGenTileLangXPU::PrintStochasticRoundCast(const CastNode *op,
   PrintType(to, stream);
   stream << ' ' << ret << ";\n";
   for (int i = 0; i < to.lanes(); ++i) {
-    std::ostringstream elem;
-    elem << cvt << "(";
-    PrintVecElemLoad(src, from, i, elem);
-    elem << ", " << word << (i % 2 ? " >> 16" : "") << ")";
-    PrintVecElemStore(ret, to, i, elem.str());
+    std::ostringstream value;
+    PrintVecElemLoad(src, from, i, value);
+    PrintVecElemStore(ret, to, i, convert(i, to.lanes(), value.str(), word));
   }
   os << ret;
 }
@@ -1574,7 +1603,9 @@ void CodeGenTileLangXPU::VisitExpr_(const CastNode *op, std::ostream &os) {
   if (auto it = op->annotations.find("round"); it != op->annotations.end()) {
     const std::string round = Downcast<StringImm>((*it).second)->value;
     const bool from_f32 = from.is_float() && from.bits() == 32;
-    if (round == "rs" && from_f32 && (to.is_float16() || to.is_bfloat16())) {
+    if (round == "rs" && from_f32 &&
+        (to.is_float16() || to.is_bfloat16() || to.is_float8_e4m3fn() ||
+         to.is_float8_e4m3() || to.is_float8_e5m2() || to.is_float4_e2m1fn())) {
       PrintStochasticRoundCast(op, os);
       return;
     }
@@ -1583,8 +1614,9 @@ void CodeGenTileLangXPU::VisitExpr_(const CastNode *op, std::ostream &os) {
         << " to " << to
         << " by the XPU backend. Supported combinations: round='rn' from "
            "float32 to tfloat32, and round='rs' with an rbits operand from "
-           "float32 to float16 or bfloat16. Casts to fp8 and fp4 round to "
-           "nearest even and saturate.";
+           "float32 to float16, bfloat16, float8_e4m3fn, float8_e5m2 or "
+           "float4_e2m1fn. Other casts to fp8 and fp4 round to nearest even "
+           "and saturate.";
   }
   // tfloat32 lives in a float, so a cast to it is a float copy unless it
   // asks for rounding: round="rn" keeps tf32's 10 mantissa bits.

@@ -1169,8 +1169,8 @@ def test_xpu_fp4_copies():
 
 def test_xpu_fp8_codegen():
     """fp8 and fp4 are the fp8.h structs; float8_e4m3 shares e4m3fn's, as on
-    CUDA; e5m2's infinities are codes; rounding modes other than the default
-    are rejected."""
+    CUDA; e5m2's infinities are codes; round="rs" lowers to the fp8.h
+    helpers, other rounding modes are rejected."""
     src = _lower_source(_cast_kernel(1024, "float32", "float8_e4m3", 8))
     assert "#include <tl_templates/xpu/fp8.h>" in src and "fp8_e4_t* __restrict__ B" in src
     src = _lower_source(_cast_kernel(1024, "float4_e2m1fn", "float32", 8))
@@ -1190,8 +1190,16 @@ def test_xpu_fp8_codegen():
             for i in T.Parallel(128):
                 B[i] = T.cast(A[i], "float8_e4m3fn", round="rs", rbits=T.uint32(7))
 
-    with pytest.raises(Exception, match="round 'rs' is not supported for a cast from float32 to float8_e4m3fn"):
-        _lower_source(rs)
+    assert "fp8_e4_t::from_bits(tl::f32_to_e4m3_rs<false>(" in _lower_source(rs)
+
+    @T.prim_func
+    def rz(A: T.Tensor((128,), "float32"), B: T.Tensor((128,), "float8_e4m3fn")):
+        with T.Kernel(1, threads=128):
+            for i in T.Parallel(128):
+                B[i] = T.cast(A[i], "float8_e4m3fn", round="rz")
+
+    with pytest.raises(Exception, match="round 'rz' is not supported for a cast from float32 to float8_e4m3fn"):
+        _lower_source(rz)
 
 
 def _rs_per_element(M, dtype, src_dtype="float32", round="rs", sat=True):
@@ -1295,6 +1303,115 @@ def test_xpu_stochastic_round(dtype):
     mean = run(a, rbits).view(np.float16 if dtype == "float16" else np.uint16)
     values = mean.astype(np.float32) if dtype == "float16" else (mean.astype(np.uint32) << 16).view(np.float32)
     assert abs(values.mean() - x) < ulp * 0.01
+
+
+# (mantissa bits, exponent bias, largest finite value and its code, NaN's
+# code, sign bit) of the stochastically rounded fp8 / fp4 formats.
+_RS_SMALL_FORMATS = {
+    "float8_e4m3fn": (3, 7, 448.0, 0x7E, 0x7F, 7),
+    "float8_e5m2": (2, 15, 57344.0, 0x7B, 0x7F, 7),
+    "float4_e2m1fn": (1, 1, 6.0, 0x7, 0x7, 3),
+}
+
+
+def _rs_small_random_bits(rbits, dtype, high):
+    """The 16 random bits PTX cvt.rs.satfinite.{e4m3x4,e5m2x4,e2m1x4} gives an
+    a / b lane (high) or an e / f lane."""
+    rbits = rbits.astype(np.uint64)
+    if dtype != "float4_e2m1fn":
+        return (rbits >> 16) & 0xFFFF if high else rbits & 0xFFFF
+    if high:
+        return (((rbits >> 24) & 0xFF) << 8) | ((rbits >> 8) & 0xFF)
+    return (((rbits >> 16) & 0xFF) << 8) | (rbits & 0xFF)
+
+
+def _rs_small_reference(a, r16, dtype):
+    """Stochastic rounding of float32 a to fp8 / fp4 with 16 random bits per
+    lane, from the value grid: the 16 highest bits of a's fraction of a step
+    above the grid point below it, plus the random bits, carry to the next
+    point; beyond the largest value saturates, NaN gives NaN's code."""
+    mant, bias, largest, max_code, nan_code, sign_bit = _RS_SMALL_FORMATS[dtype]
+    values = {}
+    for code in range(max_code + 1):
+        e, m = code >> mant, code & ((1 << mant) - 1)
+        values[(m * 2.0 ** (1 - bias - mant)) if e == 0 else (1 + m / 2**mant) * 2.0 ** (e - bias)] = code
+    with np.errstate(invalid="ignore"):  # signaling NaN bit patterns
+        x = a.astype(np.float64)
+    finite = np.isfinite(x) & (np.abs(x) < largest)
+    ax = np.where(finite, np.abs(x), 0.0)
+    _, exp = np.frexp(np.where(ax > 0, ax, 1.0))
+    step = np.exp2(np.maximum(exp - 1, 1 - bias) - mant)
+    below = np.floor(ax / step)
+    up = np.floor((ax / step - below) * 65536) + r16.astype(np.float64) >= 65536
+    rounded = np.where(finite, (below + up) * step, largest)
+    codes = np.array([values[v] for v in rounded.tolist()], dtype=np.uint8)
+    codes |= (np.signbit(x).astype(np.uint8) << sign_bit).astype(np.uint8)
+    return np.where(np.isnan(x), nan_code, codes).astype(np.uint8)
+
+
+def _rs_small_inputs(rng, M, dtype):
+    """Random float32 bit patterns, values around the format's subnormals and
+    largest value, and the special values."""
+    mant, bias, largest = _RS_SMALL_FORMATS[dtype][:3]
+    a = rng.integers(0, 2**32, M, dtype=np.uint64).astype(np.uint32).view(np.float32).copy()
+    a[:8] = [np.nan, np.inf, -np.inf, 0.0, -0.0, largest, np.nextafter(np.float32(largest), np.float32(np.inf)), -3e38]
+    near = rng.standard_normal(M // 2) * np.exp2(rng.integers(-bias - mant - 2, int(np.log2(largest)) + 2, M // 2))
+    a[8 : 8 + M // 2] = near.astype(np.float32)
+    return a
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("dtype", list(_RS_SMALL_FORMATS))
+def test_xpu_stochastic_round_fp8_fp4(dtype):
+    """round="rs" to fp8 / fp4 gives the codes of PTX
+    cvt.rs.satfinite.{e4m3x4,e5m2x4,e2m1x4}: a scalar cast takes the e / f
+    random bits of its word; lanes 2 and 3 of each four of a vectorized cast
+    take the a / b bits; the rounding is unbiased."""
+    rng = np.random.default_rng(1)
+    M = 1 << 18
+    a = _rs_small_inputs(rng, M, dtype)
+    rbits = rng.integers(0, 2**32, M, dtype=np.uint64).astype(np.uint32)
+    kernel = tilelang.compile(_rs_per_element(M, dtype), target="xpu", out_idx=[2])
+    assert "_rs<false>(" in kernel.get_kernel_source()
+
+    def codes(out):
+        # fp4 is packed two per byte in global memory.
+        out = out.cpu().view(torch.uint8)
+        return (_int4_values(out, False).to(torch.uint8) if dtype == "float4_e2m1fn" else out).numpy()
+
+    def run(a, rbits):
+        r = torch.from_numpy(rbits.view(np.int32)).xpu().view(torch.uint32)
+        return codes(kernel(torch.from_numpy(a).xpu(), r))
+
+    expected = _rs_small_reference(a, _rs_small_random_bits(rbits, dtype, False), dtype)
+    np.testing.assert_array_equal(run(a, rbits), expected)
+
+    word = 0xFEDC1234
+    a = rng.standard_normal(256).astype(np.float32)
+    shared = tilelang.compile(_rs_shared_word(256, dtype, word), target="xpu", out_idx=[1])
+    src = shared.get_kernel_source()
+    assert "_rs<true>(" in src and "_rs<false>(" in src, src
+    high = np.arange(256) % 4 >= 2
+    words = np.full(256, word, np.uint32)
+    r16 = np.where(high, _rs_small_random_bits(words, dtype, True), _rs_small_random_bits(words, dtype, False))
+    out = codes(shared(torch.from_numpy(a).xpu()))
+    np.testing.assert_array_equal(out, _rs_small_reference(a, r16, dtype))
+
+    # Unbiased: 1.3 is between two grid points of every format.
+    mean = run(np.full(M, 1.3, np.float32), rbits)
+    mant, bias = _RS_SMALL_FORMATS[dtype][:2]
+    step = 2.0**-mant
+    lo = _rs_small_reference(np.array([1.3], np.float32), np.zeros(1, np.uint64), dtype)[0]
+    p_up = np.mean(mean != lo)
+    assert abs(1 + (np.floor(0.3 / step) + p_up) * step - np.float32(1.3)) < step * 0.01
+
+
+def test_xpu_stochastic_round_fp8_fp4_rejects():
+    """sat=False and non-float32 sources are rejected, as on CUDA."""
+    with pytest.raises(Exception, match="sat=false is not supported for stochastic rounding f32 -> float8_e4m3fn"):
+        _lower_source(_rs_per_element(1024, "float8_e4m3fn", sat=False))
+    with pytest.raises(Exception, match="round 'rs' is not supported for a cast from float16 to float4_e2m1fn"):
+        _lower_source(_rs_per_element(1024, "float4_e2m1fn", src_dtype="float16"))
 
 
 _IEEE_OPS = ("add", "sub", "mul", "fmaf", "fdiv", "frcp", "fsqrt", "frsqrt", "fma", "fmul")

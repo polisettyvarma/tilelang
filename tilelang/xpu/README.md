@@ -254,14 +254,20 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
   largest finite value (inf included), casts to e8m0 round up to a power of
   two. BMG converts in software; arithmetic goes through float. fp4 is
   packed two per byte like int4: pass a uint8 tensor. `float8_e4m3` behaves
-  as `float8_e4m3fn`, as on CUDA. Stochastic rounding (`round="rs"`) to fp8
-  and fp4 is not supported.
-- **Stochastic rounding.** `T.cast(x, T.float16 or T.bfloat16, round="rs",
-  rbits=r)` from float32 gives the results of CUDA's `cvt.rs.satfinite`:
-  the random bits are added to the mantissa bits the cast drops (13 for
-  float16, 16 for bfloat16), a carry rounds away from zero, and overflow
-  saturates. As on CUDA, lane pairs of a vectorized cast take the low and
-  high halves of a shared `rbits` word, and `sat=False` is rejected.
+  as `float8_e4m3fn`, as on CUDA.
+- **Stochastic rounding.** `T.cast(x, dtype, round="rs", rbits=r)` from
+  float32 to float16, bfloat16, float8_e4m3fn, float8_e5m2 or float4_e2m1fn
+  follows the rule of CUDA's `cvt.rs.satfinite`. The random bits are added
+  to the mantissa bits the cast drops: 13 for float16 and 16 for bfloat16.
+  For fp8 and fp4, 16 bits are added to the 16 highest dropped bits. A carry
+  rounds away from zero, and overflow saturates. NaN becomes NaN, except for
+  e2m1, where it becomes +6. As on CUDA, lane pairs of a vectorized float16
+  / bfloat16 cast take the low and high halves of a shared `rbits` word.
+  fp8 and fp4 lanes use the word as one four-lane `cvt.rs` would: lanes 0
+  and 1 of each group of four take the e / f bits, and lanes 2 and 3 the
+  a / b bits. A scalar cast takes the e / f bits. As on CUDA, `sat=False`
+  is rejected. There is no Blackwell GPU here, so bit-exactness against
+  CUDA hardware is unverified. It follows the PTX ISA's rbits layout.
 - **IEEE arithmetic.** `T.ieee_add`, `T.ieee_fmaf`, `T.ieee_fdiv` and the
   other `T.ieee_*` operations give the correctly rounded result in the
   requested mode, as on CUDA: `rn`, `rz`, `ru` and `rd` for float32 and

@@ -112,6 +112,85 @@ TL_DEVICE uint8_t f32_to_e8m0(float f) {
   return static_cast<uint8_t>(exp);
 }
 
+// T.cast(float32 -> float8_e4m3fn / float8_e5m2 / float4_e2m1fn, round="rs"),
+// as PTX cvt.rs.satfinite.{e4m3x4,e5m2x4,e2m1x4}.f32: 16 random bits are
+// added to the 16 highest mantissa bits the conversion drops (the rest are
+// dropped), and a carry out of them rounds away from zero; subnormals of the
+// destination take the bits below their last place the same way. Values
+// above the largest finite one (inf included) saturate to it, keeping the
+// sign; NaN becomes 0x7f for e4m3 and e5m2 and +6 (0x7) for e2m1, which has
+// no NaN.
+//
+// PTX's rbits word feeds the four lanes of one conversion {a, b, e, f}, a
+// pair at a time. fp8: bits 31-16 are a's and b's random bits, bits 15-0 e's
+// and f's. fp4: bytes 31-24 and 15-8 are a's and b's, bytes 23-16 and 7-0
+// e's and f's (the first byte the high one). TileLang puts lane i of each
+// group of four in f, e, b, a, so kHigh (the a / b bits) is lanes 2 and 3
+// (CUDA's codegen; a scalar or 2-lane cast takes the e / f bits).
+namespace detail {
+
+template <int M, int B, uint8_t kMax, uint8_t kNan>
+TL_DEVICE uint8_t f32_to_small_float_rs(float f, uint32_t r) {
+  const uint32_t u = f32_bits(f);
+  const uint32_t a = u & 0x7fffffffu;
+  constexpr int kE = kMax >> M;
+  constexpr uint32_t kMaxF32 =
+      (static_cast<uint32_t>(kE - B + 127) << 23) |
+      (static_cast<uint32_t>(kMax & ((1 << M) - 1)) << (23 - M));
+  constexpr int kBits = []() {
+    int b = 0;
+    while ((1 << b) <= kMax) {
+      ++b;
+    }
+    return b;
+  }();
+  if (a > 0x7f800000u) {
+    return kNan;
+  }
+  const uint8_t sign = static_cast<uint8_t>((u >> 31) << kBits);
+  if (a >= kMaxF32) {
+    return static_cast<uint8_t>(sign | kMax);
+  }
+  r &= 0xffffu;
+  const uint32_t e = a >> 23;
+  uint32_t code;
+  if (e >= static_cast<uint32_t>(128 - B)) {
+    // Normal: rebias the exponent, keep the M mantissa bits and the 16
+    // below them, add the random bits and drop those 16.
+    constexpr int kDrop = 23 - M - 16;
+    code = (((a - (static_cast<uint32_t>(127 - B) << 23)) >> kDrop) + r) >> 16;
+  } else {
+    // In units of 2^-16 of the smallest subnormal, 2^(1 - B - M); a carry
+    // into 1 << M gives the smallest normal. A float subnormal (e == 0) has
+    // the exponent of 1 and no implicit bit.
+    const uint32_t ee = e == 0 ? 1u : e;
+    const uint32_t shift = static_cast<uint32_t>(135 - B - M) - ee;
+    const uint32_t mantissa = (a & 0x7fffffu) | (e == 0 ? 0u : 0x800000u);
+    const uint32_t scaled = shift < 32u ? mantissa >> shift : 0u;
+    code = (scaled + r) >> 16;
+  }
+  return static_cast<uint8_t>(sign | (code > kMax ? kMax : code));
+}
+
+} // namespace detail
+
+template <bool kHigh>
+TL_DEVICE uint8_t f32_to_e4m3_rs(float f, uint32_t rbits) {
+  return detail::f32_to_small_float_rs<3, 7, 0x7e, 0x7f>(f, kHigh ? rbits >> 16
+                                                                  : rbits);
+}
+template <bool kHigh>
+TL_DEVICE uint8_t f32_to_e5m2_rs(float f, uint32_t rbits) {
+  return detail::f32_to_small_float_rs<2, 15, 0x7b, 0x7f>(f, kHigh ? rbits >> 16
+                                                                   : rbits);
+}
+template <bool kHigh>
+TL_DEVICE uint8_t f32_to_e2m1_rs(float f, uint32_t rbits) {
+  const uint32_t r = kHigh ? ((rbits >> 16) & 0xff00u) | ((rbits >> 8) & 0xffu)
+                           : ((rbits >> 8) & 0xff00u) | (rbits & 0xffu);
+  return detail::f32_to_small_float_rs<1, 1, 0x7, 0x7>(f, r);
+}
+
 TL_DEVICE float e4m3_to_f32(uint8_t c) {
   if ((c & 0x7f) == 0x7f) {
     return detail::f32_from_bits(0x7fc00000u | (uint32_t(c >> 7) << 31));
