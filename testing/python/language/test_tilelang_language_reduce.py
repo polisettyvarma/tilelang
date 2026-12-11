@@ -4,12 +4,15 @@ import tilelang
 import tilelang as tl
 import tilelang.language as T
 import tilelang.testing
-from tilelang.utils.device import get_current_device
+from tilelang.utils.device import IS_CUDA, device_synchronize, get_current_device
 import pytest
 import torch
 from tilelang import tvm
 from tilelang.backend.target import determine_target
 from tilelang.utils.language import to_tile_region
+
+DEV = "cuda" if IS_CUDA else "xpu"
+
 
 tilelang.testing.set_random_seed()
 
@@ -72,7 +75,7 @@ def _make_partial_reduce_kernel():
 
     @tilelang.jit(
         out_idx=1,
-        target="cuda",
+        target=DEV,
         pass_configs={
             tilelang.PassConfigKey.TL_DISABLE_DATA_RACE_CHECK: True,
             tilelang.PassConfigKey.TL_DISABLE_THREAD_STORAGE_SYNC: True,
@@ -112,7 +115,7 @@ def _make_partial_reduce_kernel():
 
 
 def _make_two_group_reduce_kernel(block_threads: int = 128, group_stride: int = 64):
-    @tilelang.jit(out_idx=1, target="cuda")
+    @tilelang.jit(out_idx=1, target=DEV)
     def make_kernel():
         def x_layout(i: int, j: int) -> tuple[int, int]:
             return i * group_stride + j // 8, j % 8
@@ -152,7 +155,7 @@ def _make_offset_thread_reduce_kernel(keepdim=False, clear=True, batch=1):
 
     @tilelang.jit(
         out_idx=1,
-        target="cuda",
+        target=DEV,
         pass_configs={
             tilelang.PassConfigKey.TL_DISABLE_DATA_RACE_CHECK: True,
             tilelang.PassConfigKey.TL_DISABLE_THREAD_STORAGE_SYNC: True,
@@ -209,7 +212,7 @@ def _make_offset_thread_reduce_kernel(keepdim=False, clear=True, batch=1):
 def _make_partial_warp_reduce_kernel():
     @tilelang.jit(
         out_idx=1,
-        target="cuda",
+        target=DEV,
         pass_configs={
             tilelang.PassConfigKey.TL_DISABLE_DATA_RACE_CHECK: True,
             tilelang.PassConfigKey.TL_DISABLE_THREAD_STORAGE_SYNC: True,
@@ -342,12 +345,12 @@ def _make_sm80_batch_reduce_kernel():
     return kernel
 
 
-@tilelang.testing.requires_cuda_compute_version_ge(8, 0)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(8, 0)
 def test_reduce_partial_thread_barrier_correctness():
     torch.manual_seed(0)
     x = torch.rand((4, 512), dtype=torch.float32, device=get_current_device())
     out = _make_partial_reduce_kernel()(x)
-    torch.cuda.synchronize()
+    device_synchronize()
     torch.testing.assert_close(
         out,
         x / x.sum(dim=1, keepdim=True),
@@ -356,32 +359,32 @@ def test_reduce_partial_thread_barrier_correctness():
     )
 
 
-@tilelang.testing.requires_cuda_compute_version_ge(8, 0)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(8, 0)
 def test_reduce_partial_thread_barrier_full_block_groups():
     torch.manual_seed(1)
     x = torch.rand((2, 512), dtype=torch.float32, device=get_current_device())
     out = _make_two_group_reduce_kernel()(x)
-    torch.cuda.synchronize()
+    device_synchronize()
     torch.testing.assert_close(out, x.sum(dim=1), rtol=1e-5, atol=1e-5)
 
 
-@tilelang.testing.requires_cuda_compute_version_ge(8, 0)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(8, 0)
 def test_reduce_partial_thread_barrier_multiple_groups_in_partial_cta():
     """Two adjacent 64-thread groups form [0, 128) in a 256-thread CTA."""
     torch.manual_seed(2)
     x = torch.rand((2, 512), dtype=torch.float32, device=get_current_device())
     out = _make_two_group_reduce_kernel(block_threads=256)(x)
-    torch.cuda.synchronize()
+    device_synchronize()
     torch.testing.assert_close(out, x.sum(dim=1), rtol=1e-5, atol=1e-5)
 
 
-@tilelang.testing.requires_cuda_compute_version_ge(8, 0)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(8, 0)
 @pytest.mark.parametrize("keepdim,clear", [(False, True), (True, True), (True, False)])
 def test_reduce_partial_thread_barrier_offset_thread_range(keepdim, clear):
     torch.manual_seed(3)
     x = torch.rand((2, 512), dtype=torch.float32, device=get_current_device())
     out = _make_offset_thread_reduce_kernel(keepdim=keepdim, clear=clear)(x)
-    torch.cuda.synchronize()
+    device_synchronize()
     torch.testing.assert_close(
         out,
         x / (x.sum(dim=1, keepdim=True) + (0 if clear else 1)),
@@ -408,7 +411,7 @@ def test_sm80_batch_reduce_uses_named_barrier():
     assert "tl::SyncThreadsBarrier" not in artifact.kernel_source
 
 
-@tilelang.testing.requires_cuda_compute_version_ge(8, 0)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(8, 0)
 def test_reduce_partial_thread_barrier_rejects_non_power_of_two_width():
     with pytest.raises(Exception, match="positive power of two"):
         _make_partial_warp_reduce_kernel()
@@ -423,7 +426,7 @@ def test_reduce_partial_thread_barrier_rejects_warp_misaligned_base():
         _make_warp_misaligned_base_reduce_kernel()
 
 
-@tilelang.testing.requires_cuda_compute_version_ge(8, 0)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(8, 0)
 def test_reduce_partial_thread_barrier_rejects_discontiguous_warps():
     with pytest.raises(Exception, match="one contiguous thread range|Could not normalize iterators"):
         _make_two_group_reduce_kernel(block_threads=256, group_stride=128)
@@ -1418,8 +1421,7 @@ def test_fp8_non_finite_const_matches_runtime_conversion(dtype):
     _check_non_finite_const_matches_runtime_conversion(dtype)
 
 
-@tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_ge(10, 0)
+@tilelang.testing.requires_cuda_compute_version_or_xpu(10, 0)
 @pytest.mark.parametrize("dtype", [T.float8_e8m0fnu, T.float4_e2m1fn])
 def test_blackwell_non_finite_const_matches_runtime_conversion(dtype):
     _check_non_finite_const_matches_runtime_conversion(dtype)
