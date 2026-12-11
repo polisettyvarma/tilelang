@@ -281,10 +281,18 @@ class GemmXPUDpas(GemmBase):
         # Software pipelining: stage K step ki + 1 while step ki's DPAS run,
         # in a second half of the staging arrays. Only for loops of memory
         # operands (register operands need no loads). Unset, it is on when
-        # the L1 has room for the loads issued early (see _streamed_l1_bytes).
+        # the L1 has room for the loads issued early (see _streamed_l1_bytes),
+        # except for fp8 operands.
         setting = config.get(PassConfigKey.TL_XPU_DPAS_SOFTWARE_PIPELINE, None)
         if setting is None and not any(r.buffer.scope() == "global" for r in (A_region, B_region)):
             # Operands in SLM only: not measured, so not pipelined.
+            setting = False
+        if setting is None and emitter.fp8:
+            # The conversion to fp16 bounds fp8 GEMMs, and a second set of
+            # staging and converted arrays only adds to it: at 4096 x 4096 x
+            # 7168, e4m3 at 32x32 per sub-group drops from 25.4 to 17.1
+            # TFLOPS and e5m2 at 64x32 from 74-77 to 57-59, while tiles that
+            # spill either way gain at most 7%.
             setting = False
         if setting is None:
             grf_mode = str(config.get(PassConfigKey.TL_XPU_GRF_MODE, "auto"))

@@ -3175,6 +3175,16 @@ def test_xpu_gemm_software_pipeline_default(BM, BN, BK, threads, pipelined):
     assert default == (on if pipelined else off)
 
 
+@pytest.mark.parametrize("dtype", [T.float8_e4m3fn, T.float8_e5m2])
+def test_xpu_gemm_software_pipeline_default_off_for_fp8(dtype):
+    # Within the L1 rule, but fp8 GEMMs are bound by the conversion to fp16,
+    # which pipelining only adds to: unset leaves them unpipelined.
+    func = _gemm(1024, 1024, 1024, 128, 128, 64, dtype, threads=256, trans_B=True)
+    default, off, on = (_lower_source(func, cfg) for cfg in (None, {"tl.xpu_dpas_software_pipeline": False}, SOFTWARE_PIPELINE))
+    assert off != on
+    assert default == off
+
+
 def _two_gemms(M, N, K, BM, BN, BK, threads):
     """C1 = A @ B1 and C2 = A @ B2, both GEMMs in one K loop."""
 

@@ -321,6 +321,9 @@ class PassConfigKey(str, Enum):
     with B transposed; +2% and +14% at 256x128/256) and the attention backward
     examples (1-15%), and leaves forward attention at 64x64 and 128x128 tiles
     (128 KB of K and V tiles), which it slows down by up to 36%, unpipelined.
+    fp8 GEMMs are not pipelined unless set: the conversion to fp16 bounds
+    them, and pipelining costs e4m3 up to 32% and e5m2 up to 25% at 4096 x
+    4096 x 7168, gaining at most 7% on tiles that spill either way.
     See
     docs/compiler_internals/xpu_backend_design.md.
     """

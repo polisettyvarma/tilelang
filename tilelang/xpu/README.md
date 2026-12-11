@@ -382,7 +382,7 @@ the measurements behind the defaults.
 | `tl.xpu_gemm_global_operands` | `True` | GEMMs read global tiles directly instead of through shared memory, where that is exact. |
 | `tl.xpu_prefetch_distance` | `1` | K tiles ahead that a GEMM prefetches its global operands; `0` turns prefetching off. |
 | `tl.xpu_prefetch_distance_a`, `tl.xpu_prefetch_distance_b` | unset | The same for A or B alone, overriding `tl.xpu_prefetch_distance` for that operand; worth autotuning for B when N is not a multiple of 128. |
-| `tl.xpu_dpas_software_pipeline` | unset | Overlap each GEMM's loads with the previous K step's DPAS. Unset chooses by the loop's L1 footprint. |
+| `tl.xpu_dpas_software_pipeline` | unset | Overlap each GEMM's loads with the previous K step's DPAS. Unset chooses by the loop's L1 footprint, and leaves fp8 GEMMs unpipelined. |
 | `tl.xpu_grf_mode` | `"auto"` | Registers per hardware thread: `"auto"`, `"128"` or `"256"`. `"auto"` rebuilds with 256 when a build spills and the work-group has at most 512 work-items. |
 | `tl.xpu_longest_work_groups_first` | `True` | Launch the work-groups with the most loop iterations first, as in causal attention. |
 | `xpu.kernels_output_dir` | unset | Keep each kernel's generated SYCL source and SPIR-V in this directory, for debuggers and inspection. |
