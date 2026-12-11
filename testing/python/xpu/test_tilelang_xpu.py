@@ -5918,6 +5918,10 @@ def _vector_select(dtype, lanes):
 def test_xpu_vectorized_select(dtype, lanes):
     # A vectorized T.Select has a vector condition, which has no XPU type of
     # its own; it is selected lane by lane (issue #2682).
+    if lanes == 8 and dtype in (T.int32, T.float32):
+        # Two 4-lane 32-bit selects with an add on one branch, at sub-group
+        # size 16: IGC 2.38 compiles them, IGC 2.40 and later crash.
+        pytest.skip("IGC 2.40+ crashes (internal compiler error) compiling 8-lane 32-bit selects")
     kernel = tilelang.compile(_vector_select(dtype, lanes), target="xpu")
     assert "auto _cond" in kernel.get_kernel_source()
     tdtype = getattr(torch, str(dtype))

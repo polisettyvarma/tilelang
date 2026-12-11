@@ -44,6 +44,9 @@ backend architecture questions see
 
 ## 1. Environment
 
+- `docker/Dockerfile.xpu` gives a ready environment (GPU driver, oneAPI,
+  matching PyTorch XPU, TileLang); its oneAPI and PyTorch versions must change
+  together.
 - Build with `USE_XPU=ON USE_CUDA=OFF` (see the README). `USE_XPU=ON` only
   adds `libtilelang_xpu_rt.so`, the SYCL / Level Zero runtime shim built
   with `icpx`; the XPU codegen, ops and passes are always compiled into

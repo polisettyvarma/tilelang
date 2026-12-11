@@ -44,6 +44,19 @@ puts oneAPI's SYCL runtime on the library path ahead of the one PyTorch
 ships, and TileLang's XPU runtime must use PyTorch's. TileLang finds `icpx`
 on its own (see [Toolchain discovery](#toolchain-discovery)).
 
+### Docker
+
+`docker/Dockerfile.xpu` builds an image with the GPU driver, oneAPI, a
+matching PyTorch XPU build and TileLang:
+
+```bash
+docker build -f docker/Dockerfile.xpu -t tilelang_xpu:latest .
+docker run -it --device /dev/dri --shm-size=4G tilelang_xpu:latest
+```
+
+See [Intel XPU container build](../../docs/get_started/Installation.md#intel-xpu-container-build-bmg)
+for the versions it pins.
+
 ### Build from Source
 
 From the repository root:

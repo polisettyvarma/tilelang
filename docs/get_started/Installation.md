@@ -329,6 +329,46 @@ python -c "import tilelang; print(tilelang.__version__)"
 
 If you still want to use `pip install -e . -v --no-build-isolation` without `--no-deps`, pip will try to resolve TileLang dependencies and may download CUDA wheels (e.g., `nvidia_cudnn`, `nvidia_nvshmem`) and reinstall `torch`. To avoid that in ROCm containers, keep `--no-deps` and ensure required packages are already installed.
 
+### Intel XPU container build (BMG)
+
+`docker/Dockerfile.xpu` builds TileLang with the Intel XPU backend for Xe2
+(BMG) GPUs such as the Arc Pro B60. It starts from Intel's oneAPI Deep
+Learning Essentials image, which provides the `icpx` compiler; installs the
+Intel GPU driver stack (Level Zero, compute runtime, `ocloc`) from Intel's
+versioned `intel-omix` channel and an XPU build of PyTorch; and builds the
+local checkout with `USE_XPU=ON USE_CUDA=OFF`. The XPU guide,
+`tilelang/xpu/README.md`, describes what the backend supports.
+
+Build from the repository root, since the image copies the checkout:
+
+```bash
+docker build -f docker/Dockerfile.xpu -t tilelang_xpu:latest .
+```
+
+Run it with the host's Intel GPUs; `ZE_AFFINITY_MASK` selects one GPU:
+
+```bash
+docker run -it --device /dev/dri --shm-size=4G --name tilelang_xpu tilelang_xpu:latest
+# Inside the container:
+python -c "import torch, tilelang; print(torch.xpu.get_device_name(), tilelang.__version__)"
+cd /root/tilelang && pip install -r requirements-test-xpu.txt && python -m pytest testing/python/xpu
+```
+
+The oneAPI release must match the SYCL runtime the PyTorch wheel pins, so the
+versions are build arguments that change together; the build fails if they
+do not match:
+
+| Build argument | Default | Meaning |
+| --- | --- | --- |
+| `TORCH_VERSION` | `2.15.0` | PyTorch XPU wheel from `TORCH_INDEX_URL` |
+| `ONEAPI_VERSION` | `2026.1.2` | Deep Learning Essentials image tag; equals the wheel's `intel-sycl-rt` version |
+| `INTEL_OMIX_VERSION` | `0.4.1` | Intel GPU driver stack channel |
+
+The image clears the oneAPI library paths the base image sets
+(`LD_LIBRARY_PATH` and related variables), so PyTorch and TileLang use the
+SYCL runtime that ships with the PyTorch wheel. Do not source oneAPI's
+`setvars.sh` inside the container.
+
 ## Install with Nightly Version
 
 For users who want access to the latest features and improvements before official releases, we provide nightly builds of tilelang.
