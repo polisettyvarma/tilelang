@@ -116,16 +116,24 @@ class GemmXPUDpas(GemmBase):
         is as fast or faster. See docs/compiler_internals/xpu_backend_design.md.
 
         ``xpu_full_row_split`` (GemmFullRowSplits, set when layout inference
-        failed with the Square splits) takes whole rows wherever the tile
-        has 8 rows per sub-group.
+        failed with the first splits) makes GEMMs sharing rows agree: every
+        policy then splits M as far as its row tiles allow and N with the
+        remaining sub-groups.
         """
         m_warp, n_warp = self.policy.compute_warp_partition(self.M, self.N, thread_nums, target, GEMM_INST_XPU_DPAS)
         policy = getattr(self.policy, "policy_type", None)
         threads = int(thread_nums)
         warps = m_warp * n_warp
         annotations = getattr(self.gemm_node, "annotations", None) or {}
-        if policy == 0 and bool(annotations.get("xpu_full_row_split", False)) and self.M % (warps * 8) == 0:
-            return warps, 1
+        if bool(annotations.get("xpu_full_row_split", False)):
+            # As many sub-groups along M as its row tiles allow, the rest
+            # along N (repeating column tiles if needed), whatever the
+            # policy: the row split then depends on M only.
+            tiles_m, tiles_n = self.M // DpasIntrinEmitter.M_DIM, self.N // DpasIntrinEmitter.N_DIM
+            m = max(d for d in range(1, warps + 1) if warps % d == 0 and tiles_m % d == 0)
+            n = warps // m
+            if tiles_n % n == 0 or n % tiles_n == 0:
+                return m, n
         if policy != 0 or self.trans_B or self.B.scope() != "global" or threads % 16 or warps != threads // 16:
             return m_warp, n_warp
         config = tvm.transform.PassContext.current().config

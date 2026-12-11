@@ -26,18 +26,21 @@ from tilelang.backend.pass_pipeline.pipeline_utils import (
 
 
 def _infer_layouts(mod: IRModule) -> IRModule:
-    """LayoutInference, retried once with whole-row GEMM splits.
+    """LayoutInference, retried once with row-consistent GEMM splits.
 
-    Square-policy GEMMs with the same M but different N can spread their rows
-    over the sub-groups differently (64x64 and 64x32 on 8 sub-groups), and a
-    loop reading fragments derived from both then has no layout. Only those
-    kernels are retried with GemmFullRowSplits, which makes such GEMMs agree;
-    every other kernel keeps the splits it infers with.
+    GEMMs with the same M but different N can spread their rows over the
+    sub-groups differently: Square 64x64 and 64x32 on 8 sub-groups, or a
+    FullCol 64x64 S = Q K^T (4 column tiles) and 64x512 O += P V on 16. A loop
+    reading fragments derived from both, such as row maxima, then has no
+    layout ("no available layout found", or a layout conflict between two
+    fragments). Only those kernels are retried with GemmFullRowSplits, which
+    makes such GEMMs agree; every other kernel keeps the splits it infers with.
     """
     try:
         return tilelang.transform.LayoutInference()(mod)
     except InternalError as err:
-        if "no available layout found" not in str(err):
+        message = str(err)
+        if "no available layout found" not in message and "Layout infer conflict between" not in message:
             raise
         retried = tilelang.xpu.transform.GemmFullRowSplits()(mod)
         try:

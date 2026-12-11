@@ -6063,6 +6063,97 @@ def test_xpu_full_row_split_retry_source(monkeypatch, policy):
     assert src == _lower_source(_two_gemm_row_sums(T.GemmWarpPolicy.FullRow))
 
 
+def _attention_rows(H, BI, DV, threads, s_policy, tail_policy):
+    # One block of attention: S = Q K^T (+ a tail GEMM into S), row max and
+    # sum, O = P V. With more sub-groups than S has DPAS tiles along a
+    # dimension, S and O first get different row splits, so m (from S) and
+    # alpha (applied to O) conflict; the retry gives every GEMM the same
+    # M-only split.
+    D, DT, NB = 64, 32, 2
+
+    @T.prim_func
+    def attn(
+        Q: T.Tensor((H, D), T.bfloat16),
+        QT: T.Tensor((H, DT), T.bfloat16),
+        K: T.Tensor((NB * BI, D), T.bfloat16),
+        KT: T.Tensor((NB * BI, DT), T.bfloat16),
+        V: T.Tensor((NB * BI, DV), T.bfloat16),
+        O: T.Tensor((H, DV), T.float32),
+    ):
+        with T.Kernel(1, threads=threads):
+            q = T.alloc_shared((H, D), T.bfloat16)
+            qt = T.alloc_shared((H, DT), T.bfloat16)
+            k = T.alloc_shared((BI, D), T.bfloat16)
+            kt = T.alloc_shared((BI, DT), T.bfloat16)
+            v = T.alloc_shared((BI, DV), T.bfloat16)
+            p = T.alloc_shared((H, BI), T.bfloat16)
+            s = T.alloc_fragment((H, BI), T.float32)
+            o = T.alloc_fragment((H, DV), T.float32)
+            m = T.alloc_fragment((H,), T.float32)
+            m_prev = T.alloc_fragment((H,), T.float32)
+            alpha = T.alloc_fragment((H,), T.float32)
+            l = T.alloc_fragment((H,), T.float32)
+            l_i = T.alloc_fragment((H,), T.float32)
+            T.copy(Q, q)
+            T.copy(QT, qt)
+            T.fill(o, 0)
+            T.fill(m, -T.infinity(T.float32))
+            T.fill(l, 0)
+            for b in T.serial(NB):
+                T.copy(K[b * BI, 0], k)
+                T.copy(KT[b * BI, 0], kt)
+                T.copy(V[b * BI, 0], v)
+                T.gemm(q, k, s, transpose_B=True, clear_accum=True, policy=s_policy)
+                T.gemm(qt, kt, s, transpose_B=True, policy=tail_policy)
+                T.copy(m, m_prev)
+                T.reduce_max(s, m, dim=1, clear=False)
+                for h in T.Parallel(H):
+                    alpha[h] = T.exp(m_prev[h] - m[h])
+                for h, j in T.Parallel(H, BI):
+                    s[h, j] = T.exp(s[h, j] - m[h])
+                T.reduce_sum(s, l_i, dim=1)
+                for h in T.Parallel(H):
+                    l[h] = l[h] * alpha[h] + l_i[h]
+                for h, j in T.Parallel(H, DV):
+                    o[h, j] = o[h, j] * alpha[h]
+                T.copy(s, p)
+                T.gemm(p, v, o, policy=s_policy)
+            for h, j in T.Parallel(H, DV):
+                o[h, j] = o[h, j] / l[h]
+            T.copy(o, O)
+
+    return attn
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize(
+    "H, BI, DV, threads, s_policy, tail_policy",
+    [
+        # FullCol S (4 column tiles) and O on 8 and 16 sub-groups.
+        (64, 64, 512, 128, "FullCol", "FullCol"),
+        (64, 64, 512, 256, "FullCol", "FullCol"),
+        # 16 rows on 8 sub-groups, Square GEMMs and a FullCol tail into S
+        # (sglang's DSA fp8 decode partial).
+        (16, 32, 128, 128, "Square", "FullCol"),
+    ],
+)
+def test_xpu_gemms_sharing_rows_agree_after_retry(H, BI, DV, threads, s_policy, tail_policy):
+    attn = _attention_rows(H, BI, DV, threads, getattr(T.GemmWarpPolicy, s_policy), getattr(T.GemmWarpPolicy, tail_policy))
+    kernel = tilelang.compile(attn, target="xpu")
+    D, DT, NB = 64, 32, 2
+    gen = torch.Generator().manual_seed(0)
+
+    def rand(*shape):
+        return torch.randn(*shape, generator=gen).to(torch.bfloat16).to("xpu")
+
+    q, qt, k, kt, v = rand(H, D), rand(H, DT), rand(NB * BI, D), rand(NB * BI, DT), rand(NB * BI, DV)
+    out = torch.empty(H, DV, dtype=torch.float32, device="xpu")
+    kernel(q, qt, k, kt, v, out)
+    scores = q.float() @ k.float().T + qt.float() @ kt.float().T
+    ref = torch.softmax(scores, dim=-1) @ v.float()
+    torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
+
+
 @tilelang.testing.requires_xpu
 def test_xpu_gemms_with_different_n_share_row_layout():
     M, N1, N2, K = 64, 64, 32, 64

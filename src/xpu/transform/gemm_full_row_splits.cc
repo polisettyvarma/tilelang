@@ -1,17 +1,21 @@
 /*!
  * \file tl/xpu/transform/gemm_full_row_splits.cc
- * \brief Mark Square-policy GEMMs to split their tile among sub-groups by
- * rows only.
+ * \brief Mark GEMMs to split their tile among sub-groups so that GEMMs
+ * sharing rows agree on which thread holds each row.
  *
- * The Square policy picks each GEMM's sub-group split from its own M x N, so
- * two GEMMs with the same M can spread their rows over the sub-groups
- * differently (on 8 sub-groups, 64x64 splits 2 x 4 and 64x32 splits 4 x 2).
- * Fragments derived from both, such as row sums, then hold each row on
- * different threads, and a T.Parallel loop that reads them together has no
- * layout. The XPU pipeline runs this pass only when layout inference fails,
- * and retries: with `xpu_full_row_split`, GemmDPAS gives every sub-group whole
- * rows wherever the tile allows, so GEMMs with the same M agree on which
- * thread holds each row. Kernels that infer without it keep their splits.
+ * Each GEMM picks its sub-group split from its own M x N, so two GEMMs with
+ * the same M can spread their rows over the sub-groups differently:
+ * - Square: on 8 sub-groups, 64x64 splits 2 x 4 and 64x32 splits 4 x 2.
+ * - FullCol: on 16 sub-groups, a 64x64 S = Q K^T has 4 column tiles and
+ *   splits 4 x 4 without copies, while a 64x512 O += P V splits 1 x 16.
+ * Fragments derived from both, such as row maxima and sums, then hold each
+ * row on different threads, and a T.Parallel loop that reads them together
+ * has no layout. The XPU pipeline runs this pass only when layout inference
+ * fails, and retries: with `xpu_full_row_split`, GemmDPAS splits every
+ * marked GEMM, whatever its policy, along M as far as its row tiles allow
+ * and along N with the remaining sub-groups (repeating column tiles if
+ * needed), so the row split depends on M only. Kernels that infer without it
+ * keep their splits.
  */
 
 #include "op/gemm.h"
@@ -39,9 +43,7 @@ private:
     if (!call || call.value()->args.size() <= kPolicyArg) {
       return GetRef<Stmt>(op);
     }
-    const auto *policy = call.value()->args[kPolicyArg].as<IntImmNode>();
-    if (policy == nullptr ||
-        policy->value != static_cast<int>(GemmWarpPolicyType::kSquare)) {
+    if (call.value()->args[kPolicyArg].as<IntImmNode>() == nullptr) {
       return GetRef<Stmt>(op);
     }
     Call new_call = call.value();
