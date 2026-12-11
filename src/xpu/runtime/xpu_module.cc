@@ -220,9 +220,10 @@ public:
   XPUModuleNode(ffi::Bytes code, ffi::String fmt,
                 ffi::Map<ffi::String, FunctionInfo> fmap,
                 ffi::Map<ffi::String, ffi::String> source,
-                XPUArgAlignments alignments)
+                XPUArgAlignments alignments, ffi::String build_options)
       : code_(std::move(code)), fmt_(std::move(fmt)), fmap_(std::move(fmap)),
-        source_(std::move(source)), alignments_(std::move(alignments)) {}
+        source_(std::move(source)), alignments_(std::move(alignments)),
+        build_options_(std::move(build_options)) {}
 
   ~XPUModuleNode() {
     if (program_ != nullptr) {
@@ -245,6 +246,7 @@ public:
     stream.Write(fmap_);
     stream.Write(code_);
     stream.Write(alignments_);
+    stream.Write(build_options_);
     return ffi::Bytes(std::move(buffer));
   }
 
@@ -271,8 +273,8 @@ public:
           << "` carries no device binary and cannot be launched";
       int format =
           fmt_ == kXPUFormatSPIRV ? kTLXPUBinarySPIRV : kTLXPUBinaryNative;
-      TVM_FFI_CHECK(lib.program_create(code_.data(), code_.size(), format, "",
-                                       &program_) == 0,
+      TVM_FFI_CHECK(lib.program_create(code_.data(), code_.size(), format,
+                                       build_options_.c_str(), &program_) == 0,
                     RuntimeError)
           << "Failed to create XPU program: " << lib.Error();
     }
@@ -298,6 +300,8 @@ private:
   ffi::Map<ffi::String, FunctionInfo> fmap_;
   ffi::Map<ffi::String, ffi::String> source_;
   XPUArgAlignments alignments_;
+  // Driver build options for SPIR-V, empty for a native zebin.
+  ffi::String build_options_;
   std::mutex mutex_;
   void *program_{nullptr};
 };
@@ -424,9 +428,14 @@ ffi::Module XPUModuleLoadFromBytes(const ffi::Bytes &bytes) {
   if (!stream.Read(&alignments)) {
     alignments.clear();
   }
+  // Modules saved before build options were recorded have none.
+  std::string build_options;
+  if (!stream.Read(&build_options)) {
+    build_options.clear();
+  }
   return XPUModuleCreate(std::move(code), std::move(fmt), std::move(fmap),
                          ffi::Map<ffi::String, ffi::String>(),
-                         std::move(alignments));
+                         std::move(alignments), ffi::String(build_options));
 }
 
 } // namespace
@@ -434,10 +443,11 @@ ffi::Module XPUModuleLoadFromBytes(const ffi::Bytes &bytes) {
 ffi::Module XPUModuleCreate(ffi::Bytes code, ffi::String fmt,
                             ffi::Map<ffi::String, FunctionInfo> fmap,
                             ffi::Map<ffi::String, ffi::String> source,
-                            XPUArgAlignments alignments) {
-  auto n = ffi::make_object<XPUModuleNode>(std::move(code), std::move(fmt),
-                                           std::move(fmap), std::move(source),
-                                           std::move(alignments));
+                            XPUArgAlignments alignments,
+                            ffi::String build_options) {
+  auto n = ffi::make_object<XPUModuleNode>(
+      std::move(code), std::move(fmt), std::move(fmap), std::move(source),
+      std::move(alignments), std::move(build_options));
   return ffi::Module(n);
 }
 

@@ -48,11 +48,14 @@ using XPUArgAlignments =
  * \param fmap Kernel argument and launch metadata.
  * \param source Inspectable sources keyed by format, e.g. {"sycl": ...}.
  * \param alignments Argument alignments to check at launch, by kernel.
+ * \param build_options Driver build options for a SPIR-V \p code, which is
+ *        compiled when the module loads.
  */
 ffi::Module XPUModuleCreate(ffi::Bytes code, ffi::String fmt,
                             ffi::Map<ffi::String, runtime::FunctionInfo> fmap,
                             ffi::Map<ffi::String, ffi::String> source,
-                            XPUArgAlignments alignments);
+                            XPUArgAlignments alignments,
+                            ffi::String build_options = ffi::String());
 
 } // namespace xpu
 } // namespace tl

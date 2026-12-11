@@ -194,13 +194,25 @@ ffi::Module BuildTileLangXPU(IRModule mod, Target target) {
   std::string binary =
       (*compile)(code, target, pass_ctx->config, MaxThreadsPerBlock(mod))
           .cast<std::string>();
+  const bool native = IsELF(binary);
   const char *fmt =
-      IsELF(binary) ? tl::xpu::kXPUFormatNative : tl::xpu::kXPUFormatSPIRV;
+      native ? tl::xpu::kXPUFormatNative : tl::xpu::kXPUFormatSPIRV;
+  // The driver compiles SPIR-V when the module loads; it needs the options
+  // ocloc would get for a native build (e.g. exact fp32 division).
+  String build_options;
+  if (!native) {
+    auto options =
+        Function::GetGlobal("tilelang_callback_xpu_spirv_build_options");
+    TVM_FFI_CHECK(options.has_value(), RuntimeError)
+        << "tilelang_callback_xpu_spirv_build_options is not registered; "
+           "import tilelang.xpu";
+    build_options = (*options)(pass_ctx->config).cast<String>();
+  }
   Map<String, String> source_map;
   source_map.Set(tl::xpu::kXPUFormatSource, code);
   return tl::xpu::XPUModuleCreate(Bytes(binary.data(), binary.size()),
                                   String(fmt), ExtractFuncInfo(mod), source_map,
-                                  ExtractArgAlignments(mod));
+                                  ExtractArgAlignments(mod), build_options);
 }
 
 ffi::Module BuildTileLangXPUWithoutCompile(IRModule mod, Target target) {

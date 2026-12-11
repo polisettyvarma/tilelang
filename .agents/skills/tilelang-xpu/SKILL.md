@@ -150,7 +150,10 @@ Most kernels compile unchanged. Check, in order:
   float64 and 32- / 64-bit integers round once (through a round-to-odd
   float). `round="rs"` stochastic rounding from float32 to fp16, bf16, e4m3,
   e5m2 and e2m1 follows `cvt.rs.satfinite`.
-- **Math, NaN, RNG:** half / bf16 math computes in float32 and rounds once;
+- **Math, NaN, RNG:** fp32 `/` and `T.sqrt` are correctly rounded unless
+  `tl.enable_fast_math` is set (as on CUDA; the ocloc option
+  `-cl-fp32-correctly-rounded-divide-sqrt`, carried by SPIR-V modules for the
+  driver's build); half / bf16 math computes in float32 and rounds once;
   `T.max` / `T.min` ignore NaN as `fmax` does (`nan_propagate=True` on
   reductions); `T.ieee_*` give correctly rounded results in software;
   `T.rng_*` reproduce curand's Philox4x32-10 sequences.

@@ -34,6 +34,16 @@ def xpu_compile_flags(flags) -> list[str]:
     return [token for token in tokens if token not in _NVCC_ONLY_FLAGS]
 
 
+# fp32 division and square root are correctly rounded unless fast math is on,
+# as on CUDA. icpx keeps the exact operations in the SPIR-V, and IGC's native
+# build only honors them with the OpenCL option; without it `/` is off by an
+# ulp for about a third of inputs. Changing these sets changes the binary, so
+# bump the stamp below with them.
+_EXACT_DIV_SQRT_ICPX_FLAGS = ("-foffload-fp32-prec-div", "-foffload-fp32-prec-sqrt")
+_EXACT_DIV_SQRT_OCLOC_FLAGS = ("-cl-fp32-correctly-rounded-divide-sqrt",)
+_FP32_DIV_SQRT_POLICY = "exact-unless-fast-math-v1"
+
+
 def tilelang_callback_xpu_compile(code, target, pass_config=None, max_threads_per_block=-1):
     """Compile generated SYCL source into a device binary.
 
@@ -41,23 +51,37 @@ def tilelang_callback_xpu_compile(code, target, pass_config=None, max_threads_pe
     ocloc, which also picks the register file size (see
     tilelang/contrib/ocloc.py). Without one, the SPIR-V is returned and the
     driver JIT-compiles it for whichever GPU loads it.
+
+    fp32 `/` and sqrt are correctly rounded unless `tl.enable_fast_math` is set.
     """
 
     cfg = pass_config or {}
-    spirv = icpx.compile_sycl_to_spirv(
-        code,
-        include_dirs=[TILELANG_TEMPLATE_PATH],
-        options=xpu_compile_flags(cfg.get(PassConfigKey.TL_DEVICE_COMPILE_FLAGS)),
-    )
+    exact = not cfg.get(PassConfigKey.TL_ENABLE_FAST_MATH, False)
+    icpx_options = xpu_compile_flags(cfg.get(PassConfigKey.TL_DEVICE_COMPILE_FLAGS))
+    if exact:
+        icpx_options = [*_EXACT_DIV_SQRT_ICPX_FLAGS, *icpx_options]
+    spirv = icpx.compile_sycl_to_spirv(code, include_dirs=[TILELANG_TEMPLATE_PATH], options=icpx_options)
     arch = target_get_arch(target)
     if not arch:
         return spirv
     grf_mode = str(cfg.get(PassConfigKey.TL_XPU_GRF_MODE, "auto"))
-    return ocloc.build_native(spirv, arch, int(max_threads_per_block), grf_mode=grf_mode)
+    ocloc_options = _EXACT_DIV_SQRT_OCLOC_FLAGS if exact else ()
+    return ocloc.build_native(spirv, arch, int(max_threads_per_block), options=ocloc_options, grf_mode=grf_mode)
+
+
+def tilelang_callback_xpu_spirv_build_options(pass_config=None) -> str:
+    """Options the driver builds a SPIR-V module with when it loads it.
+
+    The SPIR-V path (no `arch`) is compiled at load time, so the options that
+    ocloc gets for a native build travel with the module instead.
+    """
+
+    exact = not (pass_config or {}).get(PassConfigKey.TL_ENABLE_FAST_MATH, False)
+    return " ".join(_EXACT_DIV_SQRT_OCLOC_FLAGS) if exact else ""
 
 
 def _toolchain_stamp() -> dict[str, str]:
-    return {**icpx.toolchain_stamp(), **ocloc.toolchain_stamp()}
+    return {**icpx.toolchain_stamp(), **ocloc.toolchain_stamp(), "xpu_fp32_div_sqrt": _FP32_DIV_SQRT_POLICY}
 
 
 BACKEND = register_backend(
@@ -74,7 +98,10 @@ BACKEND = register_backend(
         },
         execution_backends=tuple(execution_backend.EXECUTION_BACKENDS),
         host_codegens=STANDARD_HOST_CODEGENS,
-        callbacks={"tilelang_callback_xpu_compile": tilelang_callback_xpu_compile},
+        callbacks={
+            "tilelang_callback_xpu_compile": tilelang_callback_xpu_compile,
+            "tilelang_callback_xpu_spirv_build_options": tilelang_callback_xpu_spirv_build_options,
+        },
         toolchain_stamp=_toolchain_stamp,
     )
 )

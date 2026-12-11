@@ -295,6 +295,11 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
   Subnormal results are kept, although BMG's float32 arithmetic flushes
   them; the rounding is done in software. `T.fma` and `T.fmul` round to
   nearest, and `T.fast_rcp` takes float32 only.
+- **float32 division and square root.** `/` and `T.sqrt` on float32 are
+  correctly rounded, as on CUDA. With `tl.enable_fast_math` they use the
+  hardware's approximations, as `--use_fast_math` does on CUDA: within about
+  an ulp, and up to about 15% faster where a kernel divides every element
+  (act_quant style; flash attention changes by under 2%).
 - **Math on half and bfloat16.** Math functions compute in float32 and round
   once. A float32 or constant second operand (`T.atan2(x, 1.5)`) is used at
   float32 precision, as on CUDA. `T.copysign` and `T.clamp_symmetric` work

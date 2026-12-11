@@ -587,6 +587,62 @@ def test_xpu_drops_nvcc_only_compile_flags():
     torch.testing.assert_close(kernel(a, b), a + b)
 
 
+def _div_sqrt(N):
+    @T.prim_func
+    def main(x: T.Tensor((N,), T.float32), y: T.Tensor((N,), T.float32), q: T.Tensor((N,), T.float32), r: T.Tensor((N,), T.float32)):
+        with T.Kernel(N // 256, threads=256) as bx:
+            for i in T.Parallel(256):
+                q[bx * 256 + i] = x[bx * 256 + i] / y[bx * 256 + i]
+                r[bx * 256 + i] = T.sqrt(x[bx * 256 + i])
+
+    return main
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("fast_math", [False, True])
+@pytest.mark.parametrize("spirv", [False, True], ids=["zebin", "spirv"])
+def test_xpu_fp32_div_sqrt_exact_unless_fast_math(monkeypatch, fast_math, spirv):
+    # As on CUDA, fp32 `/` and sqrt are correctly rounded unless fast math is
+    # on. Without the option IGC's `/` is off by an ulp for about a third of
+    # these inputs, and sqrt for about a tenth. The SPIR-V path (no arch) is
+    # compiled by the driver when the module loads, so it carries the option.
+    from tilelang.contrib import ocloc
+
+    if spirv:
+        monkeypatch.setattr(tilelang.xpu.backend, "target_get_arch", lambda target: None)
+    ocloc_options = []
+    build = ocloc.compile_spirv_to_zebin
+    monkeypatch.setattr(
+        ocloc, "compile_spirv_to_zebin", lambda spv, dev, options=(): ocloc_options.append(list(options)) or build(spv, dev, options)
+    )
+    cache_was_enabled = tilelang.is_cache_enabled()
+    tilelang.disable_cache()  # the cache key does not see the patched arch
+    try:
+        kernel = tilelang.compile(_div_sqrt(1 << 16), target="xpu", pass_configs={"tl.enable_fast_math": fast_math})
+    finally:
+        if cache_was_enabled:
+            tilelang.enable_cache()
+    assert len(ocloc_options) == (0 if spirv else 1)
+    flag = "-cl-fp32-correctly-rounded-divide-sqrt"
+    assert all((flag in options) != fast_math for options in ocloc_options)
+    assert tilelang.xpu.backend.tilelang_callback_xpu_spirv_build_options({"tl.enable_fast_math": fast_math}) == ("" if fast_math else flag)
+    g = torch.Generator().manual_seed(0)
+    x = (torch.rand(1 << 16, generator=g, dtype=torch.float64) * 1e3 + 1e-3).float()
+    y = (torch.rand(1 << 16, generator=g, dtype=torch.float64) * 1e3 + 1e-3).float()
+    q = torch.empty(1 << 16, device="xpu")
+    r = torch.empty(1 << 16, device="xpu")
+    kernel(x.xpu(), y.xpu(), q, r)
+    exact_q = (x.double() / y.double()).float()
+    exact_r = torch.sqrt(x.double()).float()
+    q_wrong = (q.cpu() != exact_q).sum().item()
+    r_wrong = (r.cpu() != exact_r).sum().item()
+    if fast_math:  # approximate, within an ulp or so
+        torch.testing.assert_close(q.cpu(), exact_q, rtol=1e-6, atol=0)
+        torch.testing.assert_close(r.cpu(), exact_r, rtol=1e-6, atol=0)
+    else:
+        assert q_wrong == 0 and r_wrong == 0
+
+
 @tilelang.testing.requires_xpu
 def test_xpu_softmax():
     kernel = tilelang.compile(_softmax(256, 1024), target="xpu", out_idx=[1])
