@@ -1666,13 +1666,22 @@ void CodeGenTileLangXPU::VisitExpr_(const CastNode *op, std::ostream &os) {
     }
     return;
   }
+  // bfloat16_t, fp8 and fp4 convert through float. float64 and 32- / 64-bit
+  // integers go to their constructors instead, which round to odd on the way
+  // (tl::detail::float_round_to_odd), so that the value rounds once.
+  const bool wide_source =
+      (from.is_float() && from.bits() == 64) ||
+      ((from.is_int() || from.is_uint()) && from.bits() >= 32);
+  const bool narrow_to = to.is_bfloat16() || !SmallFloatTypeName(to).empty();
+  const bool through_float =
+      ((from.is_bfloat16() && !to.is_float()) ||
+       (to.is_bfloat16() && !from.is_float()) || small_float) &&
+      !(wide_source && narrow_to);
   if (to.lanes() == 1) {
     os << "((";
     PrintType(to, os);
     os << ")";
-    // bfloat16_t, fp8 and fp4 only convert through float.
-    if ((from.is_bfloat16() && !to.is_float()) ||
-        (to.is_bfloat16() && !from.is_float()) || small_float) {
+    if (through_float) {
       os << "(float)";
     }
     os << "(" << PrintExpr(op->value) << "))";
@@ -1701,7 +1710,7 @@ void CodeGenTileLangXPU::VisitExpr_(const CastNode *op, std::ostream &os) {
     std::ostringstream elem;
     elem << "((";
     PrintType(to.element_of(), elem);
-    elem << ")(float)(";
+    elem << (wide_source && narrow_to ? ")(" : ")(float)(");
     PrintVecElemLoad(src, from, i, elem);
     elem << "))";
     PrintVecElemLoadExpr(to, i, elem.str(), os);

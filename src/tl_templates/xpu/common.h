@@ -53,18 +53,76 @@ typedef _Float16 half_t;
 extern SYCL_EXTERNAL uint16_t __spirv_ConvertFToBF16INTEL(float) noexcept;
 extern SYCL_EXTERNAL float __spirv_ConvertBF16ToFINTEL(uint16_t) noexcept;
 
+// A float that rounds like the value to every format with at most 22
+// significand bits (bfloat16, fp8, fp4, e8m0): float64 and 32- / 64-bit
+// integers round to odd, i.e. toward zero with the last bit set when bits
+// were dropped, so the conversion from the float rounds once, as CUDA's
+// direct conversions (__double2bfloat16, __nv_cvt_double2_to_fp8x2, ...) do.
+// A plain conversion through float rounds twice: 1.25 + 2^-40 became 1.0 in
+// e2m1 instead of 1.5.
+namespace tl {
+namespace detail {
+
+TL_DEVICE float float_round_to_odd(double v) {
+  const float f = static_cast<float>(v);
+  const double back = static_cast<double>(f);
+  if (back == v || v != v) {
+    return f;
+  }
+  uint32_t bits = __builtin_bit_cast(uint32_t, f);
+  // Rounded away from zero (infinity included): one step back toward zero.
+  if ((back < 0 ? -back : back) > (v < 0 ? -v : v)) {
+    bits -= 1;
+  }
+  return __builtin_bit_cast(float, bits | 1u);
+}
+
+TL_DEVICE float float_round_to_odd_magnitude(uint64_t m) {
+  if (m < (uint64_t(1) << 24)) {
+    return static_cast<float>(m);
+  }
+  const int shift = 64 - __builtin_clzll(m) - 24;
+  uint64_t top = m >> shift;
+  if (m & ((uint64_t(1) << shift) - 1)) {
+    top |= 1;
+  }
+  // top has 24 bits, so the float holds it exactly.
+  return sycl::ldexp(static_cast<float>(top), shift);
+}
+TL_DEVICE float float_round_to_odd(uint64_t v) {
+  return float_round_to_odd_magnitude(v);
+}
+TL_DEVICE float float_round_to_odd(int64_t v) {
+  const float m = float_round_to_odd_magnitude(
+      v < 0 ? uint64_t(0) - static_cast<uint64_t>(v) : uint64_t(v));
+  return v < 0 ? -m : m;
+}
+TL_DEVICE float float_round_to_odd(int v) {
+  return float_round_to_odd(static_cast<int64_t>(v));
+}
+TL_DEVICE float float_round_to_odd(unsigned v) {
+  return float_round_to_odd(static_cast<uint64_t>(v));
+}
+
+} // namespace detail
+} // namespace tl
+
 // bfloat16 with conversions through float.
 struct bfloat16_t {
   uint16_t bits;
 
   bfloat16_t() = default;
   TL_DEVICE bfloat16_t(float v) : bits(__spirv_ConvertFToBF16INTEL(v)) {}
-  TL_DEVICE bfloat16_t(double v) : bfloat16_t(static_cast<float>(v)) {}
+  TL_DEVICE bfloat16_t(double v)
+      : bfloat16_t(tl::detail::float_round_to_odd(v)) {}
   TL_DEVICE bfloat16_t(half_t v) : bfloat16_t(static_cast<float>(v)) {}
-  TL_DEVICE bfloat16_t(int v) : bfloat16_t(static_cast<float>(v)) {}
-  TL_DEVICE bfloat16_t(unsigned v) : bfloat16_t(static_cast<float>(v)) {}
-  TL_DEVICE bfloat16_t(int64_t v) : bfloat16_t(static_cast<float>(v)) {}
-  TL_DEVICE bfloat16_t(uint64_t v) : bfloat16_t(static_cast<float>(v)) {}
+  TL_DEVICE bfloat16_t(int v) : bfloat16_t(tl::detail::float_round_to_odd(v)) {}
+  TL_DEVICE bfloat16_t(unsigned v)
+      : bfloat16_t(tl::detail::float_round_to_odd(v)) {}
+  TL_DEVICE bfloat16_t(int64_t v)
+      : bfloat16_t(tl::detail::float_round_to_odd(v)) {}
+  TL_DEVICE bfloat16_t(uint64_t v)
+      : bfloat16_t(tl::detail::float_round_to_odd(v)) {}
 
   TL_DEVICE operator float() const { return __spirv_ConvertBF16ToFINTEL(bits); }
 

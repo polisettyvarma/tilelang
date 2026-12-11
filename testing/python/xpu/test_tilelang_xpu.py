@@ -1305,6 +1305,123 @@ def test_xpu_stochastic_round(dtype):
     assert abs(values.mean() - x) < ulp * 0.01
 
 
+# (mantissa bits, exponent bias, largest finite value or None, sign bit) of
+# the formats a float64 or wide integer narrows to through float.
+_NARROW_FORMATS = {
+    "bfloat16": (7, 127, None, 15),
+    "float8_e4m3fn": (3, 7, 448.0, 7),
+    "float8_e5m2": (2, 15, 57344.0, 7),
+    "float4_e2m1fn": (1, 1, 6.0, 3),
+}
+
+
+def _round_once_reference(values, dtype):
+    """The codes of exact (Fraction) values rounded once to dtype: nearest
+    even, saturating at the largest finite value; e8m0 rounds up to a power
+    of two."""
+    from fractions import Fraction
+
+    codes = []
+    for v in values:
+        v = Fraction(v)
+        if dtype == "float8_e8m0fnu":
+            k = 0
+            while Fraction(2) ** k < v:
+                k += 1
+            while Fraction(2) ** (k - 1) >= v:
+                k -= 1
+            codes.append(min(max(k + 127, 0), 0xFE))
+            continue
+        mant, bias, largest, sign_bit = _NARROW_FORMATS[dtype]
+        a = abs(v)
+        if largest is not None and a >= largest:
+            rounded = Fraction(largest)
+        else:
+            e = 1 - bias
+            while a >= Fraction(2) ** (e + 1):
+                e += 1
+            step = Fraction(2) ** (e - mant)
+            n, r = divmod(a, step)
+            n = int(n) + (1 if r > step / 2 or (r == step / 2 and n % 2) else 0)
+            rounded = n * step
+        if dtype == "bfloat16":
+            code = int(np.array(float(rounded), np.float32).view(np.uint32)) >> 16
+        else:
+            e2 = 0 if rounded < Fraction(2) ** (1 - bias) else 1
+            while rounded >= Fraction(2) ** (e2 - bias + 1):
+                e2 += 1
+            if e2 == 0:
+                code = int(rounded / Fraction(2) ** (1 - bias - mant))
+            else:
+                code = (e2 << mant) | int((rounded / Fraction(2) ** (e2 - bias) - 1) * 2**mant)
+        codes.append(code | ((1 << sign_bit) if v < 0 else 0))
+    return np.array(codes)
+
+
+def _narrow_inputs(rng, dtype, src):
+    """Values within dtype's range: format midpoints (exact ties, and a
+    hair above and below them) and random values; integers for integer
+    sources."""
+    if src.startswith("int"):
+        bits = 31 if src == "int32" else 62
+        base = [2**25 + 2**17 + 1, 2**25 + 2**17 - 1, 2**25 + 2**17, 2**25 + 3 * 2**17, (2**24 + 1) * 4 + 1]
+        base += rng.integers(-(2**bits), 2**bits, 251, dtype=np.int64).tolist()
+        if dtype != "bfloat16":
+            base = [abs(b) for b in base] if dtype == "float8_e8m0fnu" else base
+        return [b if src == "int64" else max(min(b, 2**31 - 1), -(2**31)) for b in base]
+    if dtype == "float8_e8m0fnu":
+        values = [2.0 * (1 + 2**-40), 2.0, 2.0 * (1 - 2**-40), 3.0 * 2**-100, 2.0**-126 * (1 + 2**-45)]
+        return values + (np.exp2(rng.uniform(-120, 120, 251))).tolist()
+    mant, bias, largest, _ = _NARROW_FORMATS[dtype]
+    values = []
+    for e in range(1 - bias, (int(np.log2(largest)) if largest else 120)):
+        mid = 2.0**e * (1 + 2.0**-mant * (rng.integers(0, 2**mant) + 0.5))
+        values += [mid, mid * (1 + 2**-40), mid * (1 - 2**-40), -mid * (1 + 2**-41)]
+    values += [2.0 ** (1 - bias - mant) * 0.5 * (1 + 2**-40), 2.0 ** (1 - bias - mant) * 1.5]
+    hi = largest if largest else 2.0**100
+    values += (rng.uniform(-1, 1, 64) * np.exp2(rng.uniform(-bias - mant, np.log2(hi), 64))).tolist()
+    return values[:256] + [0.0] * max(0, 256 - len(values))
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("dtype", ["bfloat16", "float8_e4m3fn", "float8_e5m2", "float4_e2m1fn", "float8_e8m0fnu"])
+@pytest.mark.parametrize("src", ["float64", "int32", "int64"])
+def test_xpu_narrow_cast_rounds_once(dtype, src):
+    """float64 and 32- / 64-bit integers convert to bfloat16, fp8, fp4 and
+    e8m0 with one rounding, as CUDA's direct conversions do: through a
+    round-to-odd float, not a rounded one (1.25 + 2^-40 is 1.5 in e2m1, not
+    1.0), in scalar and vectorized casts."""
+    if src != "float64" and dtype not in ("bfloat16", "float8_e8m0fnu"):
+        pytest.skip("integers beyond 2^24 saturate the fp8 / fp4 formats")
+    rng = np.random.default_rng(7)
+    values = _narrow_inputs(rng, dtype, src)
+    n = len(values)
+    n = (n + 255) // 256 * 256
+    values = values + [0] * (n - len(values))
+    expected = _round_once_reference(values, dtype)
+    a = torch.tensor(values, dtype=getattr(torch, src))
+    for vectorize in (True, False):
+
+        @T.prim_func
+        def main(A: T.Tensor((n,), src), B: T.Tensor((n,), dtype)):
+            with T.Kernel(n // 256, threads=128) as bx:
+                for i in T.Parallel(256):
+                    B[bx * 256 + i] = T.Cast(dtype, A[bx * 256 + i])
+
+        kernel = tilelang.compile(main, target="xpu", pass_configs={"tirx.disable_vectorize": not vectorize})
+        assert "(float)(A" not in kernel.get_kernel_source()
+        if dtype == "float4_e2m1fn":
+            out = torch.zeros(n // 2, dtype=torch.uint8, device="xpu")
+            kernel(a.xpu(), out)
+            codes = _int4_values(out.cpu(), False).numpy()
+        else:
+            width = torch.uint16 if dtype == "bfloat16" else torch.uint8
+            out = torch.zeros(n, dtype=width, device="xpu")
+            kernel(a.xpu(), out.view(getattr(torch, dtype)))
+            codes = out.cpu().numpy().astype(np.int64)
+        np.testing.assert_array_equal(codes, expected, err_msg=f"vectorize={vectorize}")
+
+
 # (mantissa bits, exponent bias, largest finite value and its code, NaN's
 # code, sign bit) of the stochastically rounded fp8 / fp4 formats.
 _RS_SMALL_FORMATS = {

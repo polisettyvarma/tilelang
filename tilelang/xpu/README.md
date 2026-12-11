@@ -254,7 +254,10 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
   largest finite value (inf included), casts to e8m0 round up to a power of
   two. BMG converts in software; arithmetic goes through float. fp4 is
   packed two per byte like int4: pass a uint8 tensor. `float8_e4m3` behaves
-  as `float8_e4m3fn`, as on CUDA.
+  as `float8_e4m3fn`, as on CUDA. Casts from float64 and 32- / 64-bit
+  integers to bfloat16, fp8, fp4 and e8m0 round once, as CUDA's direct
+  conversions do. The value goes through a float rounded to odd, not to
+  nearest.
 - **Stochastic rounding.** `T.cast(x, dtype, round="rs", rbits=r)` from
   float32 to float16, bfloat16, float8_e4m3fn, float8_e5m2 or float4_e2m1fn
   follows the rule of CUDA's `cvt.rs.satfinite`. The random bits are added

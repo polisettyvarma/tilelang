@@ -224,13 +224,18 @@ TL_DEVICE float e8m0_to_f32(uint8_t c) {
     uint8_t bits;                                                              \
     Name() = default;                                                          \
     TL_DEVICE explicit Name(float v) : bits(tl::to_bits(v)) {}                 \
-    TL_DEVICE explicit Name(double v) : Name(static_cast<float>(v)) {}         \
+    TL_DEVICE explicit Name(double v)                                          \
+        : Name(tl::detail::float_round_to_odd(v)) {}                           \
     TL_DEVICE explicit Name(half_t v) : Name(static_cast<float>(v)) {}         \
     TL_DEVICE explicit Name(bfloat16_t v) : Name(static_cast<float>(v)) {}     \
-    TL_DEVICE explicit Name(int v) : Name(static_cast<float>(v)) {}            \
-    TL_DEVICE explicit Name(unsigned v) : Name(static_cast<float>(v)) {}       \
-    TL_DEVICE explicit Name(int64_t v) : Name(static_cast<float>(v)) {}        \
-    TL_DEVICE explicit Name(uint64_t v) : Name(static_cast<float>(v)) {}       \
+    TL_DEVICE explicit Name(int v)                                             \
+        : Name(tl::detail::float_round_to_odd(v)) {}                           \
+    TL_DEVICE explicit Name(unsigned v)                                        \
+        : Name(tl::detail::float_round_to_odd(v)) {}                           \
+    TL_DEVICE explicit Name(int64_t v)                                         \
+        : Name(tl::detail::float_round_to_odd(v)) {}                           \
+    TL_DEVICE explicit Name(uint64_t v)                                        \
+        : Name(tl::detail::float_round_to_odd(v)) {}                           \
     TL_DEVICE explicit Name(signed char v) : Name(static_cast<float>(v)) {}    \
     TL_DEVICE explicit Name(unsigned char v) : Name(static_cast<float>(v)) {}  \
     TL_DEVICE explicit Name(short v) : Name(static_cast<float>(v)) {}          \

@@ -38,7 +38,8 @@ def _xpu_lane_cast(dst_dtype, lanes):
     of the lanes of one source vector."""
     vector, element = _XPU_VECTOR_TYPES[str(dst_dtype)]
     width = r"\d+" if lanes is None else str(lanes)
-    elems = r", ".join(rf"\(\({element}\)\(float\)\((\w+)\[{i}\]\)\)" for i in range(2))
+    # float64 and wide integers skip the float (they round to odd on the way).
+    elems = r", ".join(rf"\(\({element}\)(?:\(float\))?\((\w+)\[{i}\]\)\)" for i in range(2))
     return rf"{vector}{width}\{{\{{?{elems}"
 
 
