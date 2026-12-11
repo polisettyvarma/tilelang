@@ -46,7 +46,15 @@ redirects = {"get_started/try_out": "../index.html#getting-started"}
 
 language = "en"
 
-exclude_patterns = ["_build", "Thumbs.db", ".DS_Store", "README.md", "**/*libinfo*", "**/*version*"]
+exclude_patterns = [
+    "_build",
+    "Thumbs.db",
+    ".DS_Store",
+    "README.md",
+    "op_support_matrix.md",
+    "**/*libinfo*",
+    "**/*version*",
+]
 
 pygments_style = "sphinx"
 todo_include_todos = False

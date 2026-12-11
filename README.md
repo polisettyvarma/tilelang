@@ -118,6 +118,8 @@ The currently supported backends are listed below. `Primary` identifies TileLang
 
 TileLang uses `Target` objects to represent compilation targets. The default `auto` target detects CUDA, HIP, Metal, Ascend, and Intel XPU devices; select an explicit target when compiling for another backend or architecture. See the [target guide](https://tilelang.com/get_started/targets.html) for target syntax, architecture options, and backend-specific notes, or the corresponding adapter repository for installation and tested-device details.
 
+The [operation support matrix](docs/op_support_matrix.md) lists every TileLang operation with the backends that export and lower it and the backends its tests target; coding agents can regenerate it with the [op-matrix skill](.agents/skills/tilelang-op-matrix/SKILL.md).
+
 | Backend | Target | Platforms and hardware | Support level | Notes |
 | --- | --- | --- | --- | --- |
 | NVIDIA CUDA | `cuda` | Linux x86-64/AArch64, Windows x86-64; code paths from SM70 through SM120 | Primary | Release wheels and CI coverage; TMA, WGMMA, and TMEM features require the corresponding GPU architecture. |

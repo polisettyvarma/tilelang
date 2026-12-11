@@ -1,0 +1,4 @@
+interface:
+  display_name: "TileLang Operation Support Matrix"
+  short_description: "Generate and check the op / backend / dtype / test coverage table"
+  default_prompt: "Use $tilelang-op-matrix to regenerate docs/op_support_matrix.md and review what changed."
