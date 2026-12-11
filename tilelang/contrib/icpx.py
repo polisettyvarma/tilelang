@@ -11,6 +11,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import tempfile
 from collections.abc import Sequence
 from functools import cache
 from pathlib import Path
@@ -76,12 +77,61 @@ def normalize_options(options: str | Sequence[str] | None) -> list[str]:
     return [token for option in options for token in shlex.split(str(option))]
 
 
-def compile_sycl_to_spirv(code: str, include_dirs: Sequence[str] = (), options: Sequence[str] = (), verbose: bool = False) -> bytes:
-    """Compile SYCL device source to a SPIR-V module and return its bytes."""
+# icpx flags that ask for device debug information or no optimization, and the
+# IGC (ocloc / driver build) options with the same meaning. IGC drops the debug
+# information in the SPIR-V unless it is asked for it again.
+_DEBUG_INFO_FLAGS = frozenset({"-g", "-g1", "-g2", "-g3", "-ggdb", "-gline-tables-only", "-gline-directives-only"})
+_NO_OPT_FLAGS = frozenset({"-O0"})
+IGC_DEBUG_INFO_OPTION = "-g"
+IGC_NO_OPT_OPTION = "-cl-opt-disable"
+
+
+def igc_debug_options(options: Sequence[str]) -> list[str]:
+    """IGC options matching the debug flags among icpx `options`.
+
+    `-g` (or another debug-info level) becomes `-g`, and `-O0` becomes
+    `-cl-opt-disable`, so a debug build keeps its line tables and variables
+    through the native or driver build of the SPIR-V. The last -O flag wins,
+    as in icpx.
+    """
+
+    tokens = list(options)
+    result = []
+    if any(token in _DEBUG_INFO_FLAGS for token in tokens):
+        result.append(IGC_DEBUG_INFO_OPTION)
+    levels = [token for token in tokens if token.startswith("-O")]
+    if levels and levels[-1] in _NO_OPT_FLAGS:
+        result.append(IGC_NO_OPT_OPTION)
+    return result
+
+
+def _artifact_paths(temp, output_dir: str | None) -> tuple[str, str]:
+    """Source and SPIR-V paths: in the temp dir, or kept under `output_dir`."""
+
+    if not output_dir:
+        return temp.relpath("kernel.cpp"), temp.relpath("kernel.spv")
+    os.makedirs(output_dir, exist_ok=True)
+    fd, src = tempfile.mkstemp(prefix="tilelang_xpu_kernel_", suffix=".cpp", dir=output_dir)
+    os.close(fd)
+    return src, os.path.splitext(src)[0] + ".spv"
+
+
+def compile_sycl_to_spirv(
+    code: str,
+    include_dirs: Sequence[str] = (),
+    options: Sequence[str] = (),
+    verbose: bool = False,
+    output_dir: str | None = None,
+) -> bytes:
+    """Compile SYCL device source to a SPIR-V module and return its bytes.
+
+    With `output_dir` (pass config `xpu.kernels_output_dir`), the source icpx
+    compiles and the SPIR-V are kept there, so the paths in the debug
+    information point at a file that still exists.
+    """
 
     temp = utils.tempdir()
-    src = temp.relpath("kernel.cpp")
-    out = temp.relpath("kernel.spv")
+    src, out = _artifact_paths(temp, output_dir)
     with open(src, "w", encoding="utf-8") as f:
         f.write(code)
     cmd = [

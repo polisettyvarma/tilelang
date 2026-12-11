@@ -60,13 +60,27 @@ def tilelang_callback_xpu_compile(code, target, pass_config=None, max_threads_pe
     icpx_options = xpu_compile_flags(cfg.get(PassConfigKey.TL_DEVICE_COMPILE_FLAGS))
     if exact:
         icpx_options = [*_EXACT_DIV_SQRT_ICPX_FLAGS, *icpx_options]
-    spirv = icpx.compile_sycl_to_spirv(code, include_dirs=[TILELANG_TEMPLATE_PATH], options=icpx_options)
+    output_dir = cfg.get(PassConfigKey.XPU_KERNELS_OUTPUT_DIR) or None
+    spirv = icpx.compile_sycl_to_spirv(
+        code, include_dirs=[TILELANG_TEMPLATE_PATH], options=icpx_options, output_dir=str(output_dir) if output_dir else None
+    )
     arch = target_get_arch(target)
     if not arch:
         return spirv
     grf_mode = str(cfg.get(PassConfigKey.TL_XPU_GRF_MODE, "auto"))
-    ocloc_options = _EXACT_DIV_SQRT_OCLOC_FLAGS if exact else ()
-    return ocloc.build_native(spirv, arch, int(max_threads_per_block), options=ocloc_options, grf_mode=grf_mode)
+    return ocloc.build_native(spirv, arch, int(max_threads_per_block), options=_igc_options(cfg, exact), grf_mode=grf_mode)
+
+
+def _igc_options(cfg, exact: bool) -> list[str]:
+    """IGC options for the native (ocloc) or driver build of the SPIR-V.
+
+    Exact fp32 division unless fast math, plus the debug options matching
+    `-g` / `-O0` in the device compile flags (icpx.igc_debug_options).
+    """
+
+    options = list(_EXACT_DIV_SQRT_OCLOC_FLAGS) if exact else []
+    options += icpx.igc_debug_options(xpu_compile_flags(cfg.get(PassConfigKey.TL_DEVICE_COMPILE_FLAGS)))
+    return options
 
 
 def tilelang_callback_xpu_spirv_build_options(pass_config=None) -> str:
@@ -76,8 +90,9 @@ def tilelang_callback_xpu_spirv_build_options(pass_config=None) -> str:
     ocloc gets for a native build travel with the module instead.
     """
 
-    exact = not (pass_config or {}).get(PassConfigKey.TL_ENABLE_FAST_MATH, False)
-    return " ".join(_EXACT_DIV_SQRT_OCLOC_FLAGS) if exact else ""
+    cfg = pass_config or {}
+    exact = not cfg.get(PassConfigKey.TL_ENABLE_FAST_MATH, False)
+    return " ".join(_igc_options(cfg, exact))
 
 
 def _toolchain_stamp() -> dict[str, str]:

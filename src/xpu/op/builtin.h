@@ -48,6 +48,11 @@ static constexpr const char *kXPUDefaultSwizzle = "tl.xpu_default_swizzle";
 // SPIR-V is built into a zebin (tilelang/contrib/ocloc.py: build_native).
 static constexpr const char *kXPUGrfMode = "tl.xpu_grf_mode";
 
+// Directory that keeps each kernel's generated SYCL source and the SPIR-V
+// icpx builds from it, for debuggers and inspection. Read by
+// tilelang/contrib/icpx.py; the XPU counterpart of cuda.kernels_output_dir.
+static constexpr const char *kXPUKernelsOutputDir = "xpu.kernels_output_dir";
+
 } // namespace tl
 } // namespace tvm
 

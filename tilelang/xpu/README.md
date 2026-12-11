@@ -385,9 +385,33 @@ the measurements behind the defaults.
 | `tl.xpu_dpas_software_pipeline` | unset | Overlap each GEMM's loads with the previous K step's DPAS. Unset chooses by the loop's L1 footprint. |
 | `tl.xpu_grf_mode` | `"auto"` | Registers per hardware thread: `"auto"`, `"128"` or `"256"`. `"auto"` rebuilds with 256 when a build spills and the work-group has at most 512 work-items. |
 | `tl.xpu_longest_work_groups_first` | `True` | Launch the work-groups with the most loop iterations first, as in causal attention. |
+| `xpu.kernels_output_dir` | unset | Keep each kernel's generated SYCL source and SPIR-V in this directory, for debuggers and inspection. |
 
 `tl.xpu_grf_mode` and the tile sizes are worth autotuning: neither register
 file size is best for every attention tile.
+
+### Debug builds
+
+`-g` and `-O0` in `compile_flags` (or `tl.device_compile_flags`) are passed to
+icpx and, as `-g` and `-cl-opt-disable`, to IGC, which otherwise drops the
+debug information when it builds the SPIR-V. Without these flags the build is
+unchanged. With `tl.emit_line_directives` the line table points at the Python
+source, and `xpu.kernels_output_dir` keeps the SYCL source the rest of it
+refers to:
+
+```python
+kernel = tilelang.compile(
+    func,
+    target="xpu",
+    compile_flags=["-g", "-O0"],
+    pass_configs={"tl.emit_line_directives": True, "xpu.kernels_output_dir": "generated"},
+)
+```
+
+The flags and pass configurations are part of the kernel cache key, so a debug
+build never reuses an optimized kernel. Running under `gdb-oneapi` also needs
+GPU debugging enabled in the driver (`prelim_enable_eudebug` for `xe`) and
+`ZET_ENABLE_PROGRAM_DEBUGGING=1`; `-O0` kernels are much slower.
 
 ## Examples
 

@@ -249,6 +249,76 @@ def test_xpu_grf_mode_rejects_large_work_groups():
         ocloc.build_native(b"spirv", "bmg", 256, grf_mode="192")
 
 
+@pytest.mark.parametrize(
+    "flags, expected",
+    [
+        ([], []),
+        (["-g"], ["-g"]),
+        (["-gline-tables-only"], ["-g"]),
+        (["-O0"], ["-cl-opt-disable"]),
+        (["-g", "-O0"], ["-g", "-cl-opt-disable"]),
+        # The last -O flag wins, as in icpx.
+        (["-O0", "-O2"], []),
+        (["-O2", "-O0"], ["-cl-opt-disable"]),
+        (["-ffast-math"], []),
+    ],
+)
+def test_xpu_igc_debug_options(flags, expected):
+    from tilelang.contrib import icpx
+
+    assert icpx.igc_debug_options(flags) == expected
+
+
+def test_xpu_spirv_build_options_carry_debug_flags():
+    # The SPIR-V path (no arch) is built by the driver when the module loads,
+    # so a debug build's IGC options travel with the module.
+    options = tilelang.xpu.backend.tilelang_callback_xpu_spirv_build_options
+    assert options({"tl.device_compile_flags": ["-g -O0"], "tl.enable_fast_math": True}) == "-g -cl-opt-disable"
+    assert options({"tl.enable_fast_math": True}) == ""
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_debug_build_keeps_source_and_debug_info(monkeypatch, tmp_path):
+    # -g -O0 reach ocloc as -g -cl-opt-disable, so the native binary keeps its
+    # DWARF line table, and xpu.kernels_output_dir keeps the SYCL source and
+    # SPIR-V that the debug information refers to.
+    from tilelang.contrib import ocloc
+
+    builds = []
+    build = ocloc.compile_spirv_to_zebin
+
+    def spy(spv, dev, options=()):
+        zebin = build(spv, dev, options)
+        builds.append((list(options), ocloc._elf_section(zebin, b".debug_line") is not None))
+        return zebin
+
+    monkeypatch.setattr(ocloc, "compile_spirv_to_zebin", spy)
+    cache_was_enabled = tilelang.is_cache_enabled()
+    tilelang.disable_cache()  # a cached kernel would skip the build
+    try:
+        kernel = tilelang.compile(
+            _vadd(1024),
+            target="xpu",
+            out_idx=[2],
+            compile_flags=["-g", "-O0"],
+            pass_configs={"xpu.kernels_output_dir": str(tmp_path)},
+        )
+    finally:
+        if cache_was_enabled:
+            tilelang.enable_cache()
+    assert builds
+    for options, has_line_table in builds:
+        assert "-g" in options and "-cl-opt-disable" in options, options
+        assert has_line_table
+    sources = sorted(tmp_path.glob("tilelang_xpu_kernel_*.cpp"))
+    assert len(sources) == 1
+    assert sources[0].with_suffix(".spv").is_file()
+    assert sources[0].read_text() == kernel.get_kernel_source()
+    a = torch.randn(1024, device="xpu")
+    b = torch.randn(1024, device="xpu")
+    torch.testing.assert_close(kernel(a, b), a + b)
+
+
 def test_xpu_shared_memory_codegen():
     src = _lower_source(_gemm(128, 128, 64, 64, 64, 32, T.float16), SHARED_OPERANDS)
     assert "group_local_memory_for_overwrite<tl::slm_word<" in src
