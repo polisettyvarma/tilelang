@@ -87,6 +87,39 @@ def test_scalar_reduce_accumulator_owner_layout():
     assert "AllReduce" in source
 
 
+@tilelang.jit
+def _two_phase_dequant(BI=32, NT=7, D=448, threads=128):
+    @T.prim_func
+    def main(S: T.Tensor((2, BI, NT), T.float32), X: T.Tensor((2, BI, D), T.float32), O: T.Tensor((2, BI, D), T.float32)):
+        with T.Kernel(1, threads=threads):
+            scale = T.alloc_fragment((BI, NT), T.float32)
+            xs = T.alloc_shared((BI, D), T.float32)
+            for b, t in T.Parallel(BI, NT):
+                scale[b, t] = S[0, b, t]
+            for b, d in T.Parallel(BI, D):
+                xs[b, d] = X[0, b, d] * scale[b, d // 64]
+            T.copy(xs, O[0, 0, 0])
+            for b, t in T.Parallel(BI, NT):
+                scale[b, t] = S[1, b, t]
+            for b, d in T.Parallel(BI, D):
+                xs[b, d] = X[1, b, d] * scale[b, d // 64]
+            T.copy(xs, O[1, 0, 0])
+
+    return main
+
+
+def test_loop_reading_replicated_fragment_keeps_planned_layout():
+    # The first phase plans the dequant loop (one float4 per thread) and
+    # derives `scale`, replicated over 16 threads, from it. The second phase
+    # reads `scale` with a layout already set; the planned layout still fits
+    # it, but showing that `scale`'s register index is free of the thread
+    # takes more than one Simplify. When that failed, the loop followed
+    # `scale` instead: one of every 16 threads ran all 1792 iterations.
+    source = _two_phase_dequant().get_kernel_source()
+    assert not re.search(r"% 16\) == 0\)", source), source
+    assert "< 1792;" not in source, source
+
+
 def _lower_fully_replicated_readback(use_copy: bool) -> str:
     @T.prim_func
     def main(inp: T.Tensor((128,), T.float32), out: T.Tensor((128,), T.float32)):

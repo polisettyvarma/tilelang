@@ -1302,7 +1302,19 @@ bool FragmentThreadIndexProbe::AccessUsesThread(
   }
   Array<PrimExpr> physical_indices = fragment_layout->Forward(indices);
   for (const auto &index : physical_indices) {
+    // One Simplify can leave the thread term in a nest it only partly
+    // folded: `((x // 112) * 7 + (x % 112) // 16) // 8` with x = o0 * 128 + t
+    // becomes `x // 16 // 8`, which is o0 only after another round. Simplify
+    // until the expression stops changing, as a false "uses the thread" here
+    // makes the caller pick a layout replicated over the thread.
     PrimExpr simplified = analyzer_->Simplify(index);
+    for (int round = 0; round < 4; ++round) {
+      PrimExpr next = analyzer_->Simplify(simplified);
+      if (tirx::ExprDeepEqual()(next, simplified)) {
+        break;
+      }
+      simplified = next;
+    }
     if (tirx::UsesVar(simplified, [&](const VarNode *var_node) {
           return GetRef<Var>(var_node).same_as(thread_var_);
         })) {
