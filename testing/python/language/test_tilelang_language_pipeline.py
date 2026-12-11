@@ -1,3 +1,4 @@
+import pytest
 from tilelang import tvm as tvm
 import tilelang.testing
 import tilelang.language as T
@@ -202,6 +203,39 @@ def test_blocksparse_matmul():
     run_blocksparse_matmul(num_stages=1)
     run_blocksparse_matmul(num_stages=2)
     run_blocksparse_matmul(num_stages=3)
+
+
+@tilelang.jit
+def pipelined_view_copy(num_pages, page, num_stages):
+    @T.prim_func
+    def main(src: T.Tensor((num_pages, page * 4), T.uint8), out: T.Tensor((num_pages, page), T.float32)):
+        with T.Kernel(1, threads=page):
+            for i in T.Pipelined(num_pages, num_stages=num_stages):
+                raw = T.alloc_shared((1, page * 4), T.uint8)
+                T.copy(src[i : i + 1, 0 : page * 4], raw)
+                values = T.view(raw, (page,), T.float32)
+                frag = T.alloc_fragment((page,), T.float32)
+                T.copy(values, frag)
+                for j in T.Parallel(page):
+                    frag[j] = frag[j] + 1.0
+                T.copy(frag, out[i, 0])
+
+    return main
+
+
+@pytest.mark.parametrize("num_stages", [1, 2, 3])
+def test_pipeline_multi_versions_shared_buffer_read_through_view(num_stages):
+    # The stage copy writes the shared buffer and the consumer reads it through
+    # T.view; both must use the same version, or every iteration but the last
+    # reads the next one's data.
+    import torch
+
+    num_pages, page = 6, 64
+    kernel = pipelined_view_copy(num_pages, page, num_stages)
+    x = torch.randn(num_pages, page, device=get_current_device())
+    out = torch.zeros_like(x)
+    kernel(x.view(torch.uint8).view(num_pages, page * 4), out)
+    torch.testing.assert_close(out, x + 1, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

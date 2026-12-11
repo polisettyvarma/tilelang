@@ -1218,6 +1218,7 @@ public:
   Stmt BuildPipeline() {
     // Step 1: Analyze accesses to the buffers in the pipeline and compute the
     // number of versions need to maintain for each buffer.
+    CollectAllocAliases();
     std::unordered_map<Buffer, BufferAccessInfo, ObjectPtrHash, ObjectPtrEqual>
         infos = GetBufferAccessInfo();
     for (const Buffer &buffer : pipeline_allocs_) {
@@ -1229,6 +1230,14 @@ public:
       int num_versions = ComputeBufferVersions(buffer, it->second);
       if (num_versions > 1) {
         buffer_remap_.Set(buffer, RewriteAllocBuffer(buffer, num_versions));
+        // Views of the allocation (T.view) get the same versions, so a read
+        // through a view sees the version its iteration wrote.
+        for (const auto &[view, alloc] : alloc_aliases_) {
+          if (alloc.same_as(buffer)) {
+            buffer_remap_.Set(view,
+                              RewriteViewBuffer(view, buffer, num_versions));
+          }
+        }
       }
     }
     std::vector<std::pair<int, SBlock>> ordered_blocks;
@@ -1438,10 +1447,11 @@ private:
       max_stage_ = std::max(max_stage_, stage);
 
       for (const BufferRegion &write : block->writes) {
-        if (!infos.count(write->buffer)) {
-          infos.emplace(write->buffer, BufferAccessInfo{});
+        const Buffer &buffer = CanonicalAlloc(write->buffer);
+        if (!infos.count(buffer)) {
+          infos.emplace(buffer, BufferAccessInfo{});
         }
-        auto &info = infos.at(write->buffer);
+        auto &info = infos.at(buffer);
         if (info.def == -1) {
           info.def = stage;
         } else {
@@ -1450,10 +1460,11 @@ private:
       }
 
       for (const BufferRegion &read : block->reads) {
-        if (!infos.count(read->buffer)) {
-          infos.emplace(read->buffer, BufferAccessInfo{});
+        const Buffer &buffer = CanonicalAlloc(read->buffer);
+        if (!infos.count(buffer)) {
+          infos.emplace(buffer, BufferAccessInfo{});
         }
-        auto &info = infos.at(read->buffer);
+        auto &info = infos.at(buffer);
         info.use = std::max(info.use, stage);
       }
     }
@@ -1497,11 +1508,11 @@ private:
         const SBlock &writer_block = pair1.first;
         const auto &writer_info = pair1.second;
 
-        auto it1 = std::find_if(writer_block->writes.begin(),
-                                writer_block->writes.end(),
-                                [&](const BufferRegion &buffer_region) {
-                                  return buffer_region->buffer.same_as(buffer);
-                                });
+        auto it1 = std::find_if(
+            writer_block->writes.begin(), writer_block->writes.end(),
+            [&](const BufferRegion &buffer_region) {
+              return CanonicalAlloc(buffer_region->buffer).same_as(buffer);
+            });
         if (it1 == writer_block->writes.end()) {
           continue;
         }
@@ -1512,7 +1523,7 @@ private:
           auto it2 = std::find_if(
               reader_block->reads.begin(), reader_block->reads.end(),
               [&](const BufferRegion &buffer_region) {
-                return buffer_region->buffer.same_as(buffer);
+                return CanonicalAlloc(buffer_region->buffer).same_as(buffer);
               });
           if (it2 == reader_block->reads.end()) {
             continue;
@@ -1545,6 +1556,59 @@ private:
       ICHECK(new_buffer->strides.size() + 1 == new_buffer->shape.size());
       PrimExpr stride_0 = new_buffer->strides[0] * new_buffer->shape[1];
       new_buffer->strides.insert(new_buffer->strides.begin(), stride_0);
+    }
+    return Buffer(new_buffer);
+  }
+
+  /*!
+   * \brief Record the buffers in the pipeline blocks that alias an allocation
+   * in pipeline_allocs_ (same data variable, different Buffer), such as
+   * T.view results. Their accesses count as accesses of the allocation.
+   */
+  void CollectAllocAliases() {
+    alloc_aliases_.clear();
+    std::unordered_map<Var, Buffer, ObjectPtrHash, ObjectPtrEqual> alloc_of;
+    for (const Buffer &alloc : pipeline_allocs_) {
+      alloc_of.emplace(alloc->data, alloc);
+    }
+    auto visit = [&](const Array<BufferRegion> &regions) {
+      for (const BufferRegion &region : regions) {
+        auto it = alloc_of.find(region->buffer->data);
+        if (it != alloc_of.end() && !it->second.same_as(region->buffer)) {
+          alloc_aliases_.Set(region->buffer, it->second);
+        }
+      }
+    };
+    for (const auto &[block, _] : pipeline_info_) {
+      visit(block->reads);
+      visit(block->writes);
+    }
+  }
+
+  /*! \brief The allocation a buffer aliases, or the buffer itself. */
+  Buffer CanonicalAlloc(const Buffer &buffer) const {
+    return alloc_aliases_.Get(buffer).value_or(buffer);
+  }
+
+  /*!
+   * \brief Give a view of a multi-versioned allocation the same versions:
+   * a leading dimension whose stride is one version of the allocation,
+   * counted in the view's elements.
+   */
+  Buffer RewriteViewBuffer(const Buffer &view, const Buffer &alloc,
+                           int num_versions) {
+    ObjectPtr<BufferNode> new_buffer = make_object<BufferNode>(*(view.get()));
+    new_buffer->shape.insert(new_buffer->shape.begin(), PrimExpr(num_versions));
+    if (!new_buffer->strides.empty()) {
+      PrimExpr alloc_elems = make_const(DataType::Int(32), 1);
+      for (const PrimExpr &extent : alloc->shape) {
+        alloc_elems = alloc_elems * extent;
+      }
+      int alloc_bits = alloc->dtype.bits() * alloc->dtype.lanes();
+      int view_bits = view->dtype.bits() * view->dtype.lanes();
+      PrimExpr version_stride =
+          analyzer_.Simplify(floordiv(alloc_elems * alloc_bits, view_bits));
+      new_buffer->strides.insert(new_buffer->strides.begin(), version_stride);
     }
     return Buffer(new_buffer);
   }
@@ -3056,6 +3120,8 @@ private:
   Array<SBlock> scalar_binding_blocks_;
   int max_stage_ = -1;
   Map<Buffer, Buffer> buffer_remap_;
+  // Buffers aliasing an allocation in pipeline_allocs_ (e.g. T.view results).
+  Map<Buffer, Buffer> alloc_aliases_;
   Optional<Target> target_;
   Map<Var, arith::IntSet> thread_domains_;
   Array<SBlock> ordered_stmts_;
