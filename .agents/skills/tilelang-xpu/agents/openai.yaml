@@ -1,0 +1,4 @@
+interface:
+  display_name: "TileLang Intel XPU Kernels"
+  short_description: "Write, port, tune, test, and debug Intel XPU (BMG) kernels"
+  default_prompt: "Use $tilelang-xpu to implement or port this kernel for Intel XPU and validate its outputs."

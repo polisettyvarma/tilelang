@@ -10,6 +10,10 @@ Kernels launch on PyTorch's XPU stream and take `torch.xpu` tensors.
 The backend is experimental. Its design, status and measurements are in the
 [XPU backend design](../../docs/compiler_internals/xpu_backend_design.md).
 
+Coding agents can use the
+[XPU programming skill](../../.agents/skills/tilelang-xpu/SKILL.md) when
+writing, porting, tuning or testing XPU kernels.
+
 ## Installation
 
 ### Prerequisites
