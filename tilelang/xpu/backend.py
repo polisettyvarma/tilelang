@@ -37,11 +37,13 @@ def xpu_compile_flags(flags) -> list[str]:
 # fp32 division and square root are correctly rounded unless fast math is on,
 # as on CUDA. icpx keeps the exact operations in the SPIR-V, and IGC's native
 # build only honors them with the OpenCL option; without it `/` is off by an
-# ulp for about a third of inputs. Changing these sets changes the binary, so
-# bump the stamp below with them.
-_EXACT_DIV_SQRT_ICPX_FLAGS = ("-foffload-fp32-prec-div", "-foffload-fp32-prec-sqrt")
+# ulp for about a third of inputs. icpx's default fast model also rewrites a
+# division by a constant into a multiply by its reciprocal (`x / 448.0f` was
+# off by an ulp for half of inputs), which -fno-reciprocal-math keeps out.
+# Changing these sets changes the binary, so bump the stamp below with them.
+_EXACT_DIV_SQRT_ICPX_FLAGS = ("-foffload-fp32-prec-div", "-foffload-fp32-prec-sqrt", "-fno-reciprocal-math")
 _EXACT_DIV_SQRT_OCLOC_FLAGS = ("-cl-fp32-correctly-rounded-divide-sqrt",)
-_FP32_DIV_SQRT_POLICY = "exact-unless-fast-math-v1"
+_FP32_DIV_SQRT_POLICY = "exact-unless-fast-math-v2"
 
 
 def tilelang_callback_xpu_compile(code, target, pass_config=None, max_threads_per_block=-1):

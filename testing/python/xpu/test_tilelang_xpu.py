@@ -659,11 +659,18 @@ def test_xpu_drops_nvcc_only_compile_flags():
 
 def _div_sqrt(N):
     @T.prim_func
-    def main(x: T.Tensor((N,), T.float32), y: T.Tensor((N,), T.float32), q: T.Tensor((N,), T.float32), r: T.Tensor((N,), T.float32)):
+    def main(
+        x: T.Tensor((N,), T.float32),
+        y: T.Tensor((N,), T.float32),
+        q: T.Tensor((N,), T.float32),
+        r: T.Tensor((N,), T.float32),
+        c: T.Tensor((N,), T.float32),
+    ):
         with T.Kernel(N // 256, threads=256) as bx:
             for i in T.Parallel(256):
                 q[bx * 256 + i] = x[bx * 256 + i] / y[bx * 256 + i]
                 r[bx * 256 + i] = T.sqrt(x[bx * 256 + i])
+                c[bx * 256 + i] = x[bx * 256 + i] / T.float32(448)
 
     return main
 
@@ -674,8 +681,10 @@ def _div_sqrt(N):
 def test_xpu_fp32_div_sqrt_exact_unless_fast_math(monkeypatch, fast_math, spirv):
     # As on CUDA, fp32 `/` and sqrt are correctly rounded unless fast math is
     # on. Without the option IGC's `/` is off by an ulp for about a third of
-    # these inputs, and sqrt for about a tenth. The SPIR-V path (no arch) is
-    # compiled by the driver when the module loads, so it carries the option.
+    # these inputs, and sqrt for about a tenth; without -fno-reciprocal-math
+    # icpx turns `/ 448` into a multiply by 1/448, off for about half. The
+    # SPIR-V path (no arch) is compiled by the driver when the module loads,
+    # so it carries the option.
     from tilelang.contrib import ocloc
 
     if spirv:
@@ -701,16 +710,19 @@ def test_xpu_fp32_div_sqrt_exact_unless_fast_math(monkeypatch, fast_math, spirv)
     y = (torch.rand(1 << 16, generator=g, dtype=torch.float64) * 1e3 + 1e-3).float()
     q = torch.empty(1 << 16, device="xpu")
     r = torch.empty(1 << 16, device="xpu")
-    kernel(x.xpu(), y.xpu(), q, r)
+    c = torch.empty(1 << 16, device="xpu")
+    kernel(x.xpu(), y.xpu(), q, r, c)
     exact_q = (x.double() / y.double()).float()
     exact_r = torch.sqrt(x.double()).float()
-    q_wrong = (q.cpu() != exact_q).sum().item()
-    r_wrong = (r.cpu() != exact_r).sum().item()
+    exact_c = (x.double() / 448).float()
     if fast_math:  # approximate, within an ulp or so
         torch.testing.assert_close(q.cpu(), exact_q, rtol=1e-6, atol=0)
         torch.testing.assert_close(r.cpu(), exact_r, rtol=1e-6, atol=0)
+        torch.testing.assert_close(c.cpu(), exact_c, rtol=1e-6, atol=0)
     else:
-        assert q_wrong == 0 and r_wrong == 0
+        assert (q.cpu() != exact_q).sum().item() == 0
+        assert (r.cpu() != exact_r).sum().item() == 0
+        assert (c.cpu() != exact_c).sum().item() == 0
 
 
 @tilelang.testing.requires_xpu
