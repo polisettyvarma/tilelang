@@ -800,6 +800,9 @@ void CodeGenTileLangXPU::EmitPreamble_(std::ostream &os) const {
   if (any_small_float_) {
     os << "#include <tl_templates/xpu/fp8.h>\n";
   }
+  // Last: CUDA spellings (__device__, __shfl_xor_sync, __umul64hi, ...) for
+  // T.import_source helpers and T.call_extern of CUDA intrinsics.
+  os << "#include <tl_templates/xpu/cuda_compat.h>\n";
   os << "\n";
 }
 

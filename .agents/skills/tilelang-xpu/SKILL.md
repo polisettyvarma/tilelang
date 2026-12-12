@@ -106,6 +106,10 @@ Most kernels compile unchanged. Check, in order:
    (`T.alloc_barrier`; use `T.sync_threads`), `T.CUDASourceCodeKernel`,
    `cupti` / `cudagraph` profiling, nvcc-only `compile_flags` (dropped with
    a warning). `T.alloc_tmem` becomes a fragment; `T.pdl_*` emit nothing.
+   CUDA helper source (`T.import_source`) and CUDA intrinsics called by name
+   compile through `tl_templates/xpu/cuda_compat.h` (`__device__`,
+   `__shfl_*_sync` at 32 lanes, `__byte_perm`, `__umul64hi`, `__fdividef`,
+   ...); inline PTX `asm` does not and must be rewritten.
 4. **Host side.** Inputs must be `torch.xpu` tensors (examples use
    `tilelang.utils.device.get_current_device()`). `tilelang.cuda.driver`
    queries call the CUDA runtime: use

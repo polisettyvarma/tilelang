@@ -383,6 +383,18 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
   128 or 256 threads) rather than hanging. Such a kernel cannot be captured
   in an XPU graph (`torch.xpu.graph`). Level Zero graphs do not support
   root-sync launches, so capturing one raises an error at the launch.
+- **CUDA device code.** Helper source brought in with `T.import_source`,
+  and CUDA intrinsics called by name with `T.call_extern`, may use CUDA's
+  spellings: `__device__`, `__forceinline__`, `warpSize`, C math (`fmaxf`,
+  ...), `min` / `max`, the integer intrinsics (`__umulhi`, `__umul64hi`,
+  `__mulhi`, `__popc`, `__clz`, `__brev`, `__byte_perm`, ...), the bit casts
+  (`__float_as_int`, ...), the fast math intrinsics (`__fdividef`, `__expf`,
+  `__logf`, `__sinf`, ..., the hardware approximations) and the warp
+  functions (`__shfl_sync`, `__shfl_xor_sync`, `__shfl_down_sync`,
+  `__shfl_up_sync`, `__any_sync`, `__all_sync`, `__syncwarp`; the mask is
+  ignored). The warp functions need a 32-lane sub-group, which kernels
+  without GEMMs get by default, and fail to compile at 16 lanes. Inline PTX
+  (`asm`) cannot be compiled for XPU: write it in C++ or TileLang.
 - **Not supported:** Hopper and Blackwell features (TMA, TCGEN05,
   `gemm_sp`; `T.wgmma_gemm` runs as a `T.gemm`), mbarriers
   (`T.alloc_barrier`, `T.alloc_cluster_barrier`; use `T.sync_threads`),

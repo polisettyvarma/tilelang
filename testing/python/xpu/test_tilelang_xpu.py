@@ -712,6 +712,81 @@ def _div_sqrt(N):
     return main
 
 
+_CUDA_HELPERS = r"""
+__device__ __forceinline__ float warp_max(float x) {
+  for (int offset = 16; offset > 0; offset /= 2) {
+    x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, offset));
+  }
+  return x;
+}
+"""
+
+
+def _cuda_spellings(N=64):
+    @T.prim_func
+    def main(
+        F: T.Tensor((N,), T.float32),
+        U: T.Tensor((N,), T.uint32),
+        V: T.Tensor((N,), T.uint32),
+        W: T.Tensor((N,), T.uint64),
+        mx: T.Tensor((N,), T.float32),
+        perm: T.Tensor((N,), T.uint32),
+        bits: T.Tensor((N,), T.int32),
+        rev: T.Tensor((N,), T.uint32),
+        hi: T.Tensor((N,), T.uint64),
+        q: T.Tensor((N,), T.float32),
+    ):
+        with T.Kernel(1, threads=N):
+            T.import_source(_CUDA_HELPERS)
+            i = T.get_thread_binding()
+            mx[i] = T.call_extern(T.float32, "warp_max", F[i])
+            perm[i] = T.call_extern(T.uint32, "__byte_perm", U[i], V[i], T.uint32(0x5140))
+            bits[i] = T.call_extern(T.int32, "__popc", U[i]) + T.call_extern(T.int32, "__clz", T.cast(V[i], T.int32))
+            rev[i] = T.call_extern(T.uint32, "__brev", U[i])
+            hi[i] = T.call_pure_extern(T.uint64, "__umul64hi", W[i], T.uint64(0x7E3779B97F4A7C15))
+            q[i] = T.call_extern(T.float32, "__fdividef", F[i], T.float32(3))
+
+    return main
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_cuda_device_spellings():
+    # CUDA helper source brought in with T.import_source (__device__,
+    # __forceinline__, __shfl_xor_sync) and CUDA intrinsics called by name
+    # compile on XPU (tl_templates/xpu/cuda_compat.h); kernels without GEMMs
+    # get 32-lane sub-groups, CUDA's warp.
+    N = 64
+    kernel = tilelang.compile(_cuda_spellings(N), target="xpu")
+    g = torch.Generator().manual_seed(0)
+    f = torch.randn(N, generator=g)
+    u = torch.randint(0, 1 << 31, (N,), generator=g, dtype=torch.int64)
+    v = torch.randint(1, 1 << 31, (N,), generator=g, dtype=torch.int64)
+    w = torch.randint(0, 1 << 62, (N,), generator=g, dtype=torch.int64)
+    dev = [x.xpu() for x in (f, u.to(torch.uint32), v.to(torch.uint32), w.to(torch.uint64))]
+    outs = [
+        torch.empty(N, device="xpu", dtype=dt)
+        for dt in (torch.float32, torch.uint32, torch.int32, torch.uint32, torch.uint64, torch.float32)
+    ]
+    kernel(*dev, *outs)
+    mx, perm, bits, rev, hi, q = (o.cpu() for o in outs)
+    assert torch.equal(mx, f.view(2, 32).max(1).values.repeat_interleave(32))
+    for k in range(N):
+        a, b = int(u[k]), int(v[k])
+        both = (b << 32) | a
+        assert int(perm[k]) == sum(((both >> (8 * ((0x5140 >> (4 * n)) & 7))) & 0xFF) << (8 * n) for n in range(4))
+        assert int(bits[k]) == bin(a).count("1") + (32 - b.bit_length())
+        assert int(rev[k]) == int(f"{a:032b}"[::-1], 2)
+        assert int(hi[k]) & ((1 << 64) - 1) == (int(w[k]) * 0x7E3779B97F4A7C15) >> 64
+    torch.testing.assert_close(q, f / 3, rtol=1e-6, atol=0)
+
+
+def test_xpu_cuda_warp_functions_need_32_lanes():
+    # CUDA warp code assumes 32 lanes; at 16 it is a compile error, not
+    # shuffles that silently stay within half a warp.
+    with pytest.raises(RuntimeError, match="CUDA warp functions assume 32-lane warps"):
+        tilelang.compile(_cuda_spellings(), target="xpu", pass_configs=KEEP_16_LANES)
+
+
 def _cancel(N):
     @T.prim_func
     def main(x: T.Tensor((N,), T.float32), s: T.Tensor((N,), T.float32)):
