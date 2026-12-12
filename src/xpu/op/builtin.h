@@ -44,6 +44,12 @@ static constexpr const char *kXPULongestWorkGroupsFirst =
 // default. Read by src/xpu/codegen/codegen_xpu.cc (WorkGroupOrderAnalyzer).
 static constexpr const char *kXPUDefaultSwizzle = "tl.xpu_default_swizzle";
 
+// Compile kernels without DPAS-able GEMMs with 32-lane sub-groups when the
+// target sets no thread_warp_size. On by default. Read by
+// tilelang/xpu/pipeline.py.
+static constexpr const char *kXPUAutoSubGroupSize =
+    "tl.xpu_auto_sub_group_size";
+
 // Registers per hardware thread: "auto", "128" or "256". Read when the
 // SPIR-V is built into a zebin (tilelang/contrib/ocloc.py: build_native).
 static constexpr const char *kXPUGrfMode = "tl.xpu_grf_mode";

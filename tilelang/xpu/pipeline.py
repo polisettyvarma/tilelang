@@ -8,6 +8,9 @@ multi-buffering, with each next-stage copy staged through registers
 
 from __future__ import annotations
 
+import re
+
+import tvm
 from tvm import IRModule, s_tir, tirx
 from tvm.error import InternalError
 from tvm.target import Target
@@ -49,12 +52,64 @@ def _infer_layouts(mod: IRModule) -> IRModule:
             raise err from None
 
 
+_NEEDS_16_LANES = re.compile(r"gemm|mma|dpas|block_(load|store|prefetch)")
+
+
+def _sub_group_size_for(func: tirx.PrimFunc) -> int:
+    """32 for a kernel without GEMMs whose thread count is a multiple of 32, else 16.
+
+    DPAS and 2D block I/O, which only GEMMs use, need 16-lane sub-groups.
+    Elsewhere 32 runs CUDA-written warp code as written (T.shfl_xor over 32
+    lanes, tid % 32 lane math, T.warp_reduce_*) and memory-bound kernels as
+    fast or faster.
+    """
+    needs_16 = False
+    threads = 1
+
+    def visit(node):
+        nonlocal needs_16, threads
+        if isinstance(node, tirx.Call):
+            name = node.op.name if isinstance(node.op, tvm.ir.Op) else ""
+            if name == "tirx.call_extern" and node.args and isinstance(node.args[0], tirx.StringImm):
+                name = node.args[0].value
+            if _NEEDS_16_LANES.search(name):
+                needs_16 = True
+        elif isinstance(node, tirx.AttrStmt) and node.attr_key == "thread_extent":
+            tag = node.node.thread_tag if isinstance(node.node, tirx.IterVar) else ""
+            if tag.startswith("threadIdx"):
+                extent = node.value
+                threads *= extent.value if isinstance(extent, tirx.IntImm) else 0
+
+    tirx.stmt_functor.post_order_visit(func.body, visit)
+    return 16 if needs_16 or threads == 0 or threads % 32 else 32
+
+
+def _choose_sub_group_size(mod: IRModule, target: Target) -> IRModule:
+    """Bind each kernel's sub-group size into its target (tl.xpu_auto_sub_group_size)."""
+    if int(target.attrs.get("thread_warp_size", 16)) != 16:
+        return mod
+    if not tilelang.transform.get_pass_context().config.get(PassConfigKey.TL_XPU_AUTO_SUB_GROUP_SIZE, True):
+        return mod
+    updates = {}
+    for gv, func in mod.functions.items():
+        if isinstance(func, tirx.PrimFunc) and _sub_group_size_for(func) == 32:
+            config = dict(target.export())
+            config["thread_warp_size"] = 32
+            config.pop("host", None)
+            updated = Target(config, target.host) if target.host is not None else Target(config)
+            updates[gv] = func.with_attr("target", updated)
+    for gv, func in updates.items():
+        mod[gv] = func
+    return mod
+
+
 def XPUPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tirx.transform.BindTarget(target)(mod)
     mod = tilelang.xpu.transform.LegalizeCUDAScopes()(mod)
     mod = tilelang.transform.MaterializeKernelLaunch(
         lower_grid_binding=True, lower_thread_binding=True, default_threads=128, unsupported_annotations=["cluster_dims"]
     )(mod)
+    mod = _choose_sub_group_size(mod, target)
     pass_ctx = tilelang.transform.get_pass_context()
 
     if should_force_let_inline():

@@ -143,6 +143,10 @@ def test_xpu_dialect_exports():
 # them off.
 SHARED_OPERANDS = {"tl.xpu_gemm_global_operands": False}
 
+# Kernels without GEMMs get 32-lane sub-groups by default; tests of the
+# 16-lane form turn that off.
+KEEP_16_LANES = {"tl.xpu_auto_sub_group_size": False}
+
 
 def _lower_source(func, pass_configs=None):
     target = Target({"kind": "xpu", "arch": "bmg"})
@@ -152,7 +156,8 @@ def _lower_source(func, pass_configs=None):
 
 def test_xpu_source_codegen():
     src = _lower_source(_softmax())
-    assert "TL_XPU_KERNEL(16) void main_kernel(" in src
+    # No GEMM: compiled with 32-lane sub-groups (tl.xpu_auto_sub_group_size).
+    assert "TL_XPU_KERNEL(32) void main_kernel(" in src
     assert "#include <tl_templates/xpu/common.h>" in src
     assert "#include <tl_templates/xpu/debug.h>" in src
     assert "tl::AllReduce<tl::MaxOp" in src
@@ -4831,7 +4836,33 @@ def test_xpu_sub_group_32_codegen():
     assert "TL_XPU_KERNEL(32) void main_kernel(" in src
     # The reduce, scan and warp templates read the size from this macro.
     assert src.index("#define TL_XPU_SUB_GROUP_SIZE 32") < src.index("#include <tl_templates/xpu/common.h>")
-    assert "TL_XPU_SUB_GROUP_SIZE" not in _lower_source(_softmax())
+    assert "TL_XPU_SUB_GROUP_SIZE" not in _lower_source(_softmax(), KEEP_16_LANES)
+
+
+def _lanes(threads):
+    @T.prim_func
+    def main(A: T.Tensor((threads,), T.int32)):
+        with T.Kernel(1, threads=threads):
+            A[T.get_thread_binding()] = T.get_lane_idx()
+
+    return main
+
+
+@pytest.mark.parametrize(
+    "func,configs,lanes",
+    [
+        (_lanes(128), None, 32),
+        (_lanes(128), KEEP_16_LANES, 16),
+        (_lanes(48), None, 16),  # not a multiple of 32
+        (_softmax(), None, 32),
+        (_gemm(128, 128, 64, 64, 64, 32, T.float16, threads=128), None, 16),  # DPAS
+    ],
+    ids=["no-gemm", "kept-16", "48-threads", "softmax", "gemm"],
+)
+def test_xpu_auto_sub_group_size(func, configs, lanes):
+    # Kernels without GEMMs, whose thread count is a multiple of 32, get
+    # 32-lane sub-groups; DPAS and 2D block I/O keep GEMM kernels at 16.
+    assert f"TL_XPU_KERNEL({lanes}) void main_kernel(" in _lower_source(func, configs)
 
 
 def _sub_group_ops(M=64, N=256, BM=4, threads=128):
@@ -4999,12 +5030,14 @@ def test_xpu_shuffle_must_fit_sub_group(op, lane, width, fits):
     # unspecified values; 32-lane sub-groups compile it.
     func = _shuffle(op, lane, width)
     if fits:
-        _lower_source(func)
+        _lower_source(func, KEEP_16_LANES)
     else:
         with pytest.raises(ValueError, match=rf"T\.{op} with width 32 can read lanes outside the 16-lane XPU sub-group"):
-            _lower_source(func)
+            _lower_source(func, KEEP_16_LANES)
     with Target(SUB_GROUP_32) as target:
         tilelang.lower(func, target=target, enable_device_compile=False)
+    # Without a GEMM the kernel gets 32-lane sub-groups by default.
+    assert "TL_XPU_KERNEL(32)" in _lower_source(func)
 
 
 @tilelang.testing.requires_xpu
@@ -5905,16 +5938,22 @@ def _warp_info(threads, warp_size, warps_per_group):
 
 @tilelang.testing.requires_xpu
 @pytest.mark.parametrize(
-    "target,warp_size,warps_per_group",
-    [("xpu", None, None), (SUB_GROUP_32, None, None), ("xpu", 20, 5), ("xpu", 64, None)],
+    "target,configs,warp_size,warps_per_group",
+    [
+        ("xpu", KEEP_16_LANES, None, None),
+        ("xpu", None, None, None),  # no GEMM: 32-lane sub-groups
+        (SUB_GROUP_32, None, None, None),
+        ("xpu", KEEP_16_LANES, 20, 5),
+        ("xpu", KEEP_16_LANES, 64, None),
+    ],
 )
-def test_xpu_warp_info(target, warp_size, warps_per_group):
+def test_xpu_warp_info(target, configs, warp_size, warps_per_group):
     # The warp defaults to the sub-group, as it defaults to the wavefront on
     # HIP; a warp group to four warps.
     threads = 320
-    kernel = tilelang.compile(_warp_info(threads, warp_size, warps_per_group), target=target, out_idx=-1)
+    kernel = tilelang.compile(_warp_info(threads, warp_size, warps_per_group), target=target, out_idx=-1, pass_configs=configs)
     out = kernel().cpu()
-    sub_group = 32 if target is SUB_GROUP_32 else 16
+    sub_group = 16 if configs is KEEP_16_LANES else 32
     warp = warp_size or sub_group
     tid = torch.arange(threads, dtype=torch.int32)
     assert torch.equal(out[0], tid % warp)
@@ -6007,15 +6046,15 @@ def _match(threads):
 
 
 @tilelang.testing.requires_xpu
-@pytest.mark.parametrize("target", ["xpu", SUB_GROUP_32])
-def test_xpu_match_sync(target):
+@pytest.mark.parametrize("target,configs", [("xpu", KEEP_16_LANES), ("xpu", None), (SUB_GROUP_32, None)])
+def test_xpu_match_sync(target, configs):
     # The lanes of the sub-group whose value equals this lane's, bit for bit;
     # match_all gives the mask when all are equal, else 0.
     threads = 64
-    sub_group = 32 if target is SUB_GROUP_32 else 16
+    sub_group = 16 if configs is KEEP_16_LANES else 32
     keys = torch.randint(0, 3, (threads,), generator=torch.Generator().manual_seed(1), dtype=torch.int32)
     keys[sub_group : 2 * sub_group] = 7  # one sub-group all equal
-    kernel = tilelang.compile(_match(threads), target=target, out_idx=-1)
+    kernel = tilelang.compile(_match(threads), target=target, out_idx=-1, pass_configs=configs)
     out = kernel(keys.to("xpu")).cpu().tolist()
     full = 2**sub_group - 1
     for t in range(threads):

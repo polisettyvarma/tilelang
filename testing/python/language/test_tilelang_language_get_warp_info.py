@@ -4,7 +4,6 @@ import tilelang.language as T
 import tilelang.testing
 import torch
 from tilelang.rocm.target import check_hip_availability
-from tilelang.utils.device import IS_CUDA, IS_XPU
 
 _IS_HIP_AVAILABLE = check_hip_availability()
 _DEFAULT_WARPS_PER_GROUP = 4
@@ -15,8 +14,9 @@ def _resolve_warp_size(warp_size: Optional[int]) -> int:
         return int(warp_size)
     if _IS_HIP_AVAILABLE:
         return 64
-    # Intel XPU sub-groups are 16 lanes by default.
-    return 16 if IS_XPU and not IS_CUDA else 32
+    # Intel XPU compiles kernels without GEMMs, as these, with 32-lane
+    # sub-groups (tl.xpu_auto_sub_group_size), so the warp is 32 lanes there too.
+    return 32
 
 
 def _resolve_warps_per_group(warps_per_group: Optional[int]) -> int:

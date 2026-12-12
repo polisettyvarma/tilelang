@@ -377,6 +377,18 @@ class PassConfigKey(str, Enum):
     Default: True.
     """
 
+    TL_XPU_AUTO_SUB_GROUP_SIZE = "tl.xpu_auto_sub_group_size"
+    """Compile Intel XPU kernels without GEMMs with 32-lane sub-groups.
+
+    DPAS and 2D block I/O need 16-lane sub-groups, which the target defaults
+    to. A kernel with no GEMM, whose thread count is a multiple of 32, is
+    compiled with 32 instead when the target keeps that default (a target
+    of ``thread_warp_size=32`` gives 32 for every kernel):
+    CUDA-written warp code (``T.shfl_xor`` over 32 lanes, ``tid % 32`` lane
+    math, ``T.warp_reduce_*``) then runs as written, and memory-bound kernels
+    run as fast or faster. Set False to keep 16. Default: True.
+    """
+
     TL_CPU_PARALLEL = "tl.cpu_parallel"
     """Enable OpenMP parallelization of grid loops for CPU targets.
 

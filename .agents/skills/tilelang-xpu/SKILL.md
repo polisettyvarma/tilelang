@@ -4,7 +4,7 @@ description: >
   Write, port, tune, test, and debug TileLang kernels for Intel XPU GPUs (Xe2
   BMG such as the Arc Pro B60; CRI as a second architecture). Covers the
   SYCL / SPIR-V toolchain and environment, how CUDA-style kernels map onto
-  16-lane sub-groups, when T.gemm uses DPAS and 2D block I/O, data types
+  16- and 32-lane sub-groups, when T.gemm uses DPAS and 2D block I/O, data types
   (fp8, fp4, int4, tf32), synchronization, unsupported features, performance
   tuning and benchmarking, and how to make tests run on XPU without changing
   CUDA or ROCm gating.
@@ -73,7 +73,7 @@ backend architecture questions see
 
 | Concept | CUDA | XPU (BMG) |
 |---|---|---|
-| Warp | 32 threads | Sub-group of **16** work-items (DPAS and block I/O need 16); `thread_warp_size=32` opt-in for kernels without `T.gemm` |
+| Warp | 32 threads | Sub-group of **16** work-items in kernels with `T.gemm` (DPAS and block I/O need 16), **32** in other kernels whose thread count is a multiple of 32 (`tl.xpu_auto_sub_group_size`) |
 | Block / grid | `threadIdx` / `blockIdx` x, y, z | Work-item / work-group; CUDA x, y, z map to SYCL dimensions 2, 1, 0 |
 | Shared memory | per block | Shared local memory (SLM), 128 KB per work-group |
 | Registers | per thread, counted per block | 128 GRF of 64 bytes per hardware thread (one sub-group), 256 in large-GRF mode at half the occupancy |
@@ -88,11 +88,13 @@ backend architecture questions see
 
 Most kernels compile unchanged. Check, in order:
 
-1. **Threads.** A multiple of 16. Warp-level code that assumes 32 lanes
-   (`T.shfl_*` widths, `T.warp_reduce_*`, lane arithmetic, warp masks)
-   either moves to `thread_warp_size=32` (no `T.gemm` then) or to 16-lane
-   logic. A shuffle wider than the sub-group that can read another
-   sub-group's lanes raises a `ValueError` rather than computing garbage.
+1. **Threads.** A multiple of 16. Kernels without `T.gemm` and with a
+   multiple of 32 threads get 32-lane sub-groups, so CUDA warp code (`T.shfl_*`
+   widths, `T.warp_reduce_*`, `tid % 32` lane math, warp masks) runs as
+   written. In a GEMM kernel (16 lanes) such code needs 16-lane logic; a
+   shuffle wider than the sub-group that can read another sub-group's lanes
+   raises a `ValueError`, but hand-written `tid // 32` warp math silently
+   splits each "warp" over two sub-groups.
 2. **GEMM eligibility.** `T.gemm` uses DPAS only when every condition
    holds: DPAS dtypes, a fragment accumulator of the matching type, M / N / K
    multiples of the DPAS tile, at least one DPAS tile per sub-group (more

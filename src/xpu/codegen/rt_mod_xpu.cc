@@ -123,7 +123,18 @@ tl::xpu::XPUArgAlignments ExtractArgAlignments(const IRModule &mod) {
 }
 
 std::string GenerateSYCLSource(const IRModule &mod, const Target &target) {
-  CodeGenTileLangXPU cg(target);
+  // A kernel's own target carries the sub-group size the pipeline chose for
+  // it (tl.xpu_auto_sub_group_size); one module is one kernel launch's code.
+  Target kernel_target = target;
+  for (auto kv : mod->functions) {
+    if (auto f = kv.second.as<PrimFuncNode>()) {
+      if (auto t = f->GetAttr<Target>(tvm::attr::kTarget)) {
+        kernel_target = t.value();
+        break;
+      }
+    }
+  }
+  CodeGenTileLangXPU cg(kernel_target);
   cg.Init(/*output_ssa=*/false);
   cg.SetEmitLineDirectives(tl::tl_config::EmitLineDirectivesEnabled());
   for (auto kv : mod->functions) {

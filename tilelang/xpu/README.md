@@ -156,14 +156,17 @@ takes about a second, most of it in `icpx`.
 
 Most TileLang programs written for CUDA compile unchanged. The differences:
 
-- **Sub-groups are 16 work-items.** A warp in TileLang terms is a 16-lane
-  sub-group on XPU, which DPAS and 2D block I/O require. Warp-level code
-  that assumes 32 lanes (`T.shfl_*` widths, `T.warp_reduce_*`, lane
-  arithmetic) needs adjusting. Choose `threads` as a multiple of 16.
-  Kernels without `T.gemm` can use 32-lane sub-groups with the target
-  `{"kind": "xpu", "arch": "bmg", "thread_warp_size": 32}`: on BMG that makes
-  `T.cumsum` about 2x and row reductions about 8% faster. At 32, `T.gemm`
-  falls back to FMA, so keep GEMM and attention kernels at 16.
+- **Sub-groups are 16 or 32 work-items.** A warp in TileLang terms is a
+  sub-group on XPU. Kernels with a `T.gemm` (or another DPAS or 2D block I/O
+  operation) use 16-lane sub-groups, which those require. Other kernels whose
+  thread count is a multiple of 32 use 32 lanes, so CUDA-written warp code
+  (`T.shfl_*` over 32 lanes, `T.warp_reduce_*`, `tid % 32` lane arithmetic)
+  runs as written; on BMG memory-bound kernels also run up to 8% faster at 32,
+  and `T.cumsum` about 2x. `tl.xpu_auto_sub_group_size=False` keeps such a
+  kernel at 16, and the target `{"kind": "xpu", "arch": "bmg",
+  "thread_warp_size": 32}` gives every kernel 32 (`T.gemm` then falls back to
+  FMA). Warp-level code in a GEMM kernel that assumes 32 lanes needs
+  adjusting. Choose `threads` as a multiple of 16.
 - **GEMMs.** `T.gemm` uses DPAS for fp16, bf16, int8, uint8, int4 and
   `T.tfloat32` inputs. Other dtypes use FMA, including plain `T.float32`.
   int4 (`T.int4`, int32 accumulator) uses BMG's int4 DPAS, 64 K per
@@ -326,15 +329,15 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
 - **Warp builtins.** `T.get_lane_idx`, `T.get_warp_idx`,
   `T.get_warp_group_idx`, `T.shuffle_elect`, `T.match_any_sync` and
   `T.match_all_sync` count in sub-groups: the default warp size is the
-  sub-group size (16, or 32 with `thread_warp_size`), as it is 64 on HIP.
+  sub-group size (16 or 32, see above), as it is 64 on HIP.
   Warp masks have one bit per sub-group lane. `T.named_barrier_arrive` is not
   supported; use `T.sync_threads(barrier_id, thread_count)` on both sides.
   `T.shfl_sync`, `T.shfl_xor`, `T.shfl_down` and `T.shfl_up` take a `width`
   of 32 by default. A shuffle with a width above the sub-group size that can
   read another sub-group's lanes (any `shfl_sync`, `shfl_down` or `shfl_up`
   with a nonzero delta, a `shfl_xor` mask of 16 or more) raises a
-  `ValueError`: compile such kernels with `thread_warp_size=32`, or pass
-  `width=16`.
+  `ValueError` (only possible at 16 lanes, so in GEMM kernels or with
+  `tl.xpu_auto_sub_group_size=False`): pass `width=16`.
 - **Empty launches.** A kernel launched with a grid dimension of 0, for
   example from an empty input, raises a `ValueError`, as on CUDA. Skip the
   call for empty inputs.
