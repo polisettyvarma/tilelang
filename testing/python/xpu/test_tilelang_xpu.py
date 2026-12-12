@@ -2207,10 +2207,64 @@ def test_xpu_fp8_gemm_codegen():
     src = _lower_source(_gemm(256, 256, 256, 128, 128, 64, "float8_e5m2"))
     assert "tl::fp8_a_to_half<false>(" in src and "tl::fp8_b_to_half<false>(" in src
     assert "tl::dpas_m8n16k16(" in src and "block_load_2d_vnni<1," in src
+    # e4m3 with at most 64 accumulator values per lane (32x32 per sub-group)
+    # is converted without the multiply by 2^8, the accumulator scaled by
+    # 2^-16 before the K steps and by 2^16 after; larger accumulators keep
+    # the multiply (IGC spills around the scaling).
+    src = _lower_source(_gemm(256, 256, 256, 128, 128, 64, "float8_e4m3fn", threads=256))
+    assert "tl::fp8_a_to_half<true, false>(" in src and "tl::fp8_b_to_half<true, false>(" in src
+    assert re.search(r"dpas_scale_accumulator\(Cl, 0, 64, 1\.52587890625\d*e-05f\);\s*tl::block_prefetch", src)
+    assert re.search(r"\}\s*tl::dpas_scale_accumulator\(Cl, 0, 64, 6\.5536\d*e\+04f\);\s*\}", src)
     src = _lower_source(_gemm(256, 256, 256, 128, 128, 64, "float8_e4m3fn"))
-    assert "tl::fp8_a_to_half<true>(" in src
+    assert "tl::fp8_a_to_half<true>(" in src and "dpas_scale_accumulator" not in src
     assert "tl::dpas_" not in _lower_source(_gemm(256, 256, 256, 128, 128, 64, "float8_e4m3fn", accum=T.float16))
     assert "tl::dpas_" not in _lower_source(_gemm(256, 256, 256, 128, 128, 64, "float8_e4m3fn", a_regs=True))
+
+
+def _fp8_gemm_accumulated(M, N, K, BK, clear_accum):
+    """C = A @ B^T over K / BK T.gemm calls: into one accumulator, or with
+    clear_accum into a per-block one added to the result."""
+
+    @T.prim_func
+    def main(A: T.Tensor((M, K), "float8_e4m3fn"), B: T.Tensor((N, K), "float8_e4m3fn"), C: T.Tensor((M, N), T.float32)):
+        with T.Kernel(1, 1, threads=128):
+            As = T.alloc_shared((M, BK), "float8_e4m3fn")
+            Bs = T.alloc_shared((N, BK), "float8_e4m3fn")
+            Cl = T.alloc_fragment((M, N), T.float32)
+            Cb = T.alloc_fragment((M, N), T.float32)
+            T.clear(Cl)
+            for k in T.serial(K // BK):
+                T.copy(A[0, k * BK], As)
+                T.copy(B[0, k * BK], Bs)
+                if clear_accum:
+                    T.gemm(As, Bs, Cb, transpose_B=True, clear_accum=True)
+                    for i, j in T.Parallel(M, N):
+                        Cl[i, j] += Cb[i, j]
+                else:
+                    T.gemm(As, Bs, Cl, transpose_B=True)
+            T.copy(Cl, C)
+
+    return main
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("clear_accum", [False, True])
+def test_xpu_e4m3_gemm_exact_across_calls(clear_accum):
+    # The e4m3 conversion leaves out its multiply by 2^8 and the GEMM scales
+    # its accumulator by 2^-16 and 2^16 around the DPAS instead: exact, so
+    # sums that fit fp32 exactly come out exactly, over every finite e4m3
+    # code (subnormals included) and several T.gemm calls. With B in
+    # {-1, 0, 1}, each output sums at most 128 multiples of 2^-9 up to 448:
+    # 24 bits.
+    M, N, K, BK = 64, 64, 128, 32
+    g = torch.Generator().manual_seed(0)
+    codes = torch.randint(0, 254, (M, K), generator=g, dtype=torch.int32)
+    a = torch.where(codes >= 0x7F, codes + 1, codes).to(torch.uint8).view(torch.float8_e4m3fn)
+    b = torch.randint(-1, 2, (N, K), generator=g).float().to(torch.float8_e4m3fn)
+    ref = a.double() @ b.double().T
+    c = torch.empty(M, N, device="xpu")
+    tilelang.compile(_fp8_gemm_accumulated(M, N, K, BK, clear_accum), target="xpu")(a.to("xpu"), b.to("xpu"), c)
+    torch.testing.assert_close(c.cpu().double(), ref, rtol=0, atol=0)
 
 
 E2M1_VALUES = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6])

@@ -121,7 +121,8 @@ Most kernels compile unchanged. Check, in order:
 - fp8 (`float8_e4m3fn`, `float8_e5m2`) and fp4 (`float4_e2m1fn`) with an
   fp32 accumulator run on fp16 DPAS after an exact per-tile conversion
   (BMG has no fp8 DPAS). e5m2 runs near fp16 speed; e4m3 and fp4 are bound
-  by the conversion. A and B share the fp8 type, as on CUDA (mixed A/B
+  by the conversion (e4m3 is cheapest with at most 32x32 accumulator per
+  sub-group). A and B share the fp8 type, as on CUDA (mixed A/B
   dtypes are rejected on every target except tcgen05's f8f6f4).
 - `T.gemm_blockscaled` (mx formats, DeepGEMM-style 128-K scales, nvfp4)
   follows CUDA's scale contract; BMG has no scaled DPAS, so products are

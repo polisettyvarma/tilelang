@@ -133,6 +133,10 @@ class DpasIntrinEmitter:
         # Operands converted to fp16 DPAS operands once loaded.
         self.converted = self.fp8 or self.fp4
         self.fp8_e4m3 = "true" if str(a_dtype) != "float8_e5m2" else "false"
+        # False converts e4m3 operands to 2^-8 times their values, without
+        # the conversion's multiply; the GEMM then scales its accumulator
+        # (tl::fp8_high_bytes_to_half2, tl::dpas_scale_accumulator).
+        self.fp8_times256 = True
         # fp16 values per tile and lane of the converted fp8 operands: two
         # fp16 DPAS operands of 8 (A) and 16 (B) values.
         self.half_size_a = 2 * self.M_DIM
@@ -948,11 +952,14 @@ class DpasIntrinEmitter:
 
         return _dpas(A_buf, B_buf, C_local_buf)
 
+    def _times256_arg(self) -> str:
+        return "" if self.fp8_times256 else ", false"
+
     def fp8_to_half_a(self, A_local: Buffer, a_base: PrimExpr, A_half: Buffer, half_base: PrimExpr):
         """Convert the staged fp8 A tiles (ldmatrix_a at ``a_base``) to fp16
         DPAS operands in ``A_half`` from ``half_base`` on."""
         warp_rows, sa, ha = self.warp_rows, self.stage_size_a, self.half_size_a
-        fn = "tl::fp4_a_to_half" if self.fp4 else f"tl::fp8_a_to_half<{self.fp8_e4m3}>"
+        fn = "tl::fp4_a_to_half" if self.fp4 else f"tl::fp8_a_to_half<{self.fp8_e4m3}{self._times256_arg()}>"
 
         @T.macro
         def _convert(A_local, A_half):
@@ -965,7 +972,7 @@ class DpasIntrinEmitter:
         """Convert staged fp8 B tiles ``slot .. slot + n_tiles`` to fp16 DPAS
         operands in the same tile slots of ``B_half``."""
         sb, hb = self.stage_size_b, self.half_size_b
-        fn = "tl::fp4_b_to_half" if self.fp4 else f"tl::fp8_b_to_half<{self.fp8_e4m3}>"
+        fn = "tl::fp4_b_to_half" if self.fp4 else f"tl::fp8_b_to_half<{self.fp8_e4m3}{self._times256_arg()}>"
 
         @T.macro
         def _convert(B_local, B_half):

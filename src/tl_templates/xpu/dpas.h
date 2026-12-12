@@ -175,7 +175,14 @@ namespace detail {
 // with a carry into the top exponent bit, and multiply by 2^8 (exact; e4m3
 // subnormals become normal fp16). On whole words, IGC emits one instruction
 // per step; on 16-bit vectors it splits each into strided halves and moves.
-template <bool E4M3> TL_DEVICE uint32_t fp8_high_bytes_to_half2(uint32_t w) {
+//
+// Without the multiply (kTimes256 false) the values are exactly 2^-8 times
+// the e4m3 ones, its subnormals fp16 subnormals, which DPAS keeps: the
+// multiply and the moves around it are about half the conversion's
+// instructions, so a GEMM scales its accumulator by 2^16 instead
+// (dpas_scale_accumulator).
+template <bool E4M3, bool kTimes256 = true>
+TL_DEVICE uint32_t fp8_high_bytes_to_half2(uint32_t w) {
   if constexpr (!E4M3) {
     return w & 0xFF00FF00u;
   } else {
@@ -183,9 +190,14 @@ template <bool E4M3> TL_DEVICE uint32_t fp8_high_bytes_to_half2(uint32_t w) {
     // The mask also drops what the shift brings in from bytes 0 and 2.
     const uint32_t em = (w >> 1) & 0x3F803F80u;
     const uint32_t nan = (em + 0x00800080u) & 0x40004000u;
-    const half2v h = __builtin_bit_cast(half2v, (w & 0x80008000u) | em | nan) *
-                     static_cast<_Float16>(256.0f);
-    return __builtin_bit_cast(uint32_t, h);
+    const uint32_t bits = (w & 0x80008000u) | em | nan;
+    if constexpr (!kTimes256) {
+      return bits;
+    } else {
+      const half2v h =
+          __builtin_bit_cast(half2v, bits) * static_cast<_Float16>(256.0f);
+      return __builtin_bit_cast(uint32_t, h);
+    }
   }
 }
 
@@ -199,29 +211,41 @@ template <bool E4M3> TL_DEVICE uint32_t fp8_high_bytes_to_half2(uint32_t w) {
 // write each tile as two fp16 operands, A's from the low and high byte of
 // every a[m], B's from bytes 0, 2 and 1, 3 of every b[q], which are the fp16
 // VNNI words of those K. BMG has no fp8 DPAS.
-template <bool E4M3>
+// kTimes256 false gives e4m3 values 2^-8 times too small (see
+// fp8_high_bytes_to_half2).
+template <bool E4M3, bool kTimes256 = true>
 TL_DEVICE void fp8_a_to_half(half_t *dst, int dst_offset, const short *src,
                              int src_offset) {
   uint32_t w[4], h[8];
   __builtin_memcpy(w, src + src_offset, sizeof(w));
   TILELANG_PRAGMA_UNROLL
   for (int i = 0; i < 4; ++i) {
-    h[i] = detail::fp8_high_bytes_to_half2<E4M3>(w[i] << 8);
-    h[4 + i] = detail::fp8_high_bytes_to_half2<E4M3>(w[i]);
+    h[i] = detail::fp8_high_bytes_to_half2<E4M3, kTimes256>(w[i] << 8);
+    h[4 + i] = detail::fp8_high_bytes_to_half2<E4M3, kTimes256>(w[i]);
   }
   __builtin_memcpy(dst + dst_offset, h, sizeof(h));
 }
-template <bool E4M3>
+template <bool E4M3, bool kTimes256 = true>
 TL_DEVICE void fp8_b_to_half(half_t *dst, int dst_offset, const int *src,
                              int src_offset) {
   uint32_t w[8], h[16];
   __builtin_memcpy(w, src + src_offset, sizeof(w));
   TILELANG_PRAGMA_UNROLL
   for (int i = 0; i < 8; ++i) {
-    h[i] = detail::fp8_high_bytes_to_half2<E4M3>(w[i] << 8);
-    h[8 + i] = detail::fp8_high_bytes_to_half2<E4M3>(w[i]);
+    h[i] = detail::fp8_high_bytes_to_half2<E4M3, kTimes256>(w[i] << 8);
+    h[8 + i] = detail::fp8_high_bytes_to_half2<E4M3, kTimes256>(w[i]);
   }
   __builtin_memcpy(dst + dst_offset, h, sizeof(h));
+}
+
+// Multiply n accumulator values from c + c_offset by s, a power of two: a
+// GEMM on e4m3 operands converted without their 2^8 (kTimes256 false) takes
+// its accumulator to 2^-16 times before its DPAS and back after.
+TL_DEVICE void dpas_scale_accumulator(float *c, int c_offset, int n, float s) {
+  TILELANG_PRAGMA_UNROLL
+  for (int i = 0; i < n; ++i) {
+    c[c_offset + i] *= s;
+  }
 }
 
 namespace detail {

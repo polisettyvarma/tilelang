@@ -45,8 +45,10 @@ range; make sure the grid has enough work-groups to fill the Xe-cores
   make room.
 - Row statistics in attention (`[block_M]` fragments) cost one register per
   row per array in every lane; 8 rows per sub-group is the usual sweet spot.
-- e4m3 GEMMs are bound by the fp8 to fp16 conversion (about a quarter of
-  fp16 speed); e5m2 is not.
+- e4m3 GEMMs are bound by the fp8 to fp16 conversion; e5m2 is not. Keep
+  the accumulator at 32x32 per sub-group or less (e.g. 128x128 tiles on 256
+  threads): those take a cheaper conversion (about 37 TFLOPS against 22 at
+  64x32), and leave fp8 GEMMs unpipelined.
 - For a dynamic-shape GEMM, the runtime block-load check keeps static-shape
   speed when shapes are block-load friendly; odd pitches fall back to
   per-element reads on the edges only.

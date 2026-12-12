@@ -36,6 +36,12 @@ DEFAULT_PREFETCH_DISTANCE = 1
 # docs/compiler_internals/xpu_backend_design.md.
 PIPELINE_L1_BYTES = 64 * 1024
 
+# Largest accumulator, in fp32 values per lane, for which e4m3 GEMMs convert
+# their operands without the multiply by 2^8 and scale the accumulator
+# instead (see GemmDPAS lower). 64 values (32x32 per sub-group) gain 46-52%
+# at 4096 x 4096 x 7168; 128 (64x32) spill and lose two thirds.
+UNSCALED_E4M3_MAX_ACCUMULATOR = 64
+
 # Hardware threads per Xe core with 128 and 256 registers per thread.
 _THREADS_PER_CORE = {"128": 64, "256": 32}
 
@@ -255,6 +261,17 @@ class GemmXPUDpas(GemmBase):
         mode = None if bs is None else bs.mode
         per_step, partial, scaled_operands = mode == "step", mode == "partial", mode == "operands"
         c_size = emitter.warp_rows * emitter.warp_cols * emitter.local_size_out
+        # e4m3 operands converted without the conversion's multiply by 2^8,
+        # about half its instructions, which bound these GEMMs: the products
+        # come out 2^-16 times too small, so the accumulator is taken to
+        # 2^-16 times its value before the DPAS and back after, both exact
+        # and bit-identical to the multiply (4096 x 4096 x 7168, 32x32 per
+        # sub-group: 25.4 -> 37.2 TFLOPS). Only for accumulators of at most
+        # 64 values per lane: with 128 (64x32 per sub-group) IGC keeps a
+        # second copy of the accumulator around the scaling, spilling 8 KB
+        # (22.2 -> 7.3 TFLOPS). Block-scaled GEMMs keep the multiply.
+        unscaled_e4m3 = emitter.fp8 and emitter.fp8_e4m3 == "true" and bs is None and c_size <= UNSCALED_E4M3_MAX_ACCUMULATOR
+        emitter.fp8_times256 = not unscaled_e4m3
         # A register operand is indexed by the K step, so unroll the K loop to
         # keep those indices constant; otherwise IGC may move the fragment to
         # private memory.
@@ -436,6 +453,8 @@ class GemmXPUDpas(GemmBase):
             SB = T.alloc_local((emitter.warp_cols,), "float32")
             if clear_accum:
                 T.clear(C_buf)
+            elif unscaled_e4m3:
+                T.call_extern("handle", "tl::dpas_scale_accumulator", C_buf.data, 0, c_size, T.float32(2.0**-16))
             if partial:
                 for x in T.unroll(c_size):
                     P[x] = T.float32(0)
@@ -451,5 +470,7 @@ class GemmXPUDpas(GemmBase):
                 k_steps_loop(A_local, B_local, A_half, B_half, P, SA, SB, True, False)
             else:
                 k_steps_loop(A_local, B_local, A_half, B_half, P, SA, SB, False, True)
+            if unscaled_e4m3:
+                T.call_extern("handle", "tl::dpas_scale_accumulator", C_buf.data, 0, c_size, T.float32(2.0**16))
 
         return _Simplify(_gemm, inline_let=True)
