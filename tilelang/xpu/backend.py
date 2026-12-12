@@ -44,10 +44,20 @@ def xpu_compile_flags(flags) -> list[str]:
 # `(x + 1e8f) - 1e8f` became `x`, and two variants of one kernel could round
 # a sum differently. -fno-associative-math keeps the source order; it cost
 # nothing measurable on GEMMs or memory-bound kernels.
+# TL_XPU_EXACT_RSQRT makes T.rsqrt 1 / sqrt(x) from those exact operations
+# (common.h): IGC builds rsqrt from sqrt and an approximate reciprocal, and
+# fuses them into its rsqrt instruction only when both land in one basic
+# block, so the same rsqrt rounded differently in two kernels.
 # Changing these sets changes the binary, so bump the stamp below with them.
-_EXACT_DIV_SQRT_ICPX_FLAGS = ("-foffload-fp32-prec-div", "-foffload-fp32-prec-sqrt", "-fno-reciprocal-math", "-fno-associative-math")
+_EXACT_DIV_SQRT_ICPX_FLAGS = (
+    "-foffload-fp32-prec-div",
+    "-foffload-fp32-prec-sqrt",
+    "-fno-reciprocal-math",
+    "-fno-associative-math",
+    "-DTL_XPU_EXACT_RSQRT=1",
+)
 _EXACT_DIV_SQRT_OCLOC_FLAGS = ("-cl-fp32-correctly-rounded-divide-sqrt",)
-_FP32_DIV_SQRT_POLICY = "exact-unless-fast-math-v3"
+_FP32_DIV_SQRT_POLICY = "exact-unless-fast-math-v4"
 
 
 def tilelang_callback_xpu_compile(code, target, pass_config=None, max_threads_per_block=-1):

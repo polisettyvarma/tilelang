@@ -160,7 +160,8 @@ Most kernels compile unchanged. Check, in order:
 - **Math, NaN, RNG:** fp32 `/` and `T.sqrt` are correctly rounded unless
   `tl.enable_fast_math` is set (as on CUDA; icpx `-fno-reciprocal-math` keeps
   `x / C` a division and `-fno-associative-math` keeps the source's order of
-  operations, and the ocloc option
+  operations; `T.rsqrt` is then `1 / sqrt(x)` so every kernel rounds it alike
+  (`TL_XPU_EXACT_RSQRT`, common.h), and the ocloc option
   `-cl-fp32-correctly-rounded-divide-sqrt` is carried by SPIR-V modules for the
   driver's build); half / bf16 math computes in float32 and rounds once;
   `T.max` / `T.min` ignore NaN as `fmax` does (`nan_propagate=True` on

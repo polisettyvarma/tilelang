@@ -865,6 +865,53 @@ def test_xpu_fp32_div_sqrt_exact_unless_fast_math(monkeypatch, fast_math, spirv)
         assert (c.cpu() != exact_c).sum().item() == 0
 
 
+def _rsqrt_rows(M, N, store_sum):
+    # A norm-style row scale (no products to contract into FMAs); storing the raw sum from one thread is the
+    # branch that made IGC build rsqrt from two instructions in one kernel
+    # and fuse it into one in the other.
+    @T.prim_func
+    def main(x: T.Tensor((M, N), T.float32), s: T.Tensor((M,), T.float32), y: T.Tensor((M, N), T.float32)):
+        with T.Kernel(M, threads=N) as bx:
+            tx = T.get_thread_binding()
+            acc = T.alloc_var(T.float32)
+            acc = 0
+            for i in T.serial(N):
+                acc += x[bx, i]
+            if store_sum:  # noqa: SIM102 (Python-level choice of kernel variant)
+                if tx == 0:
+                    s[bx] = acc
+            y[bx, tx] = x[bx, tx] * T.rsqrt(acc / N + T.float32(1e-6))
+
+    return main
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("fast_math", [False, True])
+def test_xpu_rsqrt_same_in_every_kernel_unless_fast_math(fast_math):
+    # Without fast math T.rsqrt is 1 / sqrt(x) from a correctly rounded sqrt
+    # and divide, so a fused kernel and its unfused parts agree bit for bit.
+    # IGC's rsqrt builtin rounded differently with and without the branch.
+    M, N = 4096, 32
+    x = torch.rand(M, N, generator=torch.Generator().manual_seed(0)) + 0.5
+    acc = torch.zeros(M)
+    for i in range(N):  # the kernel's order
+        acc = acc + x[:, i]
+    ms = acc / N + torch.tensor(1e-6, dtype=torch.float32)
+    expected = x * (1 / torch.sqrt(ms.double()).float().double()).float()[:, None]
+    outs = []
+    for store_sum in (False, True):
+        kernel = tilelang.compile(_rsqrt_rows(M, N, store_sum), target="xpu", pass_configs={"tl.enable_fast_math": fast_math})
+        s = torch.empty(M, device="xpu")
+        y = torch.empty(M, N, device="xpu")
+        kernel(x.xpu(), s, y)
+        outs.append(y.cpu())
+    for y in outs:
+        if fast_math:  # the builtin, within a couple of ulp
+            torch.testing.assert_close(y, expected, rtol=4e-7, atol=1e-30)
+        else:
+            assert torch.equal(y, expected)
+
+
 def _bf16_strided_rows(N):
     s0 = T.dynamic("s0", "int64")
 

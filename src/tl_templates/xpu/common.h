@@ -402,7 +402,17 @@ TL_UNARY_MATH(asin, sycl::asin)
 TL_UNARY_MATH(sinh, sycl::sinh)
 TL_UNARY_MATH(asinh, sycl::asinh)
 TL_UNARY_MATH(sqrt, sycl::sqrt)
+#ifdef TL_XPU_EXACT_RSQRT
+// Without fast math (tilelang/xpu/backend.py): a correctly rounded sqrt and
+// divide, so every kernel rounds rsqrt(x) the same way. IGC's rsqrt builtin
+// gave different bits depending on the code around it.
+template <typename C> TL_DEVICE C exact_rsqrt(C x) {
+  return C(1) / sycl::sqrt(x);
+}
+TL_UNARY_MATH(rsqrt, exact_rsqrt)
+#else
 TL_UNARY_MATH(rsqrt, sycl::rsqrt)
+#endif
 TL_UNARY_MATH(floor, sycl::floor)
 TL_UNARY_MATH(ceil, sycl::ceil)
 // TIR rounds ties to even.

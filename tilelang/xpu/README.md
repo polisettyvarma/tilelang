@@ -307,7 +307,11 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
   correctly rounded, as on CUDA, including a division by a constant (not
   turned into a multiply by its reciprocal). Floating-point arithmetic is
   not reassociated either, so a kernel rounds as its source is written, as
-  nvcc compiles it. With `tl.enable_fast_math` they use the
+  nvcc compiles it. `T.rsqrt` is `1 / sqrt(x)` from those two correctly
+  rounded operations (within 1.5 ulp), so every kernel computes it the same
+  way: IGC's own rsqrt rounded differently depending on the surrounding
+  code. That costs nothing in memory-bound kernels but makes a chain of
+  dependent rsqrts about 8x slower. With `tl.enable_fast_math` they use the
   hardware's approximations, as `--use_fast_math` does on CUDA: within about
   an ulp, and up to about 15% faster where a kernel divides every element
   (act_quant style; flash attention changes by under 2%).
