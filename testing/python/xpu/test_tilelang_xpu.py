@@ -5761,6 +5761,50 @@ def test_xpu_named_barrier_limit():
         tilelang.compile(_distinct_partial_syncs(32), target=xpu)
 
 
+def _row_group_syncs(group, threads=256):
+    """Each group of ``group`` threads exchanges values through shared memory
+    behind its own barrier, whose id is computed from the thread index."""
+
+    @T.prim_func
+    def main(A: T.Tensor((threads,), T.int32), B: T.Tensor((threads,), T.int32)):
+        with T.Kernel(1, threads=threads):
+            S = T.alloc_shared((threads,), T.int32)
+            tid = T.get_thread_binding()
+            base = tid // group * group
+            S[tid] = A[tid]
+            T.sync_threads(tid // group + 1, group)
+            B[tid] = S[base + group - 1 - (tid - base)]
+
+    return main
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_sync_threads_runtime_barrier_id():
+    # One named barrier per id the expression can take (1..4), picked at run
+    # time by a switch; TileKernels' norm_backward syncs each row's threads
+    # this way.
+    kernel = tilelang.compile(_row_group_syncs(64), target="xpu")
+    source = kernel.get_kernel_source()
+    assert source.count("tl::make_named_barrier<64>") == 4
+    assert "switch (" in source
+    a = torch.randint(0, 1 << 20, (256,), dtype=torch.int32, device="xpu")
+    b = torch.empty_like(a)
+    kernel(a, b)
+    assert torch.equal(b.cpu(), a.cpu().view(4, 64).flip(1).reshape(-1))
+
+
+def test_xpu_sync_threads_unbounded_barrier_id():
+    @T.prim_func
+    def main(A: T.Tensor((64,), T.int32)):
+        with T.Kernel(1, threads=64):
+            tx = T.get_thread_binding()
+            T.sync_threads(A[0], 64)
+            A[tx] = tx
+
+    with pytest.raises(ValueError, match="barrier id with at most 31 values the compiler can bound"):
+        _lower_source(main)
+
+
 def _kernel_asserts(limit):
     @T.prim_func
     def main(A: T.Tensor((128,), T.float32), B: T.Tensor((128,), T.float32)):

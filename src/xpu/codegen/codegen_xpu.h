@@ -112,6 +112,9 @@ private:
   // <all_threads>" for tl::AllReduce calls and "sync:<id>" for ThreadSync's
   // partial syncs (CollectNamedBarriers in codegen_xpu.cc).
   std::map<std::string, std::string> named_barrier_vars_;
+  // T.sync_threads calls whose barrier id is computed at run time, with the
+  // id's bounds.
+  std::map<const CallNode *, std::pair<int64_t, int64_t>> dynamic_sync_ids_;
   // Whether the kernel's work-group barriers must fence global memory too
   // (GlobalOrderingAnalyzer in codegen_xpu.cc).
   bool barrier_fences_global_{true};

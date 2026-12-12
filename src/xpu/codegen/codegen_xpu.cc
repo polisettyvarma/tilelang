@@ -641,39 +641,98 @@ std::string AllReduceBarrierKey(const std::string &name, int sub_group_size,
  *
  * Besides the AllReduce ones, each id of ThreadSync's partial
  * tvm_storage_sync(scope, id, threads) is one barrier: ThreadSync gives
- * disjoint thread groups different ids.
+ * disjoint thread groups different ids. An id computed at run time, such as
+ * T.sync_threads(tid // group + 1, group), takes one barrier per value its
+ * bounds allow; \p dynamic_ids records those bounds per call.
  */
-std::map<std::string, int> CollectNamedBarriers(const Stmt &body,
-                                                int sub_group_size) {
+class NamedBarrierCollector : public StmtExprVisitor {
+public:
+  NamedBarrierCollector(
+      int sub_group_size,
+      std::map<const CallNode *, std::pair<int64_t, int64_t>> *dynamic_ids)
+      : sub_group_size_(sub_group_size), dynamic_ids_(dynamic_ids) {}
+
   std::map<std::string, int> barriers;
-  PostOrderVisit(body, [&](const ffi::ObjectRef &node) {
-    const auto *call = node.as<CallNode>();
-    if (call == nullptr) {
-      return;
+
+private:
+  void VisitStmt_(const AttrStmtNode *op) final {
+    if (op->attr_key == tirx::attr::thread_extent) {
+      IterVar iv = Downcast<IterVar>(op->node);
+      analyzer_.Bind(iv->var, Range::FromMinExtent(0, op->value));
     }
+    StmtExprVisitor::VisitStmt_(op);
+  }
+  void VisitStmt_(const ForNode *op) final {
+    analyzer_.Bind(op->loop_var, Range::FromMinExtent(op->min, op->extent));
+    StmtExprVisitor::VisitStmt_(op);
+  }
+  void VisitStmt_(const BindNode *op) final {
+    analyzer_.Bind(op->var, op->value);
+    StmtExprVisitor::VisitStmt_(op);
+  }
+  void VisitExpr_(const CallNode *call) final {
     if (call->op.same_as(builtin::tvm_storage_sync()) &&
         call->args.size() == 3) {
-      const auto *id = call->args[1].as<IntImmNode>();
-      const auto *threads = call->args[2].as<IntImmNode>();
-      TVM_FFI_CHECK(id != nullptr && threads != nullptr, ValueError)
-          << "T.sync_threads(barrier_id, thread_count) on XPU needs a "
-             "compile-time barrier id and thread count: Xe2 named barriers "
-             "are made at kernel entry";
-      barriers["sync:" + std::to_string(id->value)] =
-          static_cast<int>(threads->value);
+      AddSync(call);
     } else if (call->op.same_as(builtin::call_extern()) &&
                !call->args.empty()) {
       if (const auto *name = call->args[0].as<StringImmNode>()) {
         int threads = 0;
         std::string key =
-            AllReduceBarrierKey(name->value, sub_group_size, &threads);
+            AllReduceBarrierKey(name->value, sub_group_size_, &threads);
         if (!key.empty()) {
           barriers[key] = threads;
         }
       }
     }
-  });
-  return barriers;
+    StmtExprVisitor::VisitExpr_(call);
+  }
+
+  void AddSync(const CallNode *call) {
+    const auto *threads = call->args[2].as<IntImmNode>();
+    TVM_FFI_CHECK(threads != nullptr, ValueError)
+        << "T.sync_threads(barrier_id, thread_count) on XPU needs a "
+           "compile-time thread count: Xe2 named barriers are made at kernel "
+           "entry";
+    int64_t lo, hi;
+    if (const auto *id = call->args[1].as<IntImmNode>()) {
+      lo = hi = id->value;
+    } else {
+      arith::ConstIntBound bound = analyzer_.const_int_bound(call->args[1]);
+      lo = bound->min_value;
+      hi = bound->max_value;
+      TVM_FFI_CHECK(lo != arith::ConstIntBound::kNegInf &&
+                        hi != arith::ConstIntBound::kPosInf && hi - lo < 31,
+                    ValueError)
+          << "T.sync_threads(barrier_id, thread_count) on XPU needs a "
+             "barrier id with at most 31 values the compiler can bound, as "
+             "Xe2 makes one named barrier per id at kernel entry; "
+          << call->args[1] << " has none";
+      (*dynamic_ids_)[call] = {lo, hi};
+    }
+    for (int64_t id = lo; id <= hi; ++id) {
+      std::string key = "sync:" + std::to_string(id);
+      auto it = barriers.find(key);
+      TVM_FFI_CHECK(it == barriers.end() || it->second == threads->value,
+                    ValueError)
+          << "T.sync_threads barrier id " << id
+          << " is used with different thread counts (" << it->second << " and "
+          << threads->value << ")";
+      barriers[key] = static_cast<int>(threads->value);
+    }
+  }
+
+  int sub_group_size_;
+  std::map<const CallNode *, std::pair<int64_t, int64_t>> *dynamic_ids_;
+  arith::Analyzer analyzer_;
+};
+
+std::map<std::string, int> CollectNamedBarriers(
+    const Stmt &body, int sub_group_size,
+    std::map<const CallNode *, std::pair<int64_t, int64_t>> *dynamic_ids) {
+  NamedBarrierCollector collector(sub_group_size, dynamic_ids);
+  collector(body);
+  return collector.barriers;
 }
 
 /*!
@@ -774,8 +833,9 @@ void CodeGenTileLangXPU::AddFunction(const GlobalVar &gvar, const PrimFunc &f) {
     }
   }
 
+  dynamic_sync_ids_.clear();
   std::map<std::string, int> named_barriers =
-      CollectNamedBarriers(f->body, sub_group_size_);
+      CollectNamedBarriers(f->body, sub_group_size_, &dynamic_sync_ids_);
   TVM_FFI_CHECK(named_barriers.size() <= 31, ValueError)
       << "XPU kernel " << global_symbol.value() << " needs "
       << named_barriers.size()
@@ -988,13 +1048,30 @@ void CodeGenTileLangXPU::PrintStorageSync(const CallNode *op) {
   } else if ((sync == "shared" || sync == "shared.dyn") &&
              op->args.size() == 3) {
     // ThreadSync's barrier over a guarded thread sub-range: (id, threads).
-    const auto *id = op->args[1].as<IntImmNode>();
-    auto it = named_barrier_vars_.find("sync:" + std::to_string(id->value));
-    TVM_FFI_ICHECK(it != named_barrier_vars_.end());
-    PrintIndent();
-    stream << "tl::named_barrier_wait"
-           << (barrier_fences_global_ ? "<true>" : "") << "(" << it->second
-           << ");\n";
+    std::string wait = std::string("tl::named_barrier_wait") +
+                       (barrier_fences_global_ ? "<true>" : "") + "(";
+    if (const auto *id = op->args[1].as<IntImmNode>()) {
+      auto it = named_barrier_vars_.find("sync:" + std::to_string(id->value));
+      TVM_FFI_ICHECK(it != named_barrier_vars_.end());
+      PrintIndent();
+      stream << wait << it->second << ");\n";
+    } else {
+      // An id computed at run time: one case per value it can take. IGC
+      // crashes on a barrier picked from an array by a run-time index.
+      auto it = dynamic_sync_ids_.find(op);
+      TVM_FFI_ICHECK(it != dynamic_sync_ids_.end());
+      std::string id_expr = PrintExpr(op->args[1]);
+      PrintIndent();
+      stream << "switch (" << id_expr << ") {\n";
+      for (int64_t v = it->second.first; v <= it->second.second; ++v) {
+        PrintIndent();
+        stream << "case " << v << ": " << wait
+               << named_barrier_vars_.at("sync:" + std::to_string(v))
+               << "); break;\n";
+      }
+      PrintIndent();
+      stream << "}\n";
+    }
   } else if (sync == "shared" || sync == "shared.dyn") {
     PrintIndent();
     if (barrier_fences_global_) {

@@ -168,7 +168,9 @@ Most kernels compile unchanged. Check, in order:
 
 - `T.sync_threads()` is a work-group barrier. A partial barrier
   (`T.sync_threads(barrier_id, thread_count)`) becomes an Xe2 named
-  barrier, reserved at kernel entry; `T.named_barrier_arrive` is not
+  barrier, reserved at kernel entry. The thread count must be a constant;
+  an id computed at run time (`tid // group + 1`) takes one barrier per
+  value its bounds allow (31 at most). `T.named_barrier_arrive` is not
   supported.
 - `T.sync_grid()` needs every work-group resident (`use_root_sync`
   launch). Too large a grid raises an error naming the device's limit

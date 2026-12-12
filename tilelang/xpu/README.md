@@ -335,6 +335,10 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
   sub-group size (16 or 32, see above), as it is 64 on HIP.
   Warp masks have one bit per sub-group lane. `T.named_barrier_arrive` is not
   supported; use `T.sync_threads(barrier_id, thread_count)` on both sides.
+  Its thread count must be a constant. The id may be computed at run time,
+  such as `tid // group + 1` for one barrier per thread group: the kernel
+  reserves a named barrier for each value the id can take (a work-group has
+  31) and picks one at the barrier.
   `T.shfl_sync`, `T.shfl_xor`, `T.shfl_down` and `T.shfl_up` take a `width`
   of 32 by default. A shuffle with a width above the sub-group size that can
   read another sub-group's lanes (any `shfl_sync`, `shfl_down` or `shfl_up`
