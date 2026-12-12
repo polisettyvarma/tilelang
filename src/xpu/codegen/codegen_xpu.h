@@ -28,6 +28,7 @@ public:
 
   // Kernels never call each other, so no forward declarations are emitted.
   void AddFunction(const GlobalVar &gvar, const PrimFunc &f) final;
+  void CheckSharedMemoryFits(const PrimFunc &f) const;
   void PrintFuncPrefix(std::ostream &os) final;
   void PrintStorageSync(const CallNode *op) final;
   void PrintStorageScope(const std::string &scope,

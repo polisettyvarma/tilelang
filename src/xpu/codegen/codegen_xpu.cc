@@ -874,9 +874,41 @@ void CodeGenTileLangXPU::AddFunction(const GlobalVar &gvar, const PrimFunc &f) {
   });
   PreFunctionBody(f);
   PrintStmt(f->body);
+  CheckSharedMemoryFits(f);
   EndScope(func_scope);
   PrintIndent();
   stream << "}\n\n";
+}
+
+// Over the limit, the driver only reports a module build failure at load
+// time; say what is wrong instead. The total is the kernel's after shared
+// buffers are merged and reused; the list, recorded before merging
+// (tilelang/xpu/pipeline.py, tl.xpu_shared_buffers), names the buffers the
+// program allocated, with their pipeline stages.
+void CodeGenTileLangXPU::CheckSharedMemoryFits(const PrimFunc &f) const {
+  auto limit = target_->GetAttr<Integer>("max_shared_memory_per_block");
+  if (!limit || slm_bytes_ <= limit.value()->value) {
+    return;
+  }
+  std::ostringstream os;
+  os << "Kernel " << kernel_name_ << " needs " << slm_bytes_
+     << " bytes of shared local memory, " << slm_bytes_ - limit.value()->value
+     << " more than the " << limit.value()->value << " a work-group has on "
+     << target_->GetAttr<ffi::String>("arch").value_or("this XPU") << ".";
+  if (auto buffers =
+          f->GetAttr<ffi::Array<ffi::String>>("tl.xpu_shared_buffers")) {
+    os << " Shared buffers, largest first (before reuse):";
+    for (const ffi::String &line : buffers.value()) {
+      os << "\n  " << line;
+    }
+    os << "\n";
+  } else {
+    os << " ";
+  }
+  os << "Use smaller tiles, fewer pipeline stages (T.Pipelined keeps a copy "
+        "of each buffer it pipelines per stage), or keep data in registers "
+        "(T.alloc_fragment).";
+  TVM_FFI_THROW(ValueError) << os.str();
 }
 
 void CodeGenTileLangXPU::BindThreadIndex(const IterVar &iv) {
@@ -2298,18 +2330,9 @@ void CodeGenTileLangXPU::VisitStmt_(const AllocBufferNode *op) {
                         ? (opt_size.value() + 1) / 2
                         : opt_size.value() * dtype.bytes();
     int64_t words = (bytes + 15) / 16;
-    // Over the limit, the driver only reports a module build failure at
-    // load time; say what is wrong here instead.
+    // Checked against the limit once the whole kernel is printed
+    // (CheckSharedMemoryFits).
     slm_bytes_ += words * 16;
-    if (auto limit = target_->GetAttr<Integer>("max_shared_memory_per_block")) {
-      TVM_FFI_CHECK(slm_bytes_ <= limit.value()->value, ValueError)
-          << "Kernel " << kernel_name_ << " needs " << slm_bytes_
-          << " bytes of shared local memory, but the XPU target ("
-          << target_->GetAttr<ffi::String>("arch").value_or("unknown arch")
-          << ") provides " << limit.value()->value
-          << " per work-group. Use smaller T.alloc_shared buffers (for "
-             "example a smaller tile) or fewer pipeline stages.";
-    }
     PrintType(dtype, stream);
     stream << "* " << vid << " = (";
     PrintType(dtype, stream);

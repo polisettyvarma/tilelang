@@ -245,7 +245,10 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
   `T.Pipelined` loop whose copies were all removed runs unpipelined: XPU has
   no asynchronous copies, and the GEMM prefetches its next tiles instead.
 - **Shared memory** is the work-group's shared local memory (SLM), 128 KB on
-  BMG. `T.alloc_shared` buffers of symbolic size are sized at launch.
+  BMG. `T.alloc_shared` buffers of symbolic size are sized at launch. A
+  kernel that needs more fails to compile with a `ValueError` giving the
+  total, the overshoot and its shared buffers largest first, with pipeline
+  stages in their shapes.
 - **Device queries.** The `tilelang.cuda.driver` helpers call the CUDA
   runtime and do not work on XPU. Use
   `tilelang.utils.device.get_max_dynamic_shared_memory()` for the

@@ -565,8 +565,40 @@ def test_xpu_shared_memory_limit():
             T.copy(A, S)
             T.copy(S, B)
 
-    with pytest.raises(Exception, match=r"needs 262144 bytes of shared local memory, but the XPU target \(bmg\) provides 131072"):
+    with pytest.raises(ValueError) as err:
         _lower_source(main)
+    msg = str(err.value)
+    assert "needs 262144 bytes of shared local memory, 131072 more than the 131072 a work-group has on bmg." in msg
+    assert "\n  S: float32[256, 256], 262144 bytes\n" in msg
+    assert "Check failed" not in msg
+
+
+def test_xpu_shared_memory_limit_lists_pipelined_buffers():
+    # Each pipelined buffer keeps one copy per stage; the message lists the
+    # buffers largest first with their staged shapes.
+    @T.prim_func
+    def main(A: T.Tensor((1024, 1024), T.float16), B: T.Tensor((1024, 1024), T.float16), C: T.Tensor((1024, 1024), T.float32)):
+        with T.Kernel(4, 4, threads=256) as (bx, by):
+            A_s = T.alloc_shared((256, 64), T.float16)
+            B_s = T.alloc_shared((64, 256), T.float16)
+            Q_s = T.alloc_shared((128, 128), T.float32)
+            C_l = T.alloc_fragment((256, 256), T.float32)
+            T.clear(C_l)
+            for k in T.Pipelined(16, num_stages=3):
+                T.copy(A[by * 256, k * 64], A_s)
+                T.copy(B[k * 64, bx * 256], B_s)
+                T.gemm(A_s, B_s, C_l)
+            T.copy(C_l[0:128, 0:128], Q_s)
+            T.copy(Q_s, C[by * 256, bx * 256])
+
+    with pytest.raises(ValueError) as err:
+        _lower_source(main, pass_configs=SHARED_OPERANDS)
+    msg = str(err.value)
+    assert "needs 196608 bytes of shared local memory, 65536 more than the 131072" in msg
+    lines = [line.strip() for line in msg.splitlines() if line.startswith("  ")]
+    assert [line.split(":")[0] for line in lines] == ["A_s", "B_s", "Q_s"]
+    assert lines[0].startswith("A_s: float16[3, ") and lines[0].endswith("98304 bytes")
+    assert "fewer pipeline stages" in msg
 
 
 def _swizzled_copy(M, N, BM, BN, panel, order):

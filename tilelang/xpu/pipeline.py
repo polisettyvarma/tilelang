@@ -103,6 +103,64 @@ def _choose_sub_group_size(mod: IRModule, target: Target) -> IRModule:
     return mod
 
 
+def _shared_buffers(func: tirx.PrimFunc):
+    """(name, dtype, shape) of the constant-shaped shared buffers func allocates."""
+    found = []
+
+    def visit(node):
+        if isinstance(node, tirx.AllocBuffer):
+            buf = node.buffer
+            if buf.scope() in ("shared", "shared.dyn") and all(isinstance(d, tirx.IntImm) for d in buf.shape):
+                found.append((buf.name, buf.dtype, [d.value for d in buf.shape]))
+
+    tirx.stmt_functor.post_order_visit(func.body, visit)
+    return found
+
+
+def _note_shared_shapes(mod: IRModule) -> IRModule:
+    """Keep each shared buffer's shape, with its pipeline stages, before FlattenBuffer."""
+    updates = {}
+    for gv, func in mod.functions.items():
+        if isinstance(func, tirx.PrimFunc):
+            shapes = {name: ", ".join(map(str, shape)) for name, _, shape in _shared_buffers(func)}
+            if shapes:
+                updates[gv] = func.with_attr("tl.xpu_shared_shapes", shapes)
+    for gv, func in updates.items():
+        mod[gv] = func
+    return mod
+
+
+def _record_shared_buffers(mod: IRModule) -> IRModule:
+    """Name each kernel's shared buffers, largest first, for the codegen's error
+    when they outgrow SLM (attribute tl.xpu_shared_buffers).
+
+    Recorded before MergeSharedMemoryAllocations, which folds them into one
+    pool, so the error can say which T.alloc_shared (with its pipeline stages)
+    to shrink.
+    """
+    shapes = {}
+    for func in mod.functions.values():
+        if isinstance(func, tirx.PrimFunc) and func.attrs is not None and "tl.xpu_shared_shapes" in func.attrs:
+            shapes.update({str(k): str(v) for k, v in func.attrs["tl.xpu_shared_shapes"].items()})
+    updates = {}
+    for gv, func in mod.functions.items():
+        if not isinstance(func, tirx.PrimFunc):
+            continue
+        found = []
+        for name, dtype, shape in _shared_buffers(func):
+            count = 1
+            for d in shape:
+                count *= d
+            nbytes = (count * dtype.bits * dtype.lanes + 7) // 8
+            found.append((nbytes, f"{name}: {dtype}[{shapes.get(name, ', '.join(map(str, shape)))}], {nbytes} bytes"))
+        if found:
+            found.sort(key=lambda item: -item[0])
+            updates[gv] = func.with_attr("tl.xpu_shared_buffers", [line for _, line in found])
+    for gv, func in updates.items():
+        mod[gv] = func
+    return mod
+
+
 def XPUPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tirx.transform.BindTarget(target)(mod)
     mod = tilelang.xpu.transform.LegalizeCUDAScopes()(mod)
@@ -181,6 +239,7 @@ def XPUPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.transform.LowerOpaqueBlock()(mod)
     mod = tilelang.transform.Simplify()(mod)
     mod = tirx.transform.NarrowDataType(32)(mod)
+    mod = _note_shared_shapes(mod)
     mod = tilelang.transform.FlattenBuffer()(mod)
     mod = tilelang.transform.ConfigIndexBitwidth()(mod)
     mod = tirx.transform.Simplify()(mod)
@@ -206,6 +265,7 @@ def XPUPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
 
     enable_aggressive_merge = should_enable_aggressive_merge(pass_ctx=pass_ctx, target=target)
     disable_reuse = should_disable_shared_memory_reuse(pass_ctx=pass_ctx)
+    mod = _record_shared_buffers(mod)
     mod = tilelang.transform.MergeSharedMemoryAllocations(enable_aggressive_merge=enable_aggressive_merge, disable_reuse=disable_reuse)(mod)
 
     mod = tilelang.transform.ThreadSync("shared")(mod)
