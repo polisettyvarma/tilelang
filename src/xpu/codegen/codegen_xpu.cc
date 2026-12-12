@@ -1303,8 +1303,24 @@ void CodeGenTileLangXPU::VisitStmt_(const BufferStoreNode *op) {
   }
   const auto *load = op->value.as<BufferLoadNode>();
   const DataType t = op->value.dtype();
+  // Both sides must be whole-vector accesses, by CodeGenC's test: a load it
+  // cannot prove contiguous and lane-aligned (a runtime row stride, say) is
+  // printed element by element as a bfloat16xN, which a 16-bit integer
+  // vector reference cannot take.
+  auto contiguous = [&](const ffi::Array<PrimExpr> &indices) {
+    if (indices.size() != 1) {
+      return false;
+    }
+    const auto *ramp = indices[0].as<RampNode>();
+    if (ramp == nullptr || !is_one(ramp->stride)) {
+      return false;
+    }
+    arith::ModularSet m = arith::Analyzer().modular_set(ramp->base);
+    return m->coeff % t.lanes() == 0 && m->base % t.lanes() == 0;
+  };
   if (load == nullptr || !t.is_bfloat16() || t.lanes() == 1 ||
-      load->buffer->dtype != op->buffer->dtype) {
+      load->buffer->dtype != op->buffer->dtype || !contiguous(load->indices) ||
+      !contiguous(op->indices)) {
     CodeGenC::VisitStmt_(op);
     return;
   }

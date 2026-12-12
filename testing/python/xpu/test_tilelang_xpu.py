@@ -725,6 +725,36 @@ def test_xpu_fp32_div_sqrt_exact_unless_fast_math(monkeypatch, fast_math, spirv)
         assert (c.cpu() != exact_c).sum().item() == 0
 
 
+def _bf16_strided_rows(N):
+    s0 = T.dynamic("s0", "int64")
+
+    @T.prim_func
+    def main(X: T.StridedTensor((N, 8), (s0, 1), T.bfloat16), Y: T.Tensor((N, 8), T.bfloat16)):
+        with T.Kernel(1, threads=N):
+            T.assume(s0 % 8 == 0)
+            tx = T.get_thread_binding()
+            x_local = T.alloc_local((8,), T.bfloat16)
+            for v in T.vectorized(8):
+                x_local[v] = X[tx, v]
+            for v in T.vectorized(8):
+                Y[tx, v] = x_local[v]
+
+    return main
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_bf16_vector_copy_from_unaligned_rows():
+    # A bf16 vector copied between buffers is printed as a ushortN copy, but a
+    # load whose alignment codegen cannot prove (the runtime row stride here,
+    # as in TileKernels' rope) is printed element by element as a bfloat16xN,
+    # and the ushortN store did not compile.
+    kernel = tilelang.compile(_bf16_strided_rows(128), target="xpu")
+    x = torch.randn(128, 16, device="xpu", dtype=torch.bfloat16)[:, :8]
+    y = torch.empty(128, 8, device="xpu", dtype=torch.bfloat16)
+    kernel(x, y)
+    assert torch.equal(y, x)
+
+
 @tilelang.testing.requires_xpu
 def test_xpu_softmax():
     kernel = tilelang.compile(_softmax(256, 1024), target="xpu", out_idx=[1])
