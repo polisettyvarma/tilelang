@@ -44,13 +44,9 @@ Map<String, runtime::FunctionInfo> ExtractFuncInfo(const IRModule &mod) {
       arg_types.push_back(dtype);
     }
     Array<String> launch_param_tags;
-    if (auto opt = f->GetAttr<Array<String>>(tirx::attr::kKernelLaunchParams)) {
-      for (const auto &tag : opt.value()) {
-        launch_param_tags.push_back(tag);
-      }
-    }
     // T.sync_grid needs every work-group resident: a root-sync launch, the
-    // SYCL counterpart of CUDA's cooperative launch.
+    // SYCL counterpart of CUDA's cooperative launch. The tag goes before the
+    // kernel's launch params, whose dynamic shared memory tag must be last.
     bool grid_sync = false;
     tirx::PostOrderVisit(f->body, [&](const ObjectRef &node) {
       if (const auto *call = node.as<tirx::CallNode>()) {
@@ -59,6 +55,11 @@ Map<String, runtime::FunctionInfo> ExtractFuncInfo(const IRModule &mod) {
     });
     if (grid_sync) {
       launch_param_tags.push_back(runtime::launch_param::kUseCooperativeLaunch);
+    }
+    if (auto opt = f->GetAttr<Array<String>>(tirx::attr::kKernelLaunchParams)) {
+      for (const auto &tag : opt.value()) {
+        launch_param_tags.push_back(tag);
+      }
     }
     auto global_symbol = f->GetAttr<String>(tvm::attr::kGlobalSymbol);
     TVM_FFI_ICHECK(global_symbol.has_value());

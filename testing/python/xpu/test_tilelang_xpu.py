@@ -2819,6 +2819,32 @@ def test_xpu_sync_grid():
 
 
 @tilelang.testing.requires_xpu
+def test_xpu_sync_grid_with_shared_memory():
+    """A grid-synced kernel that also uses shared memory launches: the
+    root-sync tag goes before the dynamic shared memory tag, which the
+    runtime requires to be last."""
+    groups, threads = 16, 128
+
+    @T.prim_func
+    def main(X: T.Tensor((2, groups * threads), T.int32)):
+        with T.Kernel(groups, threads=threads) as bx:
+            S = T.alloc_shared((threads,), T.int32)
+            tx = T.get_thread_binding()
+            S[tx] = bx * threads + tx
+            T.sync_threads()
+            X[0, bx * threads + tx] = S[threads - 1 - tx]
+            T.sync_grid()
+            X[1, bx * threads + tx] = X[0, ((bx + 1) % groups) * threads + tx]
+
+    kernel = tilelang.compile(main, target="xpu")
+    x = torch.zeros(2, groups * threads, dtype=torch.int32, device="xpu")
+    kernel(x)
+    ref = torch.arange(groups * threads, dtype=torch.int32).view(groups, threads).flip(1)
+    assert torch.equal(x[0].cpu(), ref.reshape(-1))
+    assert torch.equal(x[1].cpu(), ref.roll(-1, 0).reshape(-1))
+
+
+@tilelang.testing.requires_xpu
 def test_xpu_sync_grid_rejects_graph_capture():
     """Level Zero graphs cannot hold a root-sync launch, so capturing one is
     rejected at the launch; the kernel still runs outside the graph."""
