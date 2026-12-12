@@ -358,6 +358,11 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
 - **Programmatic dependent launch.** `T.pdl_trigger` and `T.pdl_sync` emit
   nothing: kernels on an XPU queue run one after another, so the wait always
   holds.
+- **Hand-written `cp.async`.** `T.ptx_cp_async` copies in place (BMG has no
+  asynchronous global-to-SLM copy), zero-filling the destination when its
+  predicate is false; `T.ptx_commit_group` and `T.ptx_wait_group` emit
+  nothing. As on CUDA, threads that read another thread's copies still need a
+  barrier.
 - **Grid synchronization.** `T.sync_grid()` is a barrier over the SYCL root
   group, the whole grid, with device-scope memory ordering. The kernel is
   launched with `use_root_sync`, the counterpart of CUDA's cooperative

@@ -1589,4 +1589,19 @@ TL_DEVICE void int4_store_vec(void *p, I base, const V &v) {
       int4_pack<N>(v);
 }
 
+// T.ptx_cp_async: XPU has no asynchronous global-to-SLM copy, so the copy is
+// done in place (as ROCm's cp_async_gs); commit and wait print nothing. N is
+// the transfer size in bytes, a size cp.async takes (4, 8 or 16) or smaller.
+template <int N> TL_DEVICE void cp_async_gs(void *dst, const void *src) {
+  using C = typename detail::int4_carrier<N>::type;
+  *static_cast<C *>(dst) = *static_cast<const C *>(src);
+}
+// With a false predicate the destination is zero-filled, as cp.async's
+// src-size 0 form does.
+template <int N>
+TL_DEVICE void cp_async_gs_conditional(void *dst, const void *src, bool cond) {
+  using C = typename detail::int4_carrier<N>::type;
+  *static_cast<C *>(dst) = cond ? *static_cast<const C *>(src) : C{};
+}
+
 } // namespace tl

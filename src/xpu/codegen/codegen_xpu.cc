@@ -18,6 +18,7 @@
 #include <iomanip>
 #include <limits>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -1171,6 +1172,38 @@ std::string NibbleValue(const std::string &bits, DataType t) {
          bits + ")";
 }
 
+// Bytes one cp.async call moves. builtin::ptx_cp_async carries the byte
+// count; tl::ptx_cp_async carries an element count of the pointers' type.
+int64_t CpAsyncBytes(const CallNode *op, bool element_count) {
+  TVM_FFI_ICHECK(op->args.size() == 3 || op->args.size() == 4)
+      << "ptx_cp_async expects (dst, src, size[, predicate])";
+  const auto *size = op->args[2].as<IntImmNode>();
+  TVM_FFI_ICHECK(size != nullptr && size->value > 0)
+      << "ptx_cp_async needs a constant transfer size, got " << op->args[2];
+  if (!element_count) {
+    return size->value;
+  }
+  std::optional<DataType> elem;
+  if (const auto *ptr = op->args[0].as<CallNode>()) {
+    if ((ptr->op.same_as(builtin::address_of()) ||
+         ptr->op.same_as(tl::access_ptr())) &&
+        !ptr->args.empty()) {
+      if (const auto *load = ptr->args[0].as<BufferLoadNode>()) {
+        elem = load->buffer->dtype;
+      }
+    } else if (ptr->op.same_as(builtin::tvm_access_ptr()) &&
+               !ptr->args.empty()) {
+      elem = ptr->args[0].dtype();
+    }
+  }
+  TVM_FFI_ICHECK(elem.has_value())
+      << "tl.ptx_cp_async expects address_of, tl.access_ptr or "
+         "tvm_access_ptr operands";
+  const int64_t bits = size->value * elem->bits() * elem->lanes();
+  TVM_FFI_ICHECK_EQ(bits % 8, 0) << "ptx_cp_async moves whole bytes";
+  return bits / 8;
+}
+
 } // namespace
 
 // A unit-stride ramp's base, for a vector access of a local fp4 array.
@@ -2029,6 +2062,27 @@ void CodeGenTileLangXPU::VisitExpr_(const CallNode *op, std::ostream &os) {
     // one finishes (trigger) and makes it wait for this one's results (sync).
     // Kernels on an XPU queue run one after another, so the wait always holds
     // and there is nothing to trigger.
+    return;
+  } else if (op->op.same_as(builtin::ptx_cp_async()) ||
+             op->op.same_as(tl::ptx_cp_async())) {
+    // XPU has no asynchronous global-to-SLM copy: copy in place, as ROCm's
+    // cp_async_gs does. A wait covers only the calling thread's copies on
+    // CUDA too, so a barrier still orders them for other threads.
+    const int64_t bytes = CpAsyncBytes(op, op->op.same_as(tl::ptx_cp_async()));
+    const std::string dst = PrintExpr(op->args[0]);
+    const std::string src = PrintExpr(op->args[1]);
+    PrintIndent();
+    if (op->args.size() == 3) {
+      stream << "tl::cp_async_gs<" << bytes << ">(" << dst << ", " << src
+             << ");\n";
+    } else {
+      const std::string cond = PrintExpr(op->args[3]);
+      stream << "tl::cp_async_gs_conditional<" << bytes << ">(" << dst << ", "
+             << src << ", " << cond << ");\n";
+    }
+  } else if (op->op.same_as(builtin::ptx_commit_group()) ||
+             op->op.same_as(builtin::ptx_wait_group())) {
+    // The copies above are complete when they return.
     return;
   } else if (op->op.same_as(tl::sync_warp())) {
     PrintIndent();

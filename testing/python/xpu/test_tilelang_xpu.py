@@ -755,6 +755,37 @@ def test_xpu_bf16_vector_copy_from_unaligned_rows():
     assert torch.equal(y, x)
 
 
+def _cp_async_rows(N, vec):
+    @T.prim_func
+    def main(X: T.Tensor((N, vec), T.float16), Y: T.Tensor((N, vec), T.float16)):
+        with T.Kernel(1, threads=N):
+            tx = T.get_thread_binding()
+            s = T.alloc_shared((N, vec), T.float16)
+            T.ptx_cp_async(T.access_ptr(s[tx, 0], "w", vec), T.access_ptr(X[tx, 0], "r", vec), vec, tx % 3 != 0)
+            T.ptx_commit_group()
+            T.ptx_wait_group(0)
+            T.sync_threads()
+            for v in T.serial(vec):
+                Y[tx, v] = s[(tx + 1) % N, v]
+
+    return main
+
+
+@tilelang.testing.requires_xpu
+@pytest.mark.parametrize("vec", [2, 4, 8])
+def test_xpu_ptx_cp_async(vec):
+    # T.ptx_cp_async copies synchronously on XPU (no async global-to-SLM copy),
+    # zero-filling when the predicate is false; commit and wait print nothing.
+    kernel = tilelang.compile(_cp_async_rows(128, vec), target="xpu")
+    assert "tl::cp_async_gs_conditional<" + str(vec * 2) + ">(" in kernel.get_kernel_source()
+    x = torch.randn(128, vec, device="xpu", dtype=torch.float16)
+    y = torch.empty_like(x)
+    kernel(x, y)
+    keep = (torch.arange(128, device="xpu") % 3 != 0)[:, None]
+    ref = torch.where(keep, x, torch.zeros_like(x)).roll(-1, 0)
+    assert torch.equal(y, ref)
+
+
 @tilelang.testing.requires_xpu
 def test_xpu_softmax():
     kernel = tilelang.compile(_softmax(256, 1024), target="xpu", out_idx=[1])
