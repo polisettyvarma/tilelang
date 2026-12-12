@@ -40,10 +40,14 @@ def xpu_compile_flags(flags) -> list[str]:
 # ulp for about a third of inputs. icpx's default fast model also rewrites a
 # division by a constant into a multiply by its reciprocal (`x / 448.0f` was
 # off by an ulp for half of inputs), which -fno-reciprocal-math keeps out.
+# It also reassociates floating-point arithmetic, which nvcc never does:
+# `(x + 1e8f) - 1e8f` became `x`, and two variants of one kernel could round
+# a sum differently. -fno-associative-math keeps the source order; it cost
+# nothing measurable on GEMMs or memory-bound kernels.
 # Changing these sets changes the binary, so bump the stamp below with them.
-_EXACT_DIV_SQRT_ICPX_FLAGS = ("-foffload-fp32-prec-div", "-foffload-fp32-prec-sqrt", "-fno-reciprocal-math")
+_EXACT_DIV_SQRT_ICPX_FLAGS = ("-foffload-fp32-prec-div", "-foffload-fp32-prec-sqrt", "-fno-reciprocal-math", "-fno-associative-math")
 _EXACT_DIV_SQRT_OCLOC_FLAGS = ("-cl-fp32-correctly-rounded-divide-sqrt",)
-_FP32_DIV_SQRT_POLICY = "exact-unless-fast-math-v2"
+_FP32_DIV_SQRT_POLICY = "exact-unless-fast-math-v3"
 
 
 def tilelang_callback_xpu_compile(code, target, pass_config=None, max_threads_per_block=-1):

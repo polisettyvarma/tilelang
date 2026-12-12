@@ -712,6 +712,34 @@ def _div_sqrt(N):
     return main
 
 
+def _cancel(N):
+    @T.prim_func
+    def main(x: T.Tensor((N,), T.float32), s: T.Tensor((N,), T.float32)):
+        with T.Kernel(N // 256, threads=256) as bx:
+            for i in T.Parallel(256):
+                s[bx * 256 + i] = (x[bx * 256 + i] + T.float32(1e8)) + T.float32(-1e8)
+
+    return main
+
+
+@tilelang.testing.requires_xpu
+def test_xpu_no_reassociation_unless_fast_math():
+    # As nvcc, icpx keeps the source's order of operations unless fast math
+    # is on; its default fast model folded (x + 1e8) - 1e8 into x. The flag
+    # is in the set fast math drops (tilelang_callback_xpu_compile).
+    N = 1 << 16
+    x = torch.rand(N, generator=torch.Generator().manual_seed(0))
+    big = torch.tensor(1e8, dtype=torch.float32)
+    rounded = (x + big) - big
+    kernel = tilelang.compile(_cancel(N), target="xpu")
+    s = torch.empty(N, device="xpu")
+    kernel(x.xpu(), s)
+    assert torch.equal(s.cpu(), rounded)
+    assert torch.equal(rounded, x) is False
+    # Fast math leaves the flag out, as nvcc's --use_fast_math allows reassociation.
+    assert "-fno-associative-math" in tilelang.xpu.backend._EXACT_DIV_SQRT_ICPX_FLAGS
+
+
 @tilelang.testing.requires_xpu
 @pytest.mark.parametrize("fast_math", [False, True])
 @pytest.mark.parametrize("spirv", [False, True], ids=["zebin", "spirv"])
@@ -3915,6 +3943,8 @@ def _causal_attention(S, D, BM, BN, threads, dtype=T.float16, stages=1):
 def test_xpu_causal_attention_small_spill():
     # At 128 registers this kernel spilled 192 bytes and IGC produced NaN for
     # row 1 of every sub-group's 8 rows; the build now avoids any spill.
+    # Built without reassociation it came out wrong after the first K/V tile
+    # at 256 registers until it got the sub-group max broadcast (reduce.h).
     S, D = 128, 128
     kernel = tilelang.compile(
         _causal_attention(S, D, 64, 32, 128), target="xpu", out_idx=[3], pass_configs={"tl.xpu_gemm_global_operands": True}
@@ -4005,13 +4035,18 @@ def test_xpu_work_group_order_covers_grid():
     torch.testing.assert_close(y, ref, atol=1e-3, rtol=1e-4)
 
 
-def test_xpu_subgroup_max_broadcast_only_with_barriers_in_loops():
+def test_xpu_subgroup_max_broadcast_with_barriers_in_loops_or_without_fast_math():
     # IGC miscompiles sub-group max reductions in loops over shared-memory
-    # tiles behind barriers; the workaround costs kernels without them.
+    # tiles behind barriers, and, built without reassociation (no fast
+    # math), in attention without them. The workaround costs attention 4-17%,
+    # so fast-math kernels without such barriers go without it.
     define = "#define TL_XPU_BROADCAST_SUBGROUP_MAX"
-    assert define in _lower_source(_causal_attention(512, 128, 128, 32, 256, stages=2), SHARED_OPERANDS)
-    src = _lower_source(_causal_attention(512, 128, 128, 32, 256), pass_configs={"tl.xpu_gemm_global_operands": True})
+    fast = {"tl.enable_fast_math": True}
+    assert define in _lower_source(_causal_attention(512, 128, 128, 32, 256, stages=2), {**SHARED_OPERANDS, **fast})
+    global_operands = {"tl.xpu_gemm_global_operands": True}
+    src = _lower_source(_causal_attention(512, 128, 128, 32, 256), pass_configs={**global_operands, **fast})
     assert "barrier(" not in _pipelined_loop_body(src) and define not in src
+    assert define in _lower_source(_causal_attention(512, 128, 128, 32, 256), pass_configs=global_operands)
 
 
 @tilelang.testing.requires_xpu

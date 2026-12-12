@@ -305,7 +305,9 @@ Most TileLang programs written for CUDA compile unchanged. The differences:
   nearest, and `T.fast_rcp` takes float32 only.
 - **float32 division and square root.** `/` and `T.sqrt` on float32 are
   correctly rounded, as on CUDA, including a division by a constant (not
-  turned into a multiply by its reciprocal). With `tl.enable_fast_math` they use the
+  turned into a multiply by its reciprocal). Floating-point arithmetic is
+  not reassociated either, so a kernel rounds as its source is written, as
+  nvcc compiles it. With `tl.enable_fast_math` they use the
   hardware's approximations, as `--use_fast_math` does on CUDA: within about
   an ulp, and up to about 15% faster where a kernel divides every element
   (act_quant style; flash attention changes by under 2%).

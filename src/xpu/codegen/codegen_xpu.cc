@@ -846,8 +846,16 @@ void CodeGenTileLangXPU::AddFunction(const GlobalVar &gvar, const PrimFunc &f) {
   slm_bytes_ = 0;
   barrier_fences_global_ =
       GlobalOrderingAnalyzer::NeedsGlobalFence(f, non_restrict);
+  // Without fast math icpx keeps the source's order of operations
+  // (-fno-associative-math, tilelang/xpu/backend.py), and the IR that leaves
+  // triggers the same IGC sub-group max miscompile in attention without
+  // barriers (wrong rows at 256 registers), so those kernels get the
+  // workaround too.
   broadcast_subgroup_max_ =
-      broadcast_subgroup_max_ || HasBarrierInLoop(f->body);
+      broadcast_subgroup_max_ || HasBarrierInLoop(f->body) ||
+      !tvm::transform::PassContext::Current()
+           ->GetConfig<Bool>(tl::kEnableFastMath, Bool(false))
+           .value();
   y_first_ = WorkGroupOrderAnalyzer::PreferYFirst(f);
   default_swizzle_panel_ =
       tvm::transform::PassContext::Current()

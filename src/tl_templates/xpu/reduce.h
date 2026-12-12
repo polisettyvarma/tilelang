@@ -83,7 +83,9 @@ template <class Reducer, typename T> TL_DEVICE T SubGroupReduce(T x) {
     // with -cl-opt-disable or IGC's vectorizer off. Broadcasting the result
     // avoids it, but halves attention without such barriers (global
     // operands, 38.6 -> 18.6 TFLOPS), so the XPU codegen defines this only
-    // for kernels with a barrier in a loop.
+    // for kernels with a barrier in a loop, and for kernels without fast
+    // math: built without reassociation, a barrier-free causal attention
+    // came out wrong after the first K/V tile with 256 registers.
     return sycl::group_broadcast(
         sg, sycl::reduce_over_group(sg, x, sycl::maximum<T>()), 0);
 #else
